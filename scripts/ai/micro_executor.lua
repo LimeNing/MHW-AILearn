@@ -145,6 +145,18 @@ function Micro:contextOf(mon, player)
     }
 end
 
+-- 回血优先：有玩家正在回血时，按最近回血玩家到怪物的距离池选招
+-- 单招 A-B 与连招桥梁共用此逻辑
+function Micro:applyHealFocus(mon, context)
+    if not context or not self.adapter or not self.adapter.nearestHealerDistance then return context end
+    local dist = self.adapter:nearestHealerDistance(mon)
+    if dist and dist >= 0 then
+        context.distance = self:distanceOf(dist)
+        context.heal_focus = true
+    end
+    return context
+end
+
 function Micro:write(mon, fsm)
     return self.adapter:setMonsterFSM(mon.ptr, fsm)
 end
@@ -208,6 +220,7 @@ function Micro:bridge(mon, player, a_fsm, now)
 
     local flying = self:flyingNow(mon)
     local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     -- A 权重门（初始权重允许有限探索，权重归零后暂停兜底/种子代理）
     if self.config.micro_a_weight_gate ~= false
@@ -589,7 +602,9 @@ function Micro:update(mon, player, now, allowNew)
 
     -- A 比例白名单门：明确样本足够后按伤害动作占比判定；样本不足允许探索
     local flying = self:flyingNow(mon)
-    local pool = self:pickPool(flying, self:distanceOf(mon.distance))
+    local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
+    local pool = self:pickPool(flying, context)
     if self.config.micro_a_weight_gate ~= false
         and not pool:aAllowed(mon.mon_id, mon.fsm) then
         state.skip_fsm = mon.fsm
@@ -612,7 +627,6 @@ function Micro:update(mon, player, now, allowNew)
     end
 
     local phase, profile = self:phaseOf(mon)
-    local context = self:contextOf(mon, player)
     local b, entry = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
     if not b then return end
 
@@ -641,6 +655,7 @@ function Micro:force(mon, player, now)
     if not self:canAct(mon, player) then return false, "guard" end
     local phase, profile = self:phaseOf(mon)
     local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
     local flying = self:flyingNow(mon)
     local pool = self:pickPool(flying, context)
     local b = self:chooseB(mon, mon.fsm, flying, profile, context, pool)

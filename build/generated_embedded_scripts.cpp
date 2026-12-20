@@ -442,6 +442,10 @@ function Adapter.new(core, config, log, clock)
     self.last_player_hp = nil
     self.last_mon_hp = {}    -- ptr -> hp
     self.last_party_hp = {}  -- ptr -> hp，多人队伍汇总用
+    self.party_heal_until = {} -- ptr -> 回血保持截止时间（回血优先选招）
+    self.party_heal_pos = {}   -- ptr -> {x,z} 最近一次回血玩家位置
+    self.local_heal_until = 0  -- 本地玩家回血保持截止时间
+    self.local_heal_pos = nil  -- 本地玩家最近一次回血位置
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
@@ -551,6 +555,10 @@ function Adapter:reset()
     self.last_player_hp = nil
     self.last_mon_hp = {}
     self.last_party_hp = {}
+    self.party_heal_until = {}
+    self.party_heal_pos = {}
+    self.local_heal_until = 0
+    self.local_heal_pos = nil
     self.party_victims = {}
     self.party_actions = {}
     self.party_direct_loss = 0
@@ -659,6 +667,18 @@ function Adapter:applyDirectPlayerLoss(out, delta, actionChanged, now)
     end
 end
 
+-- 本地玩家回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
+function Adapter:noteLocalHeal(prevHp, curHp, hpMax, now, pos)
+    if not (prevHp and curHp and hpMax and hpMax > 0) then return end
+    if prevHp <= 0 or curHp <= prevHp then return end
+    local delta = (curHp - prevHp) / hpMax
+    if delta <= 1e-4 then return end
+    self.local_heal_until = now + (self.config.micro_heal_hold or 2.0)
+    if type(pos) == "table" then
+        self.local_heal_pos = { x = tonumber(pos.x) or 0, z = tonumber(pos.z) or 0 }
+    end
+end
+
 function Adapter:readPlayerFrame()
     local out = self.frame_player
     if not out then
@@ -693,6 +713,7 @@ function Adapter:readPlayerFrame()
             if self.exec_last_player_hp then
                 local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
                 self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
             end
             self.exec_last_player_hp = out.hp
         else
@@ -722,6 +743,7 @@ function Adapter:readPlayerFrame()
                     if self.exec_last_player_hp then
                         local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
                         self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                        self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
                     end
                     self.exec_last_player_hp = out.hp
                 else
@@ -748,6 +770,7 @@ function Adapter:readPlayerFrame()
             if self.exec_last_player_hp then
                 local delta = (self.exec_last_player_hp - hp) / max
                 self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, hp, max, now, out)
             end
             self.exec_last_player_hp = hp
         else
@@ -831,6 +854,20 @@ function Adapter:partyLoss()
                             }
                         end
                     end
+                    -- 回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
+                    if prev and prev > 0 and cur > prev then
+                        local heal = (cur - prev) / max
+                        if heal > 1e-4 then
+                            self.party_heal_until[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                        end
+                    end
+                    if (self.party_heal_until[ptr] or 0) >= now then
+                        local hx = tonumber(read(ptr + 0x160, "float"))
+                        local hz = tonumber(read(ptr + 0x168, "float"))
+                        if hx and hz then
+                            self.party_heal_pos[ptr] = { x = hx, z = hz }
+                        end
+                    end
                     next_hp[ptr] = cur
                     count = count + 1
                 end
@@ -848,6 +885,44 @@ function Adapter:partyLoss()
         self.log:info("party", "多人队伍生命值已启用：玩家数=%d", count)
     end
     return self.core.clamp(loss, 0, 1)
+end
+
+-- 正在回血的玩家位置列表（本地玩家 + 队伍成员，保持 micro_heal_hold 秒）
+function Adapter:healingPlayers()
+    local now = self.clock and self.clock:now() or 0
+    local list = {}
+    if (self.local_heal_until or 0) >= now then
+        local p = self.frame_player
+        if p and p.valid and tonumber(p.x) and tonumber(p.z) then
+            list[#list + 1] = { x = tonumber(p.x) or 0, z = tonumber(p.z) or 0, local_player = true }
+        elseif self.local_heal_pos then
+            list[#list + 1] = { x = self.local_heal_pos.x, z = self.local_heal_pos.z, local_player = true }
+        end
+    end
+    for ptr, untilTime in pairs(self.party_heal_until or {}) do
+        if untilTime >= now then
+            local pos = self.party_heal_pos and self.party_heal_pos[ptr]
+            if pos then
+                list[#list + 1] = { x = pos.x, z = pos.z, ptr = ptr }
+            end
+        end
+    end
+    return list
+end
+
+-- 距离怪物最近的回血玩家水平距离（无回血玩家时返回 nil）
+function Adapter:nearestHealerDistance(mon)
+    if type(mon) ~= "table" then return nil end
+    local mx, mz = tonumber(mon.x), tonumber(mon.z)
+    if not mx or not mz then return nil end
+    local best = nil
+    for _, p in ipairs(self:healingPlayers()) do
+        local dx = mx - (tonumber(p.x) or 0)
+        local dz = mz - (tonumber(p.z) or 0)
+        local d = math.sqrt(dx * dx + dz * dz)
+        if not best or d < best then best = d end
+    end
+    return best
 end
 
 -- 执行器高频读取怪物：fsm 每帧读，距离/血量用独立基准，避免影响学习采样
@@ -1399,6 +1474,7 @@ Config.micro_trigger_time = 1.5      -- 完全读不到动作帧时的兜底时�
 Config.micro_trigger_remaining_frames = 2 -- 剩余帧数不超过该值才允许拦截
 Config.micro_trigger_remaining_ratio = 0 -- 剩余帧占比不超过该值才允许拦截（兼容不同帧长）
 Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变化的时长（秒，避免动作值太快的招切换瞬间读不到）
+Config.micro_heal_hold = 2.0           -- 检测到玩家回血后保持“回血中”状态的秒数（用于优先按最近回血玩家距离池选招）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
 Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理
@@ -5333,6 +5409,18 @@ function Micro:contextOf(mon, player)
     }
 end
 
+-- 回血优先：有玩家正在回血时，按最近回血玩家到怪物的距离池选招
+-- 单招 A-B 与连招桥梁共用此逻辑
+function Micro:applyHealFocus(mon, context)
+    if not context or not self.adapter or not self.adapter.nearestHealerDistance then return context end
+    local dist = self.adapter:nearestHealerDistance(mon)
+    if dist and dist >= 0 then
+        context.distance = self:distanceOf(dist)
+        context.heal_focus = true
+    end
+    return context
+end
+
 function Micro:write(mon, fsm)
     return self.adapter:setMonsterFSM(mon.ptr, fsm)
 end
@@ -5396,6 +5484,7 @@ function Micro:bridge(mon, player, a_fsm, now)
 
     local flying = self:flyingNow(mon)
     local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     -- A 权重门（初始权重允许有限探索，权重归零后暂停兜底/种子代理）
     if self.config.micro_a_weight_gate ~= false
@@ -5777,7 +5866,9 @@ function Micro:update(mon, player, now, allowNew)
 
     -- A 比例白名单门：明确样本足够后按伤害动作占比判定；样本不足允许探索
     local flying = self:flyingNow(mon)
-    local pool = self:pickPool(flying, self:distanceOf(mon.distance))
+    local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
+    local pool = self:pickPool(flying, context)
     if self.config.micro_a_weight_gate ~= false
         and not pool:aAllowed(mon.mon_id, mon.fsm) then
         state.skip_fsm = mon.fsm
@@ -5800,7 +5891,6 @@ function Micro:update(mon, player, now, allowNew)
     end
 
     local phase, profile = self:phaseOf(mon)
-    local context = self:contextOf(mon, player)
     local b, entry = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
     if not b then return end
 
@@ -5829,6 +5919,7 @@ function Micro:force(mon, player, now)
     if not self:canAct(mon, player) then return false, "guard" end
     local phase, profile = self:phaseOf(mon)
     local context = self:contextOf(mon, player)
+    self:applyHealFocus(mon, context)
     local flying = self:flyingNow(mon)
     local pool = self:pickPool(flying, context)
     local b = self:chooseB(mon, mon.fsm, flying, profile, context, pool)

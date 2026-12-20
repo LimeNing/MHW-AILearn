@@ -228,6 +228,10 @@ function Adapter.new(core, config, log, clock)
     self.last_player_hp = nil
     self.last_mon_hp = {}    -- ptr -> hp
     self.last_party_hp = {}  -- ptr -> hp，多人队伍汇总用
+    self.party_heal_until = {} -- ptr -> 回血保持截止时间（回血优先选招）
+    self.party_heal_pos = {}   -- ptr -> {x,z} 最近一次回血玩家位置
+    self.local_heal_until = 0  -- 本地玩家回血保持截止时间
+    self.local_heal_pos = nil  -- 本地玩家最近一次回血位置
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
@@ -337,6 +341,10 @@ function Adapter:reset()
     self.last_player_hp = nil
     self.last_mon_hp = {}
     self.last_party_hp = {}
+    self.party_heal_until = {}
+    self.party_heal_pos = {}
+    self.local_heal_until = 0
+    self.local_heal_pos = nil
     self.party_victims = {}
     self.party_actions = {}
     self.party_direct_loss = 0
@@ -445,6 +453,18 @@ function Adapter:applyDirectPlayerLoss(out, delta, actionChanged, now)
     end
 end
 
+-- 本地玩家回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
+function Adapter:noteLocalHeal(prevHp, curHp, hpMax, now, pos)
+    if not (prevHp and curHp and hpMax and hpMax > 0) then return end
+    if prevHp <= 0 or curHp <= prevHp then return end
+    local delta = (curHp - prevHp) / hpMax
+    if delta <= 1e-4 then return end
+    self.local_heal_until = now + (self.config.micro_heal_hold or 2.0)
+    if type(pos) == "table" then
+        self.local_heal_pos = { x = tonumber(pos.x) or 0, z = tonumber(pos.z) or 0 }
+    end
+end
+
 function Adapter:readPlayerFrame()
     local out = self.frame_player
     if not out then
@@ -479,6 +499,7 @@ function Adapter:readPlayerFrame()
             if self.exec_last_player_hp then
                 local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
                 self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
             end
             self.exec_last_player_hp = out.hp
         else
@@ -508,6 +529,7 @@ function Adapter:readPlayerFrame()
                     if self.exec_last_player_hp then
                         local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
                         self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                        self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
                     end
                     self.exec_last_player_hp = out.hp
                 else
@@ -534,6 +556,7 @@ function Adapter:readPlayerFrame()
             if self.exec_last_player_hp then
                 local delta = (self.exec_last_player_hp - hp) / max
                 self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, hp, max, now, out)
             end
             self.exec_last_player_hp = hp
         else
@@ -617,6 +640,20 @@ function Adapter:partyLoss()
                             }
                         end
                     end
+                    -- 回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
+                    if prev and prev > 0 and cur > prev then
+                        local heal = (cur - prev) / max
+                        if heal > 1e-4 then
+                            self.party_heal_until[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                        end
+                    end
+                    if (self.party_heal_until[ptr] or 0) >= now then
+                        local hx = tonumber(read(ptr + 0x160, "float"))
+                        local hz = tonumber(read(ptr + 0x168, "float"))
+                        if hx and hz then
+                            self.party_heal_pos[ptr] = { x = hx, z = hz }
+                        end
+                    end
                     next_hp[ptr] = cur
                     count = count + 1
                 end
@@ -634,6 +671,44 @@ function Adapter:partyLoss()
         self.log:info("party", "多人队伍生命值已启用：玩家数=%d", count)
     end
     return self.core.clamp(loss, 0, 1)
+end
+
+-- 正在回血的玩家位置列表（本地玩家 + 队伍成员，保持 micro_heal_hold 秒）
+function Adapter:healingPlayers()
+    local now = self.clock and self.clock:now() or 0
+    local list = {}
+    if (self.local_heal_until or 0) >= now then
+        local p = self.frame_player
+        if p and p.valid and tonumber(p.x) and tonumber(p.z) then
+            list[#list + 1] = { x = tonumber(p.x) or 0, z = tonumber(p.z) or 0, local_player = true }
+        elseif self.local_heal_pos then
+            list[#list + 1] = { x = self.local_heal_pos.x, z = self.local_heal_pos.z, local_player = true }
+        end
+    end
+    for ptr, untilTime in pairs(self.party_heal_until or {}) do
+        if untilTime >= now then
+            local pos = self.party_heal_pos and self.party_heal_pos[ptr]
+            if pos then
+                list[#list + 1] = { x = pos.x, z = pos.z, ptr = ptr }
+            end
+        end
+    end
+    return list
+end
+
+-- 距离怪物最近的回血玩家水平距离（无回血玩家时返回 nil）
+function Adapter:nearestHealerDistance(mon)
+    if type(mon) ~= "table" then return nil end
+    local mx, mz = tonumber(mon.x), tonumber(mon.z)
+    if not mx or not mz then return nil end
+    local best = nil
+    for _, p in ipairs(self:healingPlayers()) do
+        local dx = mx - (tonumber(p.x) or 0)
+        local dz = mz - (tonumber(p.z) or 0)
+        local d = math.sqrt(dx * dx + dz * dz)
+        if not best or d < best then best = d end
+    end
+    return best
 end
 
 -- 执行器高频读取怪物：fsm 每帧读，距离/血量用独立基准，避免影响学习采样
