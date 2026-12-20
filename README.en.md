@@ -120,6 +120,8 @@ MHW-AILearn/
 - The responsibility of each Lua module is described in the header comments of `scripts/ai/*.lua` (e.g. `core` utilities, `store` persistence, `miner` combo segmentation, `scoring`, `policy`, `learner`, `executor`, `micro_pool`/`micro_executor` single-move learning and execution).
 - The offline self-test entry point is `scripts/ai/sim/run.lua` (no game required; the storage round-trip case needs `lfs` and a system temp directory). Run it with Lua's module search path pointing at the `scripts/` directory, e.g. using `build/lua_check.exe`.
 
-## Notice
+## License
 
-This repository ships without a license file; please confirm the scope of authorization with the author before use. The project is intended for learning and research purposes only; do not use it in online scenarios that undermine fair play.
+This project is licensed under the [GNU General Public License v3.0](LICENSE). See the [LICENSE](LICENSE) file in the repository root.
+
+The project is intended for learning and research purposes only; do not use it in online scenarios that undermine fair play.

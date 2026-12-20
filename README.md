@@ -120,6 +120,8 @@ MHW-AILearn/
 - Lua 模块职责可在 `scripts/ai/*.lua` 文件头注释中查看（`core` 工具层、`store` 持久化、`miner` 连招切分、`scoring` 评分、`policy` 策略、`learner`、`executor` 执行器、`micro_pool`/`micro_executor` 单招学习与执行等）。
 - 离线自检入口为 `scripts/ai/sim/run.lua`（不依赖游戏，存储往返用例需要 `lfs` 与系统临时目录），需要让 Lua 的模块搜索路径指向 `scripts/` 目录后运行，例如使用 `build/lua_check.exe`。
 
-## 声明
+## 许可证
 
-本仓库未附带许可证文件；使用前请先与作者确认授权范围。本项目仅用于学习与研究目的，请勿用于破坏公平性的联机场景。
+本项目基于 [GNU General Public License v3.0](LICENSE) 发布，详见仓库根目录的 [LICENSE](LICENSE) 文件。
+
+本项目仅用于学习与研究目的，请勿用于破坏公平性的联机场景。
