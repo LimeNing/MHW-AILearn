@@ -648,8 +648,10 @@ function Adapter:partyLoss()
                         end
                     end
                     if (self.party_heal_until[ptr] or 0) >= now then
-                        local hx = tonumber(read(ptr + 0x160, "float"))
-                        local hz = tonumber(read(ptr + 0x168, "float"))
+                        local hxValue = read(ptr + 0x160, "float")
+                        local hzValue = read(ptr + 0x168, "float")
+                        local hx = tonumber(hxValue)
+                        local hz = tonumber(hzValue)
                         if hx and hz then
                             self.party_heal_pos[ptr] = { x = hx, z = hz }
                         end
