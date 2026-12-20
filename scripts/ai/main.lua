@@ -42,7 +42,7 @@ function Main:initMicro(cfg)
     self.micro_pool = Pool.new(Core, cfg, self.log)
     self.micro = Micro.new(Core, cfg, self.log, self.adapter, self.micro_pool,
         function(mon_id) return self:microSeed(mon_id) end)
-    -- 飞行技能池：与普通安全池同结构，按四段距离（0_1000/1000_1800/1800_2600/2600_3600）+ 3600_plus 记录飞行样本
+    -- 飞行技能池：与普通安全池同结构，按四段距离（0_1000/1000_1800/1800_2800/2800_4000）+ 4000_plus 记录飞行样本
     self.flying_pool = Pool.new(Core, cfg, self.log, "flying_skill")
     self.micro.flying_pool = self.flying_pool
     self.micro.isFlyingFn = function(mon) return self:isFlyingMonster(mon) end
@@ -391,7 +391,7 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx)
     local pool = self.micro_pool
     local skip = false
     if flying and self.flying_pool then
-        if ctx and ctx.distance == "3600_plus" then
+        if ctx and ctx.distance == "4000_plus" then
             skip = true
         else
             pool = self.flying_pool
@@ -401,7 +401,7 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx)
     pool:observe(mon.mon_id, a, b, p, m or 0,
         self.config.micro_observe_confidence or 0.25, ctx, "observe")
     self.log:info("observe_ab_" .. tostring(mon.mon_id),
-        "[观察] 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 方向=%s 距离=%s%s",
+        "[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
         tostring(a), tostring(b), p, m or 0,
         LogText.directionName(ctx and ctx.direction),
         ctx and ctx.distance or "?",
@@ -488,7 +488,7 @@ function Main:recordObservedState(mon, s)
         local flying = self:isFlyingMonster(mon)
         local pool = self.micro_pool
         if flying and self.flying_pool then
-            if not (s.ctx and s.ctx.distance == "3600_plus") then
+            if not (s.ctx and s.ctx.distance == "4000_plus") then
                 pool = self.flying_pool
             else
                 pool = nil
@@ -785,7 +785,7 @@ function Main:sample(now)
                     self.log:info("map",
                         "地图切换 %d → %d，%s，据点地图强制关闭学习",
                         self.last_map, frame.map_id,
-                        learningOn and "已保存连招写盘并清空内存重置状态" or "已清空内存重置状态")
+                        learningOn and LogText.word("已保存连招写盘并清空内存重置状态", "combos saved to disk and memory cleared, states reset") or LogText.word("已清空内存重置状态", "memory cleared and states reset"))
                 else
                     self.log:info("map",
                         "地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）",

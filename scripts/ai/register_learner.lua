@@ -104,7 +104,7 @@ function Learner:settle(window, endPlayer, endMonster, now, reason)
     if reason == "timeout" then self.stats.timeout = self.stats.timeout + 1 end
     if self.log then
         self.log:debug("reglearn_" .. tostring(window.table_id) .. "_" .. tostring(window.option),
-            "[寄存器学习] %s %s 选项=%d 玩家伤害=%.3f 怪物伤害=%.3f（%s）",
+            "[寄存器学习] %s %s 选项=%d 玩家掉血=%.3f 怪物掉血=%.3f（%s）",
             tostring(window.mon_id), tostring(window.table_id), window.option or 0,
             playerLoss, monsterLoss, require("ai.log_text").reasonName(reason))
     end

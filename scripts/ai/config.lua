@@ -92,7 +92,7 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>3600 为 3600_plus）
+Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
 Config.max_observe_distance = 6000   -- 普通观察/连招学习距离：<=6000 开启，>6000 跳过；飞行模式另有 >6000 关闭 / <2000 恢复门
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
@@ -111,6 +111,7 @@ Config.micro_trigger_progress = 0.98 -- 动作进度达到该比例且接近尾�
 Config.micro_trigger_time = 1.5      -- 完全读不到动作帧时的兜底时长（秒）
 Config.micro_trigger_remaining_frames = 2 -- 剩余帧数不超过该值才允许拦截
 Config.micro_trigger_remaining_ratio = 0 -- 剩余帧占比不超过该值才允许拦截（兼容不同帧长）
+Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变化的时长（秒，避免动作值太快的招切换瞬间读不到）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
 Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理

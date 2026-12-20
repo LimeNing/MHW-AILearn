@@ -59,7 +59,7 @@ function SkillUtil.dedupeConsecutive(seq)
     return out
 end
 
--- 把这一帧/这段窗口的玩家伤害 p 与怪物伤害 m 累计到 dst（p/m/hit 字段）
+-- 把这一帧/这段窗口的玩家掉血 p 与怪物掉血 m 累计到 dst（p/m/hit 字段）
 function SkillUtil.addDamage(dst, p, m, hitThreshold)
     p = tonumber(p) or 0
     m = tonumber(m) or 0

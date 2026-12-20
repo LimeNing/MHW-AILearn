@@ -10,9 +10,9 @@
 -- 选招：当前距离池软优先
 --   0_1000 -> 0_1000 优先，1000_1800 也可选
 --   1000_1800 -> 1000_1800
---   1800_2600 -> 1800_2600
---   2600_3600 -> 2600_3600
---   > 3600 -> 3600_plus（记录/选招归入最远池 2600_3600）
+--   1800_2800 -> 1800_2800
+--   2800_4000 -> 2800_4000
+--   > 4000 -> 4000_plus（记录/选招归入最远池 2800_4000）
 --
 -- 选招时把允许的距离池合并后，再按伤害/爆发/范围评分。
 -- =============================================================================
@@ -25,9 +25,9 @@ Pool.SCHEMA = 3
 
 local DIST_NEAR = "0_1000"
 local DIST_MID = "1000_1800"
-local DIST_FAR = "1800_2600"
-local DIST_VERY_FAR = "2600_3600"
-local DIST_PLUS = "3600_plus"
+local DIST_FAR = "1800_2800"
+local DIST_VERY_FAR = "2800_4000"
+local DIST_PLUS = "4000_plus"
 
 local ensureDir
 ensureDir = function(path)
@@ -41,6 +41,59 @@ ensureDir = function(path)
     if parent then ensureDir(parent) end
     ok = pcall(lfs.mkdir, path)
     return ok and lfs.attributes(path) ~= nil
+end
+
+-- 旧距离分段池迁移：把 entries[A][旧段] 合并到新段键（无对应数据时直接改名）
+local LEGACY_DISTANCE_KEYS = {
+    { old = "1800_2600", new = "1800_2800" },
+    { old = "2600_3600", new = "2800_4000" },
+    { old = "3600_plus", new = "4000_plus" },
+}
+
+local function mergeLegacyPool(dst, src)
+    for b, entry in pairs(src) do
+        local cur = dst[b]
+        if type(cur) ~= "table" then
+            dst[b] = entry
+        elseif type(entry) == "table" then
+            cur.samples = (cur.samples or 0) + (tonumber(entry.samples) or 0)
+            cur.hits = (cur.hits or 0) + (tonumber(entry.hits) or 0)
+            cur.player_loss = (cur.player_loss or 0) + (tonumber(entry.player_loss) or 0)
+            cur.monster_loss = (cur.monster_loss or 0) + (tonumber(entry.monster_loss) or 0)
+            cur.bursts = (cur.bursts or 0) + (tonumber(entry.bursts) or 0)
+            cur.max_hit = math.max(tonumber(cur.max_hit) or 0, tonumber(entry.max_hit) or 0)
+            cur.observe_samples = (cur.observe_samples or 0) + (tonumber(entry.observe_samples) or 0)
+            cur.observe_hits = (cur.observe_hits or 0) + (tonumber(entry.observe_hits) or 0)
+            cur.observe_p = (cur.observe_p or 0) + (tonumber(entry.observe_p) or 0)
+            if type(entry.dir_weights) == "table" then
+                cur.dir_weights = cur.dir_weights or {}
+                for dk, dv in pairs(entry.dir_weights) do
+                    cur.dir_weights[dk] = (cur.dir_weights[dk] or 0) + (tonumber(dv) or 0)
+                end
+            end
+        end
+    end
+end
+
+local function migrateLegacyDistances(data)
+    local changed = false
+    for _, row in pairs(data.entries or {}) do
+        if type(row) == "table" then
+            for _, map in ipairs(LEGACY_DISTANCE_KEYS) do
+                local oldPool = row[map.old]
+                if type(oldPool) == "table" then
+                    if type(row[map.new]) ~= "table" then
+                        row[map.new] = oldPool
+                    else
+                        mergeLegacyPool(row[map.new], oldPool)
+                    end
+                    row[map.old] = nil
+                    changed = true
+                end
+            end
+        end
+    end
+    return changed
 end
 
 function Pool.new(core, config, log, subdir)
@@ -87,6 +140,8 @@ function Pool:load(mon_id)
         if incompatible then data.dirty = true end
     end
     data.entries = data.entries or {}
+    -- 旧距离池键迁移到新分段（1800_2600→1800_2800、2600_3600→2800_4000、3600_plus→4000_plus）
+    if migrateLegacyDistances(data) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
     -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
@@ -580,7 +635,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     data.dirty = true
 
     self.log:info("micro_learn",
-        "[单招] 学习 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        "[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
         tostring(a_fsm), tostring(b_fsm), p, m, hit,
         LogText.directionName(context and context.direction),
         context and context.distance or "?",

@@ -66,10 +66,10 @@ function Micro:flyingNow(mon)
     return self.isFlyingFn(mon) == true
 end
 
--- 飞行状态下选招走飞行技能池（四段距离内；3600_plus 回退普通池）
+-- 飞行状态下选招走飞行技能池（四段距离内；4000_plus 回退普通池）
 function Micro:pickPool(flying, context)
     local distance = (type(context) == "table") and context.distance or context
-    if flying and self.flying_pool and context and distance ~= "3600_plus" then
+    if flying and self.flying_pool and context and distance ~= "4000_plus" then
         return self.flying_pool
     end
     return self.pool
@@ -79,7 +79,7 @@ end
 function Micro:observePool(state, mon)
     if state.flying and self.flying_pool then
         local dist = state.context and state.context.distance
-        if dist == "3600_plus" then return nil end
+        if dist == "4000_plus" then return nil end
         return self.flying_pool
     end
     return self.pool
@@ -128,12 +128,12 @@ function Micro:distanceOf(d)
         return "0_1000"
     elseif d < 1800 then
         return "1000_1800"
-    elseif d < 2600 then
-        return "1800_2600"
-    elseif d < 3600 then
-        return "2600_3600"
+    elseif d < 2800 then
+        return "1800_2800"
+    elseif d < 4000 then
+        return "2800_4000"
     end
-    return "3600_plus"
+    return "4000_plus"
 end
 
 -- 方向记录 + 距离池上下文：四向 + 四段距离 + plus（方向不参与选招）
@@ -247,6 +247,7 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
     state.b = b_fsm
     state.is_bridge = is_bridge and true or false
     state.start = now
+    state.read_after = now + (self.config.micro_read_delay or 0.8)
     state.learn_until = now + (self.config.micro_learn_window or 2.0)
     state.p_acc = 0
     state.m_acc = 0
@@ -302,19 +303,24 @@ function Micro:trackTransition(mon, player, state, now)
             and tp:isAction(mon.mon_id, mon.fsm)) == true
     end
     -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
+    -- 多人模式下的 mon.party_p_loss 是已过滤 DoT 的队伍直接伤害，同样算命中；
     -- 中毒/灼烧等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
     local direct = player and player.direct_p_loss
-    local p_loss
+    local localLoss
     if direct ~= nil then
-        p_loss = tonumber(direct) or 0
+        localLoss = tonumber(direct) or 0
     else
-        p_loss = tonumber(player and player.p_loss) or 0
+        localLoss = tonumber(player and player.p_loss) or 0
     end
+    local partyLoss = tonumber(mon.party_p_loss) or 0
+    local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
-            if not SkillUtil.isForbidden(self.config, mon.fsm) then
+            -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
+            if not SkillUtil.isForbidden(self.config, mon.fsm)
+                and not SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
                 if self.transition_pool and self.config.transition_pool_enabled ~= false then
                     self.transition_pool:markHit(mon.mon_id, mon.fsm)
                 end
@@ -334,6 +340,7 @@ function Micro:settleTransition(mon, a_fsm, state, now, takeover)
     local tp = self.transition_pool
     local tpOn = tp and self.config.transition_pool_enabled ~= false
     if SkillUtil.isForbidden(self.config, a_fsm) then return end
+    if SkillUtil.isForbiddenTHK(self.config, a_fsm) then return end
     local minTime = self.config.transition_min_action_time or self.config.micro_min_action_time or 0.2
     if (now - (state.a_since or now)) < minTime then return end
     if state.a_hit then
@@ -386,6 +393,7 @@ function Micro:repeatOrRelease(state, mon, now)
         state.busy = true
         state.expected = state.b
         state.start = now
+        state.read_after = now + (cfg.micro_read_delay or 0.8)
         state.learn_until = now + (cfg.micro_learn_window or 2.0)
         state.p_acc = 0
         state.m_acc = 0
@@ -478,7 +486,11 @@ function Micro:update(mon, player, now, allowNew)
         -- 按 B 结算时的实际距离归池：命中更远时由池层迁移处理
         state.context = state.context or {}
         state.context.distance = self:distanceOf(state.damage_distance or mon.distance)
-        if (state.seen_b and mon.fsm ~= state.expected) or now >= (state.learn_until or 0) then
+        -- 接管写入后的延迟读取窗口：动作值太快的招可能瞬间切换，
+        -- 延迟 micro_read_delay 秒后再判定动作变化（伤害仍按 B 执行帧累计）
+        local readReady = now >= (state.read_after or 0)
+        if (readReady and state.seen_b and mon.fsm ~= state.expected)
+            or now >= (state.learn_until or 0) then
             self:repeatOrRelease(state, mon, now)
         end
         return

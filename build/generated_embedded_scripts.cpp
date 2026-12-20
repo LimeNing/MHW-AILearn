@@ -1379,7 +1379,7 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>3600 为 3600_plus）
+Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
 Config.max_observe_distance = 6000   -- 普通观察/连招学习距离：<=6000 开启，>6000 跳过；飞行模式另有 >6000 关闭 / <2000 恢复门
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
@@ -1398,6 +1398,7 @@ Config.micro_trigger_progress = 0.98 -- 动作进度达到该比例且接近尾�
 Config.micro_trigger_time = 1.5      -- 完全读不到动作帧时的兜底时长（秒）
 Config.micro_trigger_remaining_frames = 2 -- 剩余帧数不超过该值才允许拦截
 Config.micro_trigger_remaining_ratio = 0 -- 剩余帧占比不超过该值才允许拦截（兼容不同帧长）
+Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变化的时长（秒，避免动作值太快的招切换瞬间读不到）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
 Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理
@@ -3229,7 +3230,7 @@ return {
     ["[%s] 固定强化 %s | 收益 %.2f | 分数 %.2f | 执行样本 %d"] = "[%s] Fixed-mode reinforcement %s | reward %.2f | score %.2f | execution samples %d",
     ["[%s] 跨组桥梁 → 候选组%d 第 %d 步: %d"] = "[%s] Cross-group bridge -> candidate group %d step %d: %d",
     ["[%s] 连招 %s（%s）"] = "[%s] Combo %s (%s)",
-    ["[%s] 连招完成 %s | 玩家掉血 %.2f | 收益 %.2f"] = "[%s] Combo completed %s | player damage %.2f | reward %.2f",
+    ["[%s] 连招完成 %s | 玩家掉血 %.2f | 收益 %.2f"] = "[%s] Combo completed %s | player HP loss %.2f | reward %.2f",
     ["[%s] 起手 %d → 候选组%d（%d 招）"] = "[%s] Starter %d -> candidate group %d (%d moves)",
     ["[%s] 桥梁 接续招=%d → 候选组%d 第 %d 步: %d"] = "[%s] Bridge next=%d -> candidate group %d step %d: %d",
     ["[%s] 手动强制回放 候选组1（%d 招），代理 %d"] = "[%s] Manual forced replay of candidate group 1 (%d moves), control %d",
@@ -3248,16 +3249,16 @@ return {
     ["[单招] 跳过 当前招=%d，交给原生 AI"] = "[Single] Skip current=%d, handing back to native AI",
     ["[单招] 跳过 当前招=%d：当前招攻击占比不足（攻击=%d 待机=%d），暂停代理探索"] = "[Single] Skip current=%d: attack ratio too low (attack=%d idle=%d), pausing control exploration",
     ["[单招] 跳过 当前招=%d：底层禁用状态（ForbiddenTHK），不代理"] = "[Single] Skip current=%d: low-level forbidden state (ForbiddenTHK), not controlling",
-    ["[单招] 学习 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f"] = "[Single] Learn current=%s -> next=%s | player damage=%.3f monster damage=%.3f hit=%d direction=%s distance=%s | samples %.1f",
+    ["[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f"] = "[Single] Learn current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f hit=%d direction=%s distance=%s | samples %.1f",
     ["[飞行白名单] %s 招式=%d %s | 高度=%s 地面高度=%s 高度差=%s | 权重=%.0f 飞行样本=%d 地面样本=%d"] = "[Flying whitelist] %s move=%d %s | height=%s ground height=%s height diff=%s | weight=%.0f air samples=%d ground samples=%d",
     ["[飞行白名单] %s 白名单=%d | 新增=%s | 移除=%s | 高度=%s 地面高度=%s 高度差=%s"] = "[Flying whitelist] %s whitelist=%d | added=%s | removed=%s | height=%s ground height=%s height diff=%s",
-    ["[观察] 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 方向=%s 距离=%s%s"] = "[Observe] current=%s -> next=%s | player damage=%.3f monster damage=%.3f direction=%s distance=%s%s",
+    ["[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s"] = "[Observe] current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f direction=%s distance=%s%s",
     ["[寄存器探测] %s 读取失败: %s"] = "[Register probe] %s read failed: %s",
     ["[寄存器探测] 寄存器清单已加载: %d 个选项（%s）"] = "[Register probe] Register manifest loaded: %d options (%s)",
     ["[寄存器探测] 未找到寄存器清单: %s（仍可打印原始事件）"] = "[Register probe] Register manifest not found: %s (raw events will still be printed)",
     ["[寄存器探测] %s 表=%s 选项=%d 计数=%d 丢失=%d"] = "[Register probe] %s table=%s option=%d counter=%d missed=%d",
     ["[寄存器探测] %s 表=%s 选项=%d 计数=%d"] = "[Register probe] %s table=%s option=%d counter=%d",
-    ["[寄存器学习] %s %s 选项=%d 玩家伤害=%.3f 怪物伤害=%.3f（%s）"] = "[Register learning] %s %s option=%d player damage=%.3f monster damage=%.3f (%s)",
+    ["[寄存器学习] %s %s 选项=%d 玩家掉血=%.3f 怪物掉血=%.3f（%s）"] = "[Register learning] %s %s option=%d player HP loss=%.3f monster HP loss=%.3f (%s)",
     ["[寄存器学习] 保存学习事件失败: %s"] = "[Register learning] Failed to save learning event: %s",
     ["%s 数据版本为 %s，跳过（可用迁移工具升级）"] = "%s data version is %s, skipping (use migration tool to upgrade)",
     ["%s 主文件不可用，已从 备份%d 恢复"] = "%s main file unavailable, recovered from backup %d",
@@ -3282,6 +3283,10 @@ return {
     ["配置已重载（模式保持 %s）"] = "Config reloaded (mode kept as %s)",
     ["配置重载失败: %s"] = "Config reload failed: %s",
     ["地图切换 %d → %d，已清除临时数据并重置所有状态，停止学习与代理"] = "Map changed %d -> %d: temporary data cleared, all states reset, learning and control stopped",
+    ["地图切换 %d → %d，0.2 秒后自动执行一次 Del（先结算记录写盘保存，再清空状态并切换到代理模式）"] = "Map changed %d -> %d: auto Del in 0.2s (settle records and save to disk first, then clear state and switch to control mode)",
+    ["地图切换 %d → %d，%s，据点地图强制关闭学习"] = "Map changed %d -> %d: %s; town map, learning force-disabled",
+    ["地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）"] = "Map changed %d -> %d: memory cleared and states reset; auto-toggling learning state in 1s (learning off -> learning on)",
+    ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
     ["反馈失败: %s"] = "Feedback failed: %s",
     ["快照接口已启用"] = "Snapshot interface enabled",
     ["方向原始值 %s 指针=0x%X | 偏移170 %s | 偏移1A0 %s"] = "Raw direction %s ptr=0x%X | offset170 %s | offset1A0 %s",
@@ -3544,7 +3549,7 @@ function Main:initMicro(cfg)
     self.micro_pool = Pool.new(Core, cfg, self.log)
     self.micro = Micro.new(Core, cfg, self.log, self.adapter, self.micro_pool,
         function(mon_id) return self:microSeed(mon_id) end)
-    -- 飞行技能池：与普通安全池同结构，按四段距离（0_1000/1000_1800/1800_2600/2600_3600）+ 3600_plus 记录飞行样本
+    -- 飞行技能池：与普通安全池同结构，按四段距离（0_1000/1000_1800/1800_2800/2800_4000）+ 4000_plus 记录飞行样本
     self.flying_pool = Pool.new(Core, cfg, self.log, "flying_skill")
     self.micro.flying_pool = self.flying_pool
     self.micro.isFlyingFn = function(mon) return self:isFlyingMonster(mon) end
@@ -3893,7 +3898,7 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx)
     local pool = self.micro_pool
     local skip = false
     if flying and self.flying_pool then
-        if ctx and ctx.distance == "3600_plus" then
+        if ctx and ctx.distance == "4000_plus" then
             skip = true
         else
             pool = self.flying_pool
@@ -3903,7 +3908,7 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx)
     pool:observe(mon.mon_id, a, b, p, m or 0,
         self.config.micro_observe_confidence or 0.25, ctx, "observe")
     self.log:info("observe_ab_" .. tostring(mon.mon_id),
-        "[观察] 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 方向=%s 距离=%s%s",
+        "[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
         tostring(a), tostring(b), p, m or 0,
         LogText.directionName(ctx and ctx.direction),
         ctx and ctx.distance or "?",
@@ -3990,7 +3995,7 @@ function Main:recordObservedState(mon, s)
         local flying = self:isFlyingMonster(mon)
         local pool = self.micro_pool
         if flying and self.flying_pool then
-            if not (s.ctx and s.ctx.distance == "3600_plus") then
+            if not (s.ctx and s.ctx.distance == "4000_plus") then
                 pool = self.flying_pool
             else
                 pool = nil
@@ -4287,7 +4292,7 @@ function Main:sample(now)
                     self.log:info("map",
                         "地图切换 %d → %d，%s，据点地图强制关闭学习",
                         self.last_map, frame.map_id,
-                        learningOn and "已保存连招写盘并清空内存重置状态" or "已清空内存重置状态")
+                        learningOn and LogText.word("已保存连招写盘并清空内存重置状态", "combos saved to disk and memory cleared, states reset") or LogText.word("已清空内存重置状态", "memory cleared and states reset"))
                 else
                     self.log:info("map",
                         "地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）",
@@ -5249,10 +5254,10 @@ function Micro:flyingNow(mon)
     return self.isFlyingFn(mon) == true
 end
 
--- 飞行状态下选招走飞行技能池（四段距离内；3600_plus 回退普通池）
+-- 飞行状态下选招走飞行技能池（四段距离内；4000_plus 回退普通池）
 function Micro:pickPool(flying, context)
     local distance = (type(context) == "table") and context.distance or context
-    if flying and self.flying_pool and context and distance ~= "3600_plus" then
+    if flying and self.flying_pool and context and distance ~= "4000_plus" then
         return self.flying_pool
     end
     return self.pool
@@ -5262,7 +5267,7 @@ end
 function Micro:observePool(state, mon)
     if state.flying and self.flying_pool then
         local dist = state.context and state.context.distance
-        if dist == "3600_plus" then return nil end
+        if dist == "4000_plus" then return nil end
         return self.flying_pool
     end
     return self.pool
@@ -5311,12 +5316,12 @@ function Micro:distanceOf(d)
         return "0_1000"
     elseif d < 1800 then
         return "1000_1800"
-    elseif d < 2600 then
-        return "1800_2600"
-    elseif d < 3600 then
-        return "2600_3600"
+    elseif d < 2800 then
+        return "1800_2800"
+    elseif d < 4000 then
+        return "2800_4000"
     end
-    return "3600_plus"
+    return "4000_plus"
 end
 
 -- 方向记录 + 距离池上下文：四向 + 四段距离 + plus（方向不参与选招）
@@ -5430,6 +5435,7 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
     state.b = b_fsm
     state.is_bridge = is_bridge and true or false
     state.start = now
+    state.read_after = now + (self.config.micro_read_delay or 0.8)
     state.learn_until = now + (self.config.micro_learn_window or 2.0)
     state.p_acc = 0
     state.m_acc = 0
@@ -5485,19 +5491,24 @@ function Micro:trackTransition(mon, player, state, now)
             and tp:isAction(mon.mon_id, mon.fsm)) == true
     end
     -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
+    -- 多人模式下的 mon.party_p_loss 是已过滤 DoT 的队伍直接伤害，同样算命中；
     -- 中毒/灼烧等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
     local direct = player and player.direct_p_loss
-    local p_loss
+    local localLoss
     if direct ~= nil then
-        p_loss = tonumber(direct) or 0
+        localLoss = tonumber(direct) or 0
     else
-        p_loss = tonumber(player and player.p_loss) or 0
+        localLoss = tonumber(player and player.p_loss) or 0
     end
+    local partyLoss = tonumber(mon.party_p_loss) or 0
+    local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
-            if not SkillUtil.isForbidden(self.config, mon.fsm) then
+            -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
+            if not SkillUtil.isForbidden(self.config, mon.fsm)
+                and not SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
                 if self.transition_pool and self.config.transition_pool_enabled ~= false then
                     self.transition_pool:markHit(mon.mon_id, mon.fsm)
                 end
@@ -5517,6 +5528,7 @@ function Micro:settleTransition(mon, a_fsm, state, now, takeover)
     local tp = self.transition_pool
     local tpOn = tp and self.config.transition_pool_enabled ~= false
     if SkillUtil.isForbidden(self.config, a_fsm) then return end
+    if SkillUtil.isForbiddenTHK(self.config, a_fsm) then return end
     local minTime = self.config.transition_min_action_time or self.config.micro_min_action_time or 0.2
     if (now - (state.a_since or now)) < minTime then return end
     if state.a_hit then
@@ -5569,6 +5581,7 @@ function Micro:repeatOrRelease(state, mon, now)
         state.busy = true
         state.expected = state.b
         state.start = now
+        state.read_after = now + (cfg.micro_read_delay or 0.8)
         state.learn_until = now + (cfg.micro_learn_window or 2.0)
         state.p_acc = 0
         state.m_acc = 0
@@ -5661,7 +5674,11 @@ function Micro:update(mon, player, now, allowNew)
         -- 按 B 结算时的实际距离归池：命中更远时由池层迁移处理
         state.context = state.context or {}
         state.context.distance = self:distanceOf(state.damage_distance or mon.distance)
-        if (state.seen_b and mon.fsm ~= state.expected) or now >= (state.learn_until or 0) then
+        -- 接管写入后的延迟读取窗口：动作值太快的招可能瞬间切换，
+        -- 延迟 micro_read_delay 秒后再判定动作变化（伤害仍按 B 执行帧累计）
+        local readReady = now >= (state.read_after or 0)
+        if (readReady and state.seen_b and mon.fsm ~= state.expected)
+            or now >= (state.learn_until or 0) then
             self:repeatOrRelease(state, mon, now)
         end
         return
@@ -5858,9 +5875,9 @@ static const char kFileData12[] = R"MHWS_12_END(-- ai/micro_pool.lua
 -- 选招：当前距离池软优先
 --   0_1000 -> 0_1000 优先，1000_1800 也可选
 --   1000_1800 -> 1000_1800
---   1800_2600 -> 1800_2600
---   2600_3600 -> 2600_3600
---   > 3600 -> 3600_plus（记录/选招归入最远池 2600_3600）
+--   1800_2800 -> 1800_2800
+--   2800_4000 -> 2800_4000
+--   > 4000 -> 4000_plus（记录/选招归入最远池 2800_4000）
 --
 -- 选招时把允许的距离池合并后，再按伤害/爆发/范围评分。
 -- =============================================================================
@@ -5873,9 +5890,9 @@ Pool.SCHEMA = 3
 
 local DIST_NEAR = "0_1000"
 local DIST_MID = "1000_1800"
-local DIST_FAR = "1800_2600"
-local DIST_VERY_FAR = "2600_3600"
-local DIST_PLUS = "3600_plus"
+local DIST_FAR = "1800_2800"
+local DIST_VERY_FAR = "2800_4000"
+local DIST_PLUS = "4000_plus"
 
 local ensureDir
 ensureDir = function(path)
@@ -5889,6 +5906,59 @@ ensureDir = function(path)
     if parent then ensureDir(parent) end
     ok = pcall(lfs.mkdir, path)
     return ok and lfs.attributes(path) ~= nil
+end
+
+-- 旧距离分段池迁移：把 entries[A][旧段] 合并到新段键（无对应数据时直接改名）
+local LEGACY_DISTANCE_KEYS = {
+    { old = "1800_2600", new = "1800_2800" },
+    { old = "2600_3600", new = "2800_4000" },
+    { old = "3600_plus", new = "4000_plus" },
+}
+
+local function mergeLegacyPool(dst, src)
+    for b, entry in pairs(src) do
+        local cur = dst[b]
+        if type(cur) ~= "table" then
+            dst[b] = entry
+        elseif type(entry) == "table" then
+            cur.samples = (cur.samples or 0) + (tonumber(entry.samples) or 0)
+            cur.hits = (cur.hits or 0) + (tonumber(entry.hits) or 0)
+            cur.player_loss = (cur.player_loss or 0) + (tonumber(entry.player_loss) or 0)
+            cur.monster_loss = (cur.monster_loss or 0) + (tonumber(entry.monster_loss) or 0)
+            cur.bursts = (cur.bursts or 0) + (tonumber(entry.bursts) or 0)
+            cur.max_hit = math.max(tonumber(cur.max_hit) or 0, tonumber(entry.max_hit) or 0)
+            cur.observe_samples = (cur.observe_samples or 0) + (tonumber(entry.observe_samples) or 0)
+            cur.observe_hits = (cur.observe_hits or 0) + (tonumber(entry.observe_hits) or 0)
+            cur.observe_p = (cur.observe_p or 0) + (tonumber(entry.observe_p) or 0)
+            if type(entry.dir_weights) == "table" then
+                cur.dir_weights = cur.dir_weights or {}
+                for dk, dv in pairs(entry.dir_weights) do
+                    cur.dir_weights[dk] = (cur.dir_weights[dk] or 0) + (tonumber(dv) or 0)
+                end
+            end
+        end
+    end
+end
+
+local function migrateLegacyDistances(data)
+    local changed = false
+    for _, row in pairs(data.entries or {}) do
+        if type(row) == "table" then
+            for _, map in ipairs(LEGACY_DISTANCE_KEYS) do
+                local oldPool = row[map.old]
+                if type(oldPool) == "table" then
+                    if type(row[map.new]) ~= "table" then
+                        row[map.new] = oldPool
+                    else
+                        mergeLegacyPool(row[map.new], oldPool)
+                    end
+                    row[map.old] = nil
+                    changed = true
+                end
+            end
+        end
+    end
+    return changed
 end
 
 function Pool.new(core, config, log, subdir)
@@ -5935,6 +6005,8 @@ function Pool:load(mon_id)
         if incompatible then data.dirty = true end
     end
     data.entries = data.entries or {}
+    -- 旧距离池键迁移到新分段（1800_2600→1800_2800、2600_3600→2800_4000、3600_plus→4000_plus）
+    if migrateLegacyDistances(data) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
     -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
@@ -6428,7 +6500,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     data.dirty = true
 
     self.log:info("micro_learn",
-        "[单招] 学习 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        "[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
         tostring(a_fsm), tostring(b_fsm), p, m, hit,
         LogText.directionName(context and context.direction),
         context and context.distance or "?",
@@ -7177,7 +7249,7 @@ function Learner:settle(window, endPlayer, endMonster, now, reason)
     if reason == "timeout" then self.stats.timeout = self.stats.timeout + 1 end
     if self.log then
         self.log:debug("reglearn_" .. tostring(window.table_id) .. "_" .. tostring(window.option),
-            "[寄存器学习] %s %s 选项=%d 玩家伤害=%.3f 怪物伤害=%.3f（%s）",
+            "[寄存器学习] %s %s 选项=%d 玩家掉血=%.3f 怪物掉血=%.3f（%s）",
             tostring(window.mon_id), tostring(window.table_id), window.option or 0,
             playerLoss, monsterLoss, require("ai.log_text").reasonName(reason))
     end
@@ -7870,7 +7942,7 @@ function SkillUtil.dedupeConsecutive(seq)
     return out
 end
 
--- 把这一帧/这段窗口的玩家伤害 p 与怪物伤害 m 累计到 dst（p/m/hit 字段）
+-- 把这一帧/这段窗口的玩家掉血 p 与怪物掉血 m 累计到 dst（p/m/hit 字段）
 function SkillUtil.addDamage(dst, p, m, hitThreshold)
     p = tonumber(p) or 0
     m = tonumber(m) or 0
