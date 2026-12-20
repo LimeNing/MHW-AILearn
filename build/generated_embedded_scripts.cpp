@@ -1485,6 +1485,8 @@ Config.micro_a_ratio_threshold = 0.5 -- 伤害动作 / (伤害动作+待机动�
 Config.micro_a_unknown_allow = false -- 样本不足（a_damage+a_idle < micro_a_min_samples）时不允许探索代理
 Config.micro_a_damage_step = 4       -- A 直接命中一次增加的伤害动作权重（待机仍 +1，避免空招过多压占比）
 Config.micro_a_idle_step = 1         -- A 自然出招未命中一次增加的待机动作权重
+Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
+Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
 Config.micro_repeat_chance = 0.5     -- B 高伤后复读一次的概率
@@ -6102,6 +6104,27 @@ function Pool:load(mon_id)
     if migrateLegacyDistances(data) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
+    -- 攻击/待机权重上限裁剪（历史存档超限值也收回到上限）
+    local dmgCap = tonumber(self.config.micro_a_damage_cap) or 52
+    local idleCap = tonumber(self.config.micro_a_idle_cap) or 51
+    if dmgCap > 0 then
+        for key, value in pairs(data.a_damage) do
+            local n = tonumber(value) or 0
+            if n > dmgCap then
+                data.a_damage[key] = dmgCap
+                data.dirty = true
+            end
+        end
+    end
+    if idleCap > 0 then
+        for key, value in pairs(data.a_idle) do
+            local n = tonumber(value) or 0
+            if n > idleCap then
+                data.a_idle[key] = idleCap
+                data.dirty = true
+            end
+        end
+    end
     -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
     -- if type(data.no_damage) ~= "table" then data.no_damage = {} end
     self.cache[mon_id] = data
@@ -6442,7 +6465,10 @@ function Pool:addADamage(mon_id, a_fsm)
     if type(data.a_damage) ~= "table" then data.a_damage = {} end
     local step = tonumber(self.config.micro_a_damage_step) or 4
     if step <= 0 then step = 4 end
-    data.a_damage[key] = (tonumber(data.a_damage[key]) or 0) + step
+    local cap = tonumber(self.config.micro_a_damage_cap) or 52
+    local value = (tonumber(data.a_damage[key]) or 0) + step
+    if cap > 0 and value > cap then value = cap end
+    data.a_damage[key] = value
     data.dirty = true
 end
 
@@ -6453,7 +6479,10 @@ function Pool:addAIdle(mon_id, a_fsm)
     if type(data.a_idle) ~= "table" then data.a_idle = {} end
     local step = tonumber(self.config.micro_a_idle_step) or 1
     if step <= 0 then step = 1 end
-    data.a_idle[key] = (tonumber(data.a_idle[key]) or 0) + step
+    local cap = tonumber(self.config.micro_a_idle_cap) or 51
+    local value = (tonumber(data.a_idle[key]) or 0) + step
+    if cap > 0 and value > cap then value = cap end
+    data.a_idle[key] = value
     data.dirty = true
 end
 

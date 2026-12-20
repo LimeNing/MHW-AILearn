@@ -144,6 +144,27 @@ function Pool:load(mon_id)
     if migrateLegacyDistances(data) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
+    -- 攻击/待机权重上限裁剪（历史存档超限值也收回到上限）
+    local dmgCap = tonumber(self.config.micro_a_damage_cap) or 52
+    local idleCap = tonumber(self.config.micro_a_idle_cap) or 51
+    if dmgCap > 0 then
+        for key, value in pairs(data.a_damage) do
+            local n = tonumber(value) or 0
+            if n > dmgCap then
+                data.a_damage[key] = dmgCap
+                data.dirty = true
+            end
+        end
+    end
+    if idleCap > 0 then
+        for key, value in pairs(data.a_idle) do
+            local n = tonumber(value) or 0
+            if n > idleCap then
+                data.a_idle[key] = idleCap
+                data.dirty = true
+            end
+        end
+    end
     -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
     -- if type(data.no_damage) ~= "table" then data.no_damage = {} end
     self.cache[mon_id] = data
@@ -484,7 +505,10 @@ function Pool:addADamage(mon_id, a_fsm)
     if type(data.a_damage) ~= "table" then data.a_damage = {} end
     local step = tonumber(self.config.micro_a_damage_step) or 4
     if step <= 0 then step = 4 end
-    data.a_damage[key] = (tonumber(data.a_damage[key]) or 0) + step
+    local cap = tonumber(self.config.micro_a_damage_cap) or 52
+    local value = (tonumber(data.a_damage[key]) or 0) + step
+    if cap > 0 and value > cap then value = cap end
+    data.a_damage[key] = value
     data.dirty = true
 end
 
@@ -495,7 +519,10 @@ function Pool:addAIdle(mon_id, a_fsm)
     if type(data.a_idle) ~= "table" then data.a_idle = {} end
     local step = tonumber(self.config.micro_a_idle_step) or 1
     if step <= 0 then step = 1 end
-    data.a_idle[key] = (tonumber(data.a_idle[key]) or 0) + step
+    local cap = tonumber(self.config.micro_a_idle_cap) or 51
+    local value = (tonumber(data.a_idle[key]) or 0) + step
+    if cap > 0 and value > cap then value = cap end
+    data.a_idle[key] = value
     data.dirty = true
 end
 
