@@ -1,0 +1,664 @@
+-- ai/micro_executor.lua
+-- =============================================================================
+-- 纯单招学习：只做「单步替换」，不维护连招状态机。
+--
+--   A 接近尾声 -> 查 SafePool[A] 的派生 B -> 强写 B -> 等 B 打完 -> 交还代理权
+--
+-- 写入 B 后开启 2 秒学习窗口，只累计玩家/怪物掉血，窗口结束按黑龙学习机
+-- 记一次 samples/player_loss/monster_loss；不代理后续动作。
+-- =============================================================================
+
+local SkillUtil = require("ai.skill_util")
+local LogText = require("ai.log_text")
+
+local Micro = {}
+Micro.__index = Micro
+
+function Micro.new(core, config, log, adapter, pool, seedFn)
+    local self = setmetatable({}, Micro)
+    self.core = core
+    self.config = config
+    self.log = log
+    self.adapter = adapter
+    self.pool = pool
+    self.seedFn = seedFn
+    self.enabled = config.micro_enabled ~= false
+    self.paused = false
+    self.states = {}
+    self.cooldowns = {}
+    self.chains = {}
+    self.stats = {
+        intercepts = 0,
+        hits = 0,
+        misses = 0,
+        repeats = 0,
+        learnings = 0,
+        skips = 0,
+        bridges = 0,
+    }
+    return self
+end
+
+function Micro:setConfig(config)
+    self.config = config
+    -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
+end
+
+function Micro:setEnabled(value)
+    self.enabled = value and true or false
+    self.paused = false
+    if not self.enabled then self:reset() end
+end
+
+function Micro:setPaused(value)
+    self.paused = value and true or false
+end
+
+function Micro:reset()
+    self.states = {}
+    self.cooldowns = {}
+    self.chains = {}
+end
+
+-- 当前是否判定为飞行（由 Main:isFlyingMonster 注入：dy 阈值 + 白名单灰区）
+function Micro:flyingNow(mon)
+    if not self.isFlyingFn or type(mon) ~= "table" then return false end
+    return self.isFlyingFn(mon) == true
+end
+
+-- 飞行状态下选招走飞行技能池（四段距离内；3600_plus 回退普通池）
+function Micro:pickPool(flying, context)
+    local distance = (type(context) == "table") and context.distance or context
+    if flying and self.flying_pool and context and distance ~= "3600_plus" then
+        return self.flying_pool
+    end
+    return self.pool
+end
+
+-- 飞行状态下学习窗口写入飞行技能池；飞行且 3600_plus 时跳过记录
+function Micro:observePool(state, mon)
+    if state.flying and self.flying_pool then
+        local dist = state.context and state.context.distance
+        if dist == "3600_plus" then return nil end
+        return self.flying_pool
+    end
+    return self.pool
+end
+
+function Micro:canAct(mon, player)
+    if not mon or type(mon.ptr) ~= "number" then return false end
+    if mon.dead or mon.hp_valid == false then return false end
+    if not player or player.dead or player.hp_valid == false then return false end
+    local ok = self.adapter:canIntervene(mon, player)
+    return ok and true or false
+end
+
+-- 血量阶段：benevolent（>70%，善意）/ wounded / low_hp / critical（<=70%，恶意）
+function Micro:phaseOf(mon)
+    local cfg = self.config
+    if cfg.micro_phase_enabled == false then
+        return "normal", nil
+    end
+
+    local name = "normal"
+    local hp = tonumber(mon and mon.hp)
+    local hpMax = tonumber(mon and mon.hp_max)
+    -- 血量读不到时不进入善意阶段，回退到 normal（保守恶意默认）
+    local ratio = (hp and hpMax and hpMax > 0) and (hp / hpMax) or nil
+
+    if ratio ~= nil then
+        if ratio <= (cfg.micro_phase_hp_critical or 0.25) then
+            name = "critical"
+        elseif ratio <= (cfg.micro_phase_hp_low_hp or 0.55) then
+            name = "low_hp"
+        elseif ratio <= (cfg.micro_phase_hp_wounded or 0.70) then
+            name = "wounded"
+        elseif ratio > (cfg.micro_phase_hp_benevolent or 0.70) then
+            name = "benevolent"
+        end
+    end
+
+    local profile = cfg.micro_phase_profile and cfg.micro_phase_profile[name]
+    return name, profile
+end
+
+function Micro:distanceOf(d)
+    d = tonumber(d) or 0
+    if d < 1000 then
+        return "0_1000"
+    elseif d < 1800 then
+        return "1000_1800"
+    elseif d < 2600 then
+        return "1800_2600"
+    elseif d < 3600 then
+        return "2600_3600"
+    end
+    return "3600_plus"
+end
+
+-- 方向记录 + 距离池上下文：四向 + 四段距离 + plus（方向不参与选招）
+function Micro:contextOf(mon, player)
+    local direction = self.adapter:directionOf(mon, player)
+    return {
+        direction = direction,
+        distance = self:distanceOf(mon and mon.distance),
+    }
+end
+
+function Micro:write(mon, fsm)
+    return self.adapter:setMonsterFSM(mon.ptr, fsm)
+end
+
+-- B 的排除判断：底层禁止动作（ForbiddenFSM / ForbiddenTHK）与过渡动作池
+function Micro:isBlockedB(mon_id, fsm)
+    return SkillUtil.isBlockedB(self.config, self.transition_pool, mon_id, fsm)
+end
+
+function Micro:bFilter(mon_id)
+    local cache = self.filter_cache
+    if not cache then
+        cache = {}
+        self.filter_cache = cache
+    end
+    local f = cache[mon_id]
+    if not f then
+        f = function(fsm) return not self:isBlockedB(mon_id, fsm) end
+        cache[mon_id] = f
+    end
+    return f
+end
+
+-- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
+function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
+    pool = pool or self:pickPool(flying, context)
+    local filter = self:bFilter(mon.mon_id)
+    local b, entry = pool:pick(mon.mon_id, a_fsm, profile, context, filter)
+    if not b then
+        b, entry = pool:pickGlobal(mon.mon_id, a_fsm, profile, context, filter)
+    end
+    if not b then
+        b = self:seedPick(mon.mon_id, a_fsm, flying)
+        entry = nil
+    end
+    if not b or b == a_fsm or self:isBlockedB(mon.mon_id, b) then
+        return nil, nil
+    end
+    return b, entry
+end
+
+-- 连招推进中的桥梁：A 从安全池选 B，写 B 并开启学习窗口；返回 B 供连招执行器等待
+function Micro:bridge(mon, player, a_fsm, now)
+    if type(mon) ~= "table" or type(a_fsm) ~= "number" then return nil end
+    -- 底层优先级最高：ForbiddenFSM / ForbiddenTHK 状态不代理（先于过渡动作池判断）
+    if SkillUtil.isForbidden(self.config, a_fsm) then return nil end
+    -- 底层优先级最高：A 为 ForbiddenTHK 状态时，桥梁也不代理（先于过渡动作池判断）
+    if self.config.micro_skip_nonattack ~= false
+        and SkillUtil.isForbiddenTHK(self.config, a_fsm) then
+        return nil
+    end
+    if not self:canAct(mon, player) then return nil end
+    -- [隔离：空伤害池] 桥梁不再按 no_damage 池排除 A（回退旧逻辑）
+    -- if self.config.micro_skip_nonattack ~= false
+    --     and self.pool:isNoDamage(mon.mon_id, a_fsm) then return nil end
+
+    -- 过渡动作池：A 为无命中/无伤害的过渡动作时不介入桥梁
+    local tp = self.transition_pool
+    if tp and self.config.transition_pool_enabled ~= false
+        and tp:isAction(mon.mon_id, a_fsm) then return nil end
+
+    local flying = self:flyingNow(mon)
+    local context = self:contextOf(mon, player)
+    local pool = self:pickPool(flying, context)
+    -- A 权重门（初始权重允许有限探索，权重归零后暂停兜底/种子代理）
+    if self.config.micro_a_weight_gate ~= false
+        and not pool:aAllowed(mon.mon_id, a_fsm) then
+        return nil
+    end
+    local phase, profile = self:phaseOf(mon)
+    local b = self:chooseB(mon, a_fsm, flying, profile, context, pool)
+    if not b then return nil end
+    if not self:write(mon, b) then return nil end
+    local curState = self.states[mon.ptr]
+    if curState and curState.last_fsm == a_fsm then
+        -- 被代理时也把 A 的过渡状态结算（仅在持续够久且无直接伤害时 markNoHit；不计待机比例）
+        self:settleTransition(mon, a_fsm, curState, now, true)
+    end
+
+    local state = self:startWindow(mon, player, now, a_fsm, b, true, flying)
+    state.phase = phase
+    state.context = context
+    self.stats.bridges = self.stats.bridges + 1
+    self.log:info("micro_bridge_" .. tostring(mon.mon_id),
+        "[单招] 连招桥梁 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组",
+        a_fsm, b, LogText.phaseName(phase),
+        LogText.directionName(context and context.direction), context and context.distance or "?")
+    return b
+end
+
+function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
+    local state = self.states[mon.ptr]
+    if not state then
+        state = {}
+        self.states[mon.ptr] = state
+    end
+    state.busy = true
+    state.expected = b_fsm
+    state.a = a_fsm
+    state.b = b_fsm
+    state.is_bridge = is_bridge and true or false
+    state.start = now
+    state.learn_until = now + (self.config.micro_learn_window or 2.0)
+    state.p_acc = 0
+    state.m_acc = 0
+    state.repeat_used = false
+    state.seen_b = false
+    state.skip_fsm = nil
+    state.last_fsm = mon.fsm
+    state.a_since = now
+    state.flying = (flying == nil) and self:flyingNow(mon) or (flying == true)
+    state.damage_distance = nil
+    state.party_acc = 0
+    state.party_distances = nil
+    -- [隔离：空伤害池] 实时命中跟踪字段已停用
+    -- state.a_p_acc = 0
+    -- state.a_hit = false
+    return state
+end
+
+--[[ [隔离：空伤害池] 整段 settleAction 已注释隔离，空伤害池不再记录/移除
+-- 一段 A 出招结束后的空伤害结算：
+--   本次动作期间命中过 -> 从空伤害池移除（命中时已实时移除，这里兜底）；
+--   持续够长且仍未命中 -> 记入空伤害池（后续不再代理该 A）。
+function Micro:settleAction(mon, a_fsm, a_since, now, hit)
+    if type(a_fsm) ~= "number" or type(mon) ~= "table" then return end
+    if hit then
+        self.pool:markDamaged(mon.mon_id, a_fsm, "action_hit")
+        return
+    end
+    local cfg = self.config
+    if cfg.ForbiddenFSM and cfg.ForbiddenFSM[a_fsm] then return end
+    local duration = now - (a_since or now)
+    if duration < (cfg.micro_min_action_time or 0.2) then return end
+    self.pool:markNoDamage(mon.mon_id, a_fsm, "action_no_damage")
+end
+--]]
+
+-- 过渡动作池：跟踪空闲阶段当前 A 的出招；切换下一招时结算
+function Micro:trackTransition(mon, player, state, now)
+    local hitThreshold = self.config.micro_hit_threshold or 0.02
+    if state.last_fsm ~= mon.fsm then
+        local prev = state.last_fsm
+        if type(prev) == "number" and prev ~= mon.fsm then
+            self:settleTransition(mon, prev, state, now)
+        end
+        state.last_fsm = mon.fsm
+        state.a_since = now
+        state.skip_fsm = nil
+        state.a_p_acc = 0
+        state.a_hit = false
+        -- 缓存当前 A 的池归属，避免触发判定时每帧查过渡池
+        local tp = self.transition_pool
+        state.a_transition = (tp ~= nil and self.config.transition_pool_enabled ~= false
+            and tp:isAction(mon.mon_id, mon.fsm)) == true
+    end
+    -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
+    -- 中毒/灼烧等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
+    local direct = player and player.direct_p_loss
+    local p_loss
+    if direct ~= nil then
+        p_loss = tonumber(direct) or 0
+    else
+        p_loss = tonumber(player and player.p_loss) or 0
+    end
+    if p_loss > 0 then
+        state.a_p_acc = (state.a_p_acc or 0) + p_loss
+        if not state.a_hit and state.a_p_acc >= hitThreshold then
+            state.a_hit = true
+            if not SkillUtil.isForbidden(self.config, mon.fsm) then
+                if self.transition_pool and self.config.transition_pool_enabled ~= false then
+                    self.transition_pool:markHit(mon.mon_id, mon.fsm)
+                end
+                -- A 直接命中：伤害动作样本 +1（类似飞行白名单 air）
+                local wpool = self:pickPool(self:flyingNow(mon), self:distanceOf(mon.distance))
+                if wpool and wpool.addADamage then
+                    wpool:addADamage(mon.mon_id, mon.fsm)
+                end
+                -- 一旦造成伤害：过渡池永久移出，缓存同步失效
+                state.a_transition = false
+            end
+        end
+    end
+end
+
+function Micro:settleTransition(mon, a_fsm, state, now, takeover)
+    local tp = self.transition_pool
+    local tpOn = tp and self.config.transition_pool_enabled ~= false
+    if SkillUtil.isForbidden(self.config, a_fsm) then return end
+    local minTime = self.config.transition_min_action_time or self.config.micro_min_action_time or 0.2
+    if (now - (state.a_since or now)) < minTime then return end
+    if state.a_hit then
+        -- 已在命中帧 markHit 移出过渡池，结算时不再重复计数
+        return
+    end
+    -- A 自然出招无直接伤害：待机动作样本 +1；被代理截断的 A 不计待机（避免误伤真实攻击）
+    if not takeover then
+        local wpool = self:pickPool(self:flyingNow(mon), self:distanceOf(mon.distance))
+        if wpool and wpool.addAIdle then
+            wpool:addAIdle(mon.mon_id, a_fsm)
+        end
+    end
+    if tpOn then tp:markNoHit(mon.mon_id, a_fsm) end
+end
+
+function Micro:repeatOrRelease(state, mon, now)
+    local cfg = self.config
+    local p = self.core.clamp(state.p_acc or 0, 0, 1)
+    local m = self.core.clamp(state.m_acc or 0, 0, 1)
+
+    local observePool = self:observePool(state, mon)
+    if observePool then
+        local partyP = self.core.clamp(state.party_acc or 0, 0, p)
+        if partyP > 0 and state.party_distances and #state.party_distances > 0 then
+            for _, d in ipairs(state.party_distances) do
+                local ctx = {
+                    direction = state.context and state.context.direction,
+                    distance = self:distanceOf(d),
+                }
+                observePool:observe(mon.mon_id, state.a, state.b, partyP, m, 1, ctx)
+            end
+            local localP = math.max(0, p - partyP)
+            if localP > 0 then
+                observePool:observe(mon.mon_id, state.a, state.b, localP, m, 1, state.context)
+            end
+        else
+            observePool:observe(mon.mon_id, state.a, state.b, p, m, 1, state.context)
+        end
+    end
+    -- 只标记 dirty；写盘交给 saveAll（越界保留/手动/模式切换），避免每学完一个 B 就同步写盘
+    self.stats.learnings = self.stats.learnings + 1
+    if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
+
+    if p >= (cfg.micro_repeat_damage or 0.25)
+        and not state.repeat_used
+        and not state.is_bridge
+        and math.random() < (cfg.micro_repeat_chance or 0.5)
+        and self:write(mon, state.b) then
+        state.busy = true
+        state.expected = state.b
+        state.start = now
+        state.learn_until = now + (cfg.micro_learn_window or 2.0)
+        state.p_acc = 0
+        state.m_acc = 0
+        state.party_acc = 0
+        state.party_distances = nil
+        state.seen_b = false
+        state.repeat_used = true
+        self.stats.repeats = self.stats.repeats + 1
+        self.log:info("micro_repeat_" .. tostring(mon.mon_id),
+            "[单招] %s 高伤复读 %d", tostring(mon.mon_id), state.b)
+        return
+    end
+
+    state.busy = false
+    state.expected = nil
+    -- 释放后让过渡池在下一空闲帧重新开始跟踪当前 A
+    state.last_fsm = nil
+    state.a_p_acc = 0
+    state.a_hit = false
+    local chain = self.chains[mon.ptr] or 0
+    if chain >= (cfg.micro_max_chain or 5) then
+        local rest = cfg.micro_chain_rest or 5.0
+        self.cooldowns[mon.ptr] = now + rest
+        self.chains[mon.ptr] = 0
+        self.log:info("micro_rest_" .. tostring(mon.mon_id),
+            "[单招] %s 连续成功代理 %d 次，交还 AI %.1fs", tostring(mon.mon_id), chain, rest)
+    else
+        self.cooldowns[mon.ptr] = now + (cfg.micro_cooldown or 2.0)
+    end
+end
+
+function Micro:seedPick(mon_id, exclude, flyingOnly)
+    if not self.seedFn then return nil end
+    local list = self.seedFn(mon_id) or {}
+    local choices = {}
+    for _, fsm in ipairs(list) do
+        if type(fsm) == "number" and fsm ~= exclude
+            and not self:isBlockedB(mon_id, fsm) then
+            local allow = true
+            if flyingOnly and self.flying_whitelist then
+                allow = self.flying_whitelist:isWhitelisted(mon_id, fsm)
+            end
+            if allow then choices[#choices + 1] = fsm end
+        end
+    end
+    if #choices == 0 then return nil end
+    return choices[math.random(#choices)]
+end
+
+function Micro:hasBusy()
+    for _, state in pairs(self.states) do
+        if state.busy then return true end
+    end
+    return false
+end
+
+function Micro:update(mon, player, now, allowNew)
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+
+    local state = self.states[mon.ptr]
+    if state and state.busy then
+        -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
+        if mon.fsm == state.expected then
+            if mon.is_target and player and player.p_loss and player.p_loss > 0 then
+                state.p_acc = (state.p_acc or 0) + player.p_loss
+            end
+            if mon.party_p_loss and mon.party_p_loss > 0 then
+                state.p_acc = (state.p_acc or 0) + mon.party_p_loss
+                state.party_acc = (state.party_acc or 0) + mon.party_p_loss
+                if mon.party_distances and #mon.party_distances > 0 then
+                    state.party_distances = state.party_distances or {}
+                    for _, d in ipairs(mon.party_distances) do
+                        local exists = false
+                        for _, ed in ipairs(state.party_distances) do
+                            if math.abs(ed - d) < 0.5 then exists = true; break end
+                        end
+                        if not exists then
+                            state.party_distances[#state.party_distances + 1] = d
+                        end
+                    end
+                end
+                -- 有伤害时记录伤害来源距离（队友受击用怪物到队友的距离）
+                if mon.party_distance then state.damage_distance = mon.party_distance end
+            end
+            if mon.m_loss and mon.m_loss > 0 then
+                state.m_acc = (state.m_acc or 0) + mon.m_loss
+            end
+            state.seen_b = true
+        end
+        -- 按 B 结算时的实际距离归池：命中更远时由池层迁移处理
+        state.context = state.context or {}
+        state.context.distance = self:distanceOf(state.damage_distance or mon.distance)
+        if (state.seen_b and mon.fsm ~= state.expected) or now >= (state.learn_until or 0) then
+            self:repeatOrRelease(state, mon, now)
+        end
+        return
+    end
+
+    -- 只对当前目标怪物掷骰；非目标小怪不代理，避免刷出大量“跳过”统计
+    if mon.is_target == false then return end
+
+    if not self.enabled or self.paused then return end
+
+    -- 过渡动作池：空闲阶段跟踪当前 A 的完整出招（无命中无伤害入池；造成伤害移出）
+    if not state then
+        state = {}
+        self.states[mon.ptr] = state
+    end
+    self:trackTransition(mon, player, state, now)
+
+    if allowNew == nil then allowNew = self.enabled end
+    if not allowNew then return end
+
+    --[[ [隔离：空伤害池] A 实时命中跟踪与切换结算已注释隔离（回退到无此逻辑的版本）
+    if not state then
+        state = {}
+        self.states[mon.ptr] = state
+    end
+    local hitThreshold = self.config.micro_hit_threshold or 0.02
+    local p_loss = tonumber(player and player.p_loss) or 0
+    if state.last_fsm ~= mon.fsm then
+        local prev_fsm = state.last_fsm
+        if type(prev_fsm) == "number" then
+            if p_loss > 0 then
+                state.a_p_acc = (state.a_p_acc or 0) + p_loss
+                if state.a_p_acc >= hitThreshold then state.a_hit = true end
+            end
+            self:settleAction(mon, prev_fsm, state.a_since, now, state.a_hit)
+            p_loss = 0
+        end
+        state.last_fsm = mon.fsm
+        state.a_since = now
+        state.skip_fsm = nil
+        state.a_p_acc = 0
+        state.a_hit = false
+    end
+    if p_loss > 0 then
+        state.a_p_acc = (state.a_p_acc or 0) + p_loss
+        if not state.a_hit and state.a_p_acc >= hitThreshold then
+            state.a_hit = true
+            self.pool:markDamaged(mon.mon_id, mon.fsm, "action_hit")
+        end
+    end
+    --]]
+
+    if now < (self.cooldowns[mon.ptr] or 0) then return end
+    if SkillUtil.isForbidden(self.config, mon.fsm) then return end
+
+    local elapsed = now - (state.a_since or now)
+    if elapsed < (self.config.micro_min_action_time or 0.2) then return end
+
+    local progress = tonumber(mon.progress) or 0
+    local frameEnd = tonumber(mon.frame_end) or 0
+    local trigger
+    if frameEnd > 0.001 then
+        -- 有动作帧数据时：必须既接近尾声，又只剩很少的帧，避免长前摇被提前代理
+        local remaining = frameEnd - (tonumber(mon.frame) or 0)
+        local window = math.max(
+            self.config.micro_trigger_remaining_frames or 2,
+            frameEnd * (self.config.micro_trigger_remaining_ratio or 0))
+        trigger = progress >= (self.config.micro_trigger_progress or 0.98)
+            and remaining <= window
+    else
+        -- 完全读不到动作帧时，才退回时间兜底
+        trigger = elapsed >= (self.config.micro_trigger_time or 1.5)
+    end
+    if not trigger then return end
+
+    -- 只有真的接近尾声、准备代理时才做安全闸门检查，减少每帧开销
+    if not self:canAct(mon, player) then return end
+
+    -- 同一动作已经决定跳过：不再反复尝试，直接交给原生 AI
+    if state.skip_fsm == mon.fsm then return end
+
+    -- A 为 ForbiddenTHK 状态时不代理 A->B（底层最高优先级，先于过渡动作池；
+    -- 替代原“无伤害/空伤害池”待机过滤）
+    if self.config.micro_skip_nonattack ~= false
+        and SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
+        state.skip_fsm = mon.fsm
+        self.log:info("micro_forbidden_thk_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
+            "[单招] 跳过 当前招=%d：底层禁用状态（ForbiddenTHK），不代理", mon.fsm)
+        return
+    end
+
+    -- 过渡动作池（state 中缓存）：A 属于过渡动作时不代理
+    if state.a_transition == true then
+        return
+    end
+
+    -- A 比例白名单门：明确样本足够后按伤害动作占比判定；样本不足允许探索
+    local flying = self:flyingNow(mon)
+    local pool = self:pickPool(flying, self:distanceOf(mon.distance))
+    if self.config.micro_a_weight_gate ~= false
+        and not pool:aAllowed(mon.mon_id, mon.fsm) then
+        state.skip_fsm = mon.fsm
+        local dmg, idle = pool:aACounts(mon.mon_id, mon.fsm)
+        self.log:info("micro_a_weight_zero_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
+            "[单招] 跳过 当前招=%d：当前招攻击占比不足（攻击=%d 待机=%d），暂停代理探索",
+            mon.fsm, dmg, idle)
+        return
+    end
+
+    local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
+    if math.random() > chance then
+        state.skip_fsm = mon.fsm
+        self.chains[mon.ptr] = 0
+        self.cooldowns[mon.ptr] = now + (self.config.micro_skip_cooldown or 3.0)
+        self.stats.skips = self.stats.skips + 1
+        self.log:info("micro_skip_" .. tostring(mon.mon_id),
+            "[单招] 跳过 当前招=%d，交给原生 AI", mon.fsm)
+        return
+    end
+
+    local phase, profile = self:phaseOf(mon)
+    local context = self:contextOf(mon, player)
+    local b, entry = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
+    if not b then return end
+
+    if not self:write(mon, b) then
+        self.cooldowns[mon.ptr] = now + 0.3
+        return
+    end
+    -- 被代理时也把 A 的过渡状态结算（仅在持续够久且无直接伤害时 markNoHit；不计待机比例）
+    self:settleTransition(mon, mon.fsm, state, now, true)
+
+    local active = self:startWindow(mon, player, now, mon.fsm, b)
+    active.phase = phase
+    active.context = context
+    self.chains[mon.ptr] = (self.chains[mon.ptr] or 0) + 1
+    self.stats.intercepts = self.stats.intercepts + 1
+    self.log:info("micro_do_" .. tostring(mon.mon_id),
+        "[单招] %s 代理当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s | 样本=%s",
+        tostring(mon.mon_id), mon.fsm, b, LogText.phaseName(phase),
+        LogText.directionName(context and context.direction), context and context.distance or "?",
+        entry and tostring(entry.samples) or "0")
+end
+
+    -- 诊断：无视触发进度，直接对当前 A 选一个 B
+function Micro:force(mon, player, now)
+    if not self.enabled then return false, "disabled" end
+    if not self:canAct(mon, player) then return false, "guard" end
+    local phase, profile = self:phaseOf(mon)
+    local context = self:contextOf(mon, player)
+    local flying = self:flyingNow(mon)
+    local pool = self:pickPool(flying, context)
+    local b = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
+    if not b then return false, "empty_pool" end
+    if not self:write(mon, b) then return false, "write_failed" end
+    local state = self:startWindow(mon, player, now, mon.fsm, b)
+    state.phase = phase
+    state.context = context
+    self.stats.intercepts = self.stats.intercepts + 1
+    self.log:info("micro_force_" .. tostring(mon.mon_id),
+        "[单招] 强制 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s",
+        mon.fsm, b, LogText.phaseName(phase),
+        LogText.directionName(context and context.direction), context and context.distance or "?")
+    return true
+end
+
+function Micro:summary(english)
+    local en = english
+    if en == nil then en = LogText.isEnglish() end
+    if en then
+        local tag = self.paused and "Single-skill learning (paused): " or "Single-skill learning: "
+        return tag .. string.format(
+            "control %d | skip %d | bridge %d | hit %d | miss %d | repeat %d | learn %d",
+            self.stats.intercepts, self.stats.skips, self.stats.bridges, self.stats.hits,
+            self.stats.misses, self.stats.repeats, self.stats.learnings)
+    end
+    local tag = self.paused and "单招学习（暂停）：" or "单招学习："
+    return tag .. string.format("代理 %d | 跳过 %d | 桥梁 %d | 命中 %d | 未命中 %d | 复读 %d | 学习 %d",
+        self.stats.intercepts, self.stats.skips, self.stats.bridges, self.stats.hits,
+        self.stats.misses, self.stats.repeats, self.stats.learnings)
+end
+
+return Micro

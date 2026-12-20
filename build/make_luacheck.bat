@@ -1,0 +1,6 @@
+@echo off
+cd /d "%~dp0.."
+call "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat" >nul
+if not exist build\luacheck mkdir build\luacheck
+cl /nologo /O1 /MD /Fe:build\lua_check.exe /Fo:build\luacheck\\ deps\engine\lua\src\lapi.c deps\engine\lua\src\lauxlib.c deps\engine\lua\src\lbaselib.c deps\engine\lua\src\lcode.c deps\engine\lua\src\lcorolib.c deps\engine\lua\src\lctype.c deps\engine\lua\src\ldblib.c deps\engine\lua\src\ldebug.c deps\engine\lua\src\ldo.c deps\engine\lua\src\ldump.c deps\engine\lua\src\lfs.c deps\engine\lua\src\lfunc.c deps\engine\lua\src\lgc.c deps\engine\lua\src\linit.c deps\engine\lua\src\liolib.c deps\engine\lua\src\llex.c deps\engine\lua\src\lmathlib.c deps\engine\lua\src\lmem.c deps\engine\lua\src\loadlib.c deps\engine\lua\src\lobject.c deps\engine\lua\src\lopcodes.c deps\engine\lua\src\loslib.c deps\engine\lua\src\lparser.c deps\engine\lua\src\lstate.c deps\engine\lua\src\lstring.c deps\engine\lua\src\lstrlib.c deps\engine\lua\src\ltable.c deps\engine\lua\src\ltablib.c deps\engine\lua\src\ltm.c deps\engine\lua\src\lua.c deps\engine\lua\src\lundump.c deps\engine\lua\src\lutf8lib.c deps\engine\lua\src\lvm.c deps\engine\lua\src\lzio.c
+

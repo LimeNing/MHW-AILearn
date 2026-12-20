@@ -1,0 +1,707 @@
+-- ai/micro_pool.lua
+-- =============================================================================
+-- 单招安全池（按距离分池）
+--
+--   entries[A][distance][B] = {
+--       samples, hits, player_loss, monster_loss, bursts, max_hit,
+--       dir_weights, -- 只记录方向，不参与选招
+--   }
+--
+-- 选招：当前距离池软优先
+--   0_1000 -> 0_1000 优先，1000_1800 也可选
+--   1000_1800 -> 1000_1800
+--   1800_2600 -> 1800_2600
+--   2600_3600 -> 2600_3600
+--   > 3600 -> 3600_plus（记录/选招归入最远池 2600_3600）
+--
+-- 选招时把允许的距离池合并后，再按伤害/爆发/范围评分。
+-- =============================================================================
+
+local LogText = require("ai.log_text")
+
+local Pool = {}
+Pool.__index = Pool
+Pool.SCHEMA = 3
+
+local DIST_NEAR = "0_1000"
+local DIST_MID = "1000_1800"
+local DIST_FAR = "1800_2600"
+local DIST_VERY_FAR = "2600_3600"
+local DIST_PLUS = "3600_plus"
+
+local ensureDir
+ensureDir = function(path)
+    if _G.MHW_AILearn_DiskEnabled ~= true then return false end
+    if type(path) ~= "string" or path == "" or path == "." then return false end
+    if lfs and lfs.attributes and lfs.attributes(path) then return true end
+    if not (lfs and lfs.mkdir) then return false end
+    local ok = pcall(lfs.mkdir, path)
+    if ok and lfs.attributes(path) then return true end
+    local parent = path:match("^(.*)/[^/]+$")
+    if parent then ensureDir(parent) end
+    ok = pcall(lfs.mkdir, path)
+    return ok and lfs.attributes(path) ~= nil
+end
+
+function Pool.new(core, config, log, subdir)
+    local self = setmetatable({}, Pool)
+    self.core = core
+    self.config = config
+    self.log = log
+    self.subdir = subdir or "micro"
+    self.dir = (config.data_dir or "MHW-AILearn/data") .. "/" .. self.subdir
+    self.cache = {}
+    self._pick_cache = {}
+    ensureDir(self.dir)
+    return self
+end
+
+function Pool:setConfig(config)
+    self.config = config
+    local dir = (config.data_dir or "MHW-AILearn/data") .. "/" .. (self.subdir or "micro")
+    if dir ~= self.dir then
+        self.dir = dir
+        self.cache = {}
+        ensureDir(self.dir)
+    end
+    -- F9 改参数（如 micro_fallback_min_damage）后候选缓存全部失效
+    self._pick_cache = {}
+end
+
+function Pool:path(mon_id)
+    return self.dir .. "/" .. tostring(mon_id) .. ".lua"
+end
+
+function Pool:load(mon_id)
+    local cached = self.cache[mon_id]
+    if cached then return cached end
+
+    local data = self.core.loadLuaFile(self:path(mon_id))
+    local incompatible = type(data) == "table" and data.schema ~= Pool.SCHEMA
+    if type(data) ~= "table" or data.schema ~= Pool.SCHEMA then
+        data = {
+            schema = Pool.SCHEMA,
+            mon_id = mon_id,
+            entries = {},
+        }
+        if incompatible then data.dirty = true end
+    end
+    data.entries = data.entries or {}
+    data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
+    data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
+    -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
+    -- if type(data.no_damage) ~= "table" then data.no_damage = {} end
+    self.cache[mon_id] = data
+    -- self:mergeNoDamage(mon_id)
+    return data
+end
+
+function Pool:save(mon_id, reason)
+    local data = self.cache[mon_id]
+    if not data or not data.dirty then return true end
+    if not (self.core and self.core.diskEnabled) then
+        data.dirty = nil
+        return true
+    end
+
+    data.updated_at = os.time()
+    data.dirty = nil
+    local header = string.format("-- MHW Micro SafePool | %s | %s", tostring(mon_id), tostring(reason or "auto"))
+    local content = header .. "\nreturn " .. self.core.encode(data) .. "\n"
+    local ok, err = self.core.writeFileAtomic(self:path(mon_id), content)
+    data.dirty = not ok
+
+    if not ok then
+        self.log:error("micro_save", "保存 %s 失败: %s", tostring(mon_id), tostring(err))
+        return false
+    end
+    self.log:debug("micro_save", "已保存单招安全池 %s", tostring(mon_id))
+    return true
+end
+
+function Pool:saveAll(reason)
+    for mon_id in pairs(self.cache) do
+        self:save(mon_id, reason)
+    end
+end
+
+local function scoreOf(cfg, entry, profile, priority)
+    local samples = tonumber(entry.samples) or 0
+    local p = tonumber(entry.player_loss) or 0
+    local m = tonumber(entry.monster_loss) or 0
+    local hits = tonumber(entry.hits) or 0
+    local bursts = tonumber(entry.bursts) or 0
+    local prior = cfg.micro_prior_samples or 4
+    local selfWeight = (cfg.micro_self_weight or 0.25)
+        * ((profile and profile.self_weight) or 1)
+    local burstWeight = (cfg.micro_burst_weight or cfg.micro_burst_bonus or 0.6)
+        * ((profile and profile.burst_bonus) or 1)
+    local damageWeight = (cfg.micro_damage_weight or 1.0)
+        * ((profile and profile.damage_weight) or 1)
+    local aoeWeight = (cfg.micro_aoe_weight or 1.8)
+        * ((profile and profile.aoe_weight) or 1)
+    local hitWeight = (profile and profile.hit_weight) or 0
+    local deflectWeight = (profile and profile.deflect_weight) or 0
+
+    local burstRate = samples > 0 and (bursts / samples) or 0
+    local hitRate = hits / (samples + prior)
+    -- 无伤窗口率（samples - hits 的净占比）作为“命中但无伤害/被见切无敌帧”的代理
+    local noHitRate = 0
+    if samples > 0 then
+        noHitRate = math.max(0, samples - hits) / (samples + prior)
+    end
+    local aoe = tonumber(entry.max_hit) or 0
+    if aoe < 0 then aoe = 0 elseif aoe > 1 then aoe = 1 end
+
+    local damage = p / (samples + prior)
+    local taken = m / (samples + prior)
+    -- benefit：玩家损失相关（平均伤害、爆发率、单次大伤害、命中率、距离优先），
+    -- 其方向由阶段 profile.orientation 决定（善意=-1 时越低越好）；
+    -- cost：怪物自损，独立于方向始终惩罚，善意/恶意都会回避怪物自己掉血。
+    local benefit = damageWeight * damage
+        + burstWeight * burstRate
+        + aoeWeight * aoe
+        + hitWeight * hitRate
+        + (cfg.micro_distance_priority_bonus or 0) * (priority or 0)
+        - deflectWeight * noHitRate
+    local cost = selfWeight * taken
+    return benefit, cost
+end
+
+-- 动态强度 + 阶段 profile + 最高概率上限
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+-- pickWeighted 复用缓冲表，避免每次选招都新建 values/weights 表
+local scratchValues, scratchWeights = {}, {}
+
+local function pickWeighted(cfg, list, profile, context)
+    local n = #list
+    if n == 0 then return nil end
+    if n == 1 then return list[1] end
+
+    local prior = cfg.micro_prior_samples or 4
+    local baseStrength = cfg.micro_strength or 2
+    local minScale = cfg.micro_strength_min_scale or 0.55
+    local orientation = (cfg.micro_orientation or 1)
+        * ((profile and profile.orientation) or 1)
+    local profileStrength = (profile and profile.strength) or 1
+
+    local values, weights = scratchValues, scratchWeights
+    local sum = 0
+    for i, item in ipairs(list) do
+        local samples = tonumber(item.entry.samples) or 0
+        local confidence = samples / (samples + prior)
+        local strength = baseStrength
+            * (minScale + (1 - minScale) * confidence)
+            * profileStrength
+        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority)
+        local value = math.exp(strength * (orientation * benefit - cost))
+        values[i] = value
+        sum = sum + value
+    end
+
+    local invN = 1 / n
+    local invSum = (sum > 0 and sum == sum) and (1 / sum) or nil
+    local exploration = clamp(
+        (profile and profile.exploration) or cfg.micro_exploration or 0.3,
+        0.05, 1.0)
+    -- 先保留探索，再对最终概率做上限
+    for i = 1, n do
+        local p = invSum and (values[i] * invSum) or invN
+        weights[i] = exploration * invN + (1 - exploration) * p
+    end
+
+    local cap = cfg.micro_max_pick_prob or 1
+    if cap > 0 and cap < 1 then
+        local maxWeight = 0
+        for i = 1, n do
+            if weights[i] > maxWeight then maxWeight = weights[i] end
+        end
+        if maxWeight > cap then
+            local lambda = (maxWeight - cap) / (maxWeight - 1 / n)
+            lambda = clamp(lambda, 0, 1)
+            for i = 1, n do
+                weights[i] = (1 - lambda) * weights[i] + lambda / n
+            end
+        end
+    end
+
+    local r, acc = math.random(), 0
+    local chosen = list[n]
+    for i = 1, n do
+        acc = acc + weights[i]
+        if r <= acc then
+            chosen = list[i]
+            break
+        end
+    end
+    return chosen
+end
+
+-- 按可选过滤函数筛选候选（返回 true 表示允许作为 B）
+local function filterCandidates(list, filter)
+    if not filter then return list end
+    local n = #list
+    -- 常见路径：没有候选被过滤时直接复用原列表，避免每次选招都新建候选表。
+    for i = 1, n do
+        if not filter(list[i].fsm) then
+            local out = {}
+            for j = 1, n do
+                local item = list[j]
+                if filter(item.fsm) then out[#out + 1] = item end
+            end
+            return out
+        end
+    end
+    return list
+end
+
+-- 当前距离池软优先，近池可选近池+中池
+local function normalizeDistance(d)
+    if d == DIST_PLUS then return DIST_VERY_FAR end
+    if d == DIST_NEAR or d == DIST_MID or d == DIST_FAR or d == DIST_VERY_FAR then return d end
+    return DIST_NEAR
+end
+
+local function allowedDistances(current)
+    current = normalizeDistance(current)
+    if current == DIST_NEAR then
+        return { DIST_NEAR, DIST_MID }
+    end
+    return { current }
+end
+
+local function copyEntry(entry)
+    local out = {}
+    for k, v in pairs(entry) do
+        if k == "dir_weights" and type(v) == "table" then
+            out.dir_weights = {}
+            for dk, dv in pairs(v) do out.dir_weights[dk] = dv end
+        else
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function mergeInto(dst, src)
+    dst.samples = (dst.samples or 0) + (tonumber(src.samples) or 0)
+    dst.hits = (dst.hits or 0) + (tonumber(src.hits) or 0)
+    dst.player_loss = (dst.player_loss or 0) + (tonumber(src.player_loss) or 0)
+    dst.monster_loss = (dst.monster_loss or 0) + (tonumber(src.monster_loss) or 0)
+    dst.bursts = (dst.bursts or 0) + (tonumber(src.bursts) or 0)
+    local maxHit = tonumber(src.max_hit) or 0
+    if maxHit > (tonumber(dst.max_hit) or 0) then dst.max_hit = maxHit end
+
+    if type(src.dir_weights) == "table" then
+        dst.dir_weights = dst.dir_weights or {}
+        for dk, dv in pairs(src.dir_weights) do
+            dst.dir_weights[dk] = (dst.dir_weights[dk] or 0) + (tonumber(dv) or 0)
+        end
+    end
+end
+
+-- 只取当前距离池
+local function collectPool(row, dist, a_fsm, priority)
+    local list = {}
+    local pool = type(row) == "table" and row[dist] or nil
+    if type(pool) ~= "table" then return list end
+
+    for b, entry in pairs(pool) do
+        if type(b) == "number" and type(entry) == "table" and b ~= a_fsm then
+            list[#list + 1] = {
+                fsm = b,
+                entry = entry,
+                priority = priority or 0,
+            }
+        end
+    end
+    return list
+end
+
+local function buildPickList(data, a_fsm, current)
+    local row = data.entries[tostring(a_fsm)]
+    if type(row) ~= "table" then return nil end
+    local list, index = {}, {}
+    for i, dist in ipairs(allowedDistances(current)) do
+        local priority = (i == 1) and 1.0 or ((i == 2) and 0.5 or 0.25)
+        for _, item in ipairs(collectPool(row, dist, a_fsm, priority)) do
+            local prev = index[item.fsm]
+            if not prev or item.priority > prev.priority then
+                index[item.fsm] = item
+            end
+        end
+    end
+    for _, item in pairs(index) do list[#list + 1] = item end
+    if #list == 0 then return nil end
+    return list
+end
+
+local function buildGlobalList(data, current, minDamage)
+    local list, index = {}, {}
+    for i, dist in ipairs(allowedDistances(current)) do
+        local priority = (i == 1) and 1.0 or ((i == 2) and 0.5 or 0.25)
+        for a_fsm, row in pairs(data.entries) do
+            local items = collectPool(row, dist, tonumber(a_fsm), priority)
+            for _, item in ipairs(items) do
+                if (tonumber(item.entry.player_loss) or 0) >= minDamage then
+                    local prev = index[item.fsm]
+                    if not prev then
+                        index[item.fsm] = item
+                    elseif item.priority > prev.priority then
+                        index[item.fsm] = item
+                    elseif item.priority == prev.priority then
+                        if not prev.merged then
+                            prev.entry = copyEntry(prev.entry)
+                            prev.merged = true
+                        end
+                        mergeInto(prev.entry, item.entry)
+                    end
+                end
+            end
+        end
+    end
+    for _, item in pairs(index) do list[#list + 1] = item end
+    return list
+end
+
+-- 按 data.version 失效的候选缓存；observe 会使 version+1，setConfig 清空全部缓存
+function Pool:pickCache(data, mon_id)
+    local ver = data.version or 0
+    local c = self._pick_cache[mon_id]
+    if not c or c.ver ~= ver then
+        c = { ver = ver, by_a = {}, global = {} }
+        self._pick_cache[mon_id] = c
+    end
+    return c
+end
+
+function Pool:pick(mon_id, a_fsm, profile, context, filter)
+    local data = self:load(mon_id)
+    --[[ [隔离：空伤害池] 选招不再按 no_damage 池排除 A
+    if self.config.micro_skip_nonattack ~= false then
+        local noDamage = data.no_damage
+        if type(noDamage) == "table" and noDamage[a_fsm] ~= nil then return nil end
+    end
+    --]]
+    local current = normalizeDistance(context and context.distance or DIST_NEAR)
+    local cache = self:pickCache(data, mon_id)
+    local key = tostring(a_fsm) .. "|" .. current
+    local list = cache.by_a[key]
+    if list == nil then
+        list = buildPickList(data, a_fsm, current) or false
+        cache.by_a[key] = list
+    end
+    if not list then return nil end
+    local candidates = filterCandidates(list, filter)
+    if #candidates == 0 then return nil end
+    local chosen = pickWeighted(self.config, candidates, profile, context)
+    if not chosen then return nil end
+    return chosen.fsm, chosen.entry
+end
+
+-- 当前 A 在该池是否已有历史条目（任一距离池有 B 记录即可）
+function Pool:hasA(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return false end
+    local data = self:load(mon_id)
+    local row = data.entries[tostring(a_fsm)]
+    return type(row) == "table" and next(row) ~= nil
+end
+
+-- A 白名单（伤害动作 vs 待机动作，类似飞行白名单的 air/ground + min_samples + ratio）
+function Pool:aACounts(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return 0, 0 end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    local dmg = tonumber(data.a_damage and data.a_damage[key]) or 0
+    local idle = tonumber(data.a_idle and data.a_idle[key]) or 0
+    return dmg, idle
+end
+
+function Pool:addADamage(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    if type(data.a_damage) ~= "table" then data.a_damage = {} end
+    local step = tonumber(self.config.micro_a_damage_step) or 4
+    if step <= 0 then step = 4 end
+    data.a_damage[key] = (tonumber(data.a_damage[key]) or 0) + step
+    data.dirty = true
+end
+
+function Pool:addAIdle(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    if type(data.a_idle) ~= "table" then data.a_idle = {} end
+    local step = tonumber(self.config.micro_a_idle_step) or 1
+    if step <= 0 then step = 1 end
+    data.a_idle[key] = (tonumber(data.a_idle[key]) or 0) + step
+    data.dirty = true
+end
+
+function Pool:aAllowed(mon_id, a_fsm)
+    if self.config.micro_a_weight_gate == false then return true end
+    local dmg, idle = self:aACounts(mon_id, a_fsm)
+    local definite = dmg + idle
+    local minS = tonumber(self.config.micro_a_min_samples) or 5
+    if definite < minS then
+        return self.config.micro_a_unknown_allow ~= false
+    end
+    return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
+end
+
+-- 全局兜底：当前距离池软优先
+function Pool:pickGlobal(mon_id, exclude_fsm, profile, context, filter)
+    local data = self:load(mon_id)
+    --[[ [隔离：空伤害池] 全局兜底不再按 no_damage 池排除 A
+    if self.config.micro_skip_nonattack ~= false then
+        local noDamage = data.no_damage
+        if type(noDamage) == "table" and noDamage[exclude_fsm] ~= nil then return nil end
+    end
+    --]]
+    local cfg = self.config
+    local minDamage = cfg.micro_fallback_min_damage or 0.1
+    local current = normalizeDistance(context and context.distance or DIST_NEAR)
+    local cache = self:pickCache(data, mon_id)
+    local all = cache.global[current]
+    if all == nil then
+        all = buildGlobalList(data, current, minDamage)
+        cache.global[current] = all
+    end
+    if #all == 0 then return nil end
+    local list = all
+    local needFilter = false
+    for i = 1, #all do
+        local fsm = all[i].fsm
+        if fsm == exclude_fsm or (filter and not filter(fsm)) then
+            needFilter = true
+            break
+        end
+    end
+    if needFilter then
+        list = {}
+        for i = 1, #all do
+            local item = all[i]
+            if item.fsm ~= exclude_fsm and (not filter or filter(item.fsm)) then
+                list[#list + 1] = item
+            end
+        end
+        if #list == 0 then return nil end
+    end
+    local chosen = pickWeighted(cfg, list, profile, context)
+    if not chosen then return nil end
+    return chosen.fsm, chosen.entry
+end
+
+-- 一次拦截窗口的奖惩：命中率 + 伤害 + 高爆发 + 范围/大伤害
+function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidence, context, source)
+    confidence = confidence or 1
+    if confidence <= 0 then return end
+    local rawP = self.core.clamp(tonumber(player_loss) or 0, 0, 1)
+    local rawM = self.core.clamp(tonumber(monster_loss) or 0, 0, 1)
+    local p = rawP * confidence
+    local m = rawM * confidence
+    local burst = rawP >= (self.config.micro_burst_threshold or 0.15) and 1 or 0
+    local hit
+    if source == "observe" then
+        hit = rawP > 0 and 1 or 0
+    else
+        hit = rawP >= (self.config.micro_hit_threshold or 0.02) and 1 or 0
+    end
+    if source == "observe" and rawP <= 0 then return nil end
+    -- 观察来源的 A 命中权重由 Main:recordObservedState 统一累计（与 A->B 是否入池解耦）；
+    -- 微执行器窗口等其他来源仍在这里累计。
+    if hit > 0 and source ~= "observe" then
+        self:addADamage(mon_id, a_fsm)
+    end
+
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    local row = data.entries[key]
+    if type(row) ~= "table" then
+        row = {}
+        data.entries[key] = row
+    end
+
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    -- 只记录到本次实际发生的距离池；不删除、不移动其他距离池的同名 B
+    local pool = row[dist]
+    if type(pool) ~= "table" then
+        if hit <= 0 then return nil end
+        pool = {}
+        row[dist] = pool
+    end
+    local entry = pool[b_fsm]
+    if type(entry) ~= "table" then
+        if hit <= 0 then return nil end
+        entry = {
+            samples = 0, hits = 0, player_loss = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0,
+        }
+        pool[b_fsm] = entry
+    end
+
+    entry.samples = (entry.samples or 0) + confidence
+    entry.hits = (entry.hits or 0) + hit
+    entry.player_loss = (entry.player_loss or 0) + p
+    entry.monster_loss = (entry.monster_loss or 0) + m
+    entry.bursts = (entry.bursts or 0) + burst
+    if p > (entry.max_hit or 0) then entry.max_hit = p end
+    if source == "observe" then
+        entry.observe_samples = (entry.observe_samples or 0) + confidence
+        entry.observe_hits = (entry.observe_hits or 0) + hit
+        entry.observe_p = (entry.observe_p or 0) + p
+    end
+
+    -- 方向只记录，不参与选招
+    if context and context.direction then
+        entry.dir_weights = entry.dir_weights or {
+            front = 0, back = 0, left = 0, right = 0,
+        }
+        local delta = hit > 0 and 1 or -1
+        entry.dir_weights[context.direction] =
+            (entry.dir_weights[context.direction] or 0) + delta
+    end
+
+    --[[ [隔离：空伤害池] 命中不再移出 no_damage 池
+    if hit > 0 then
+        self:markDamaged(mon_id, a_fsm, "observe_a")
+        self:markDamaged(mon_id, b_fsm, "observe_b")
+    end
+    --]]
+
+    data.version = (data.version or 0) + 1
+
+    data.dirty = true
+
+    self.log:info("micro_learn",
+        "[单招] 学习 当前招=%s→接续招=%s | 玩家伤害=%.3f 怪物伤害=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        tostring(a_fsm), tostring(b_fsm), p, m, hit,
+        LogText.directionName(context and context.direction),
+        context and context.distance or "?",
+        entry.samples)
+    return entry
+end
+
+--[[ [隔离：空伤害池] 以下“无伤害记录/空伤害池”整块代码已注释隔离，回退旧选招逻辑
+-- A 是否在学习字典里有伤害记录：
+--   1) entries[A] 下的派生 B 曾经命中/造成过伤害；
+--   2) 任意前驱下 B=A 的条目曾经命中/造成过伤害（A 作为招式本身打出过伤害）。
+-- 仅看 hits/player_loss，samples>0 但从未命中的空招不算伤害记录。
+function Pool:hasDamageRecord(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return false end
+    local data = self:load(mon_id)
+    local entries = data.entries
+    if type(entries) ~= "table" then return false end
+
+    local function hasDamage(entry)
+        if type(entry) ~= "table" then return false end
+        return (tonumber(entry.hits) or 0) > 0
+            or (tonumber(entry.player_loss) or 0) > 0
+    end
+
+    local row = entries[tostring(a_fsm)]
+    if type(row) == "table" then
+        for _, pool in pairs(row) do
+            if type(pool) == "table" then
+                for _, entry in pairs(pool) do
+                    if hasDamage(entry) then return true end
+                end
+            end
+        end
+    end
+
+    for _, otherRow in pairs(entries) do
+        if type(otherRow) == "table" then
+            for _, pool in pairs(otherRow) do
+                if type(pool) == "table" and hasDamage(pool[a_fsm]) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- 空伤害池：记录没有任何伤害的 A 招式（[A] = true），作为被排除代理的合并安全池。
+-- 旧安全池 entries 中没有任何伤害记录的 A 并入；有伤害记录的 A 移出。
+function Pool:mergeNoDamage(mon_id)
+    local data = self.cache[mon_id]
+    if type(data) ~= "table" then return end
+    if type(data.no_damage) ~= "table" then data.no_damage = {} end
+    local noDamage = data.no_damage
+    for key, row in pairs(data.entries or {}) do
+        local a = tonumber(key)
+        if a and type(row) == "table" then
+            if self:hasDamageRecord(mon_id, a) then
+                if noDamage[a] ~= nil then
+                    noDamage[a] = nil
+                    data.dirty = true
+                end
+            elseif noDamage[a] == nil then
+                noDamage[a] = true
+                data.dirty = true
+            end
+        end
+    end
+end
+
+function Pool:isNoDamage(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return false end
+    local data = self:load(mon_id)
+    local noDamage = data.no_damage
+    return type(noDamage) == "table" and noDamage[a_fsm] ~= nil
+end
+
+function Pool:markNoDamage(mon_id, a_fsm, reason)
+    if type(a_fsm) ~= "number" then return false end
+    local data = self:load(mon_id)
+    if type(data.no_damage) ~= "table" then data.no_damage = {} end
+    if data.no_damage[a_fsm] ~= nil then return false end
+    data.no_damage[a_fsm] = true
+    data.dirty = true
+    self.log:info("micro_nodamage_" .. tostring(mon_id) .. "_" .. tostring(a_fsm),
+        "[单招] 空伤害池加入 当前招=%d（%s）", a_fsm,
+        LogText.reasonName(reason, LogText.word("无伤害", "no damage")))
+    return true
+end
+
+function Pool:markDamaged(mon_id, a_fsm, reason)
+    if type(a_fsm) ~= "number" then return false end
+    local data = self:load(mon_id)
+    local noDamage = data.no_damage
+    if type(noDamage) ~= "table" or noDamage[a_fsm] == nil then return false end
+    noDamage[a_fsm] = nil
+    data.dirty = true
+    self.log:info("micro_nodamage_remove_" .. tostring(mon_id) .. "_" .. tostring(a_fsm),
+        "[单招] 空伤害池移除 当前招=%d（%s）", a_fsm,
+        LogText.reasonName(reason, LogText.word("造成伤害", "damage")))
+    return true
+end
+--]]
+
+function Pool:stats(mon_id)
+    local data = self:load(mon_id)
+    local keys, candidates, samples = 0, 0, 0
+    for _, row in pairs(data.entries) do
+        keys = keys + 1
+        for _, pool in pairs(row) do
+            if type(pool) == "table" then
+                for b, entry in pairs(pool) do
+                    if type(b) == "number" and type(entry) == "table" then
+                        candidates = candidates + 1
+                        samples = samples + (tonumber(entry.samples) or 0)
+                    end
+                end
+            end
+        end
+    end
+    return { keys = keys, candidates = candidates, samples = samples }
+end
+
+return Pool

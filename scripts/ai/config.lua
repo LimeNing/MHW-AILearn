@@ -1,0 +1,307 @@
+-- ai/config.lua
+-- =============================================================================
+-- MHW-AILearn v6 —— 配置层
+-- 所有可调参数集中于此；修改后可在游戏内热重载（见 main.lua 热键）
+-- 设计原则：
+--   1. 只放数据，不放逻辑；每个字段都有注释与默认值
+--   2. learner / miner / policy / executor 均不硬编码数值，全部从这里取
+--   3. 兼容 v5 配置字段名，老配置项仍可覆盖
+-- =============================================================================
+
+local Config = {}
+
+-- 运行模式: "learning" 只记录与学习 | "fixed" 只代理复读 | "off" 完全停用
+Config.mode = "learning"
+
+-- 版本标记（写入策略对象，便于战报对照）
+Config.version_tag = "v6.0.0_" .. os.time()
+
+-- =============================================================================
+-- 1. 采样与时钟
+-- =============================================================================
+Config.sample_every_n_frames = 20   -- 学习模式每 N 帧采样一次（60fps 下约 3 次/秒）
+Config.map_check_interval = 30      -- 地图 ID 刷新间隔（秒，非核心功能，降低开销）
+Config.executor_every_n_frames = 1  -- 连招执行器每 N 帧运行一次（1=每帧；卡顿时调大）
+Config.frame_dt = 1 / 60            -- 插值时钟的帧长（秒），仅影响时钟精度
+
+-- =============================================================================
+-- 2. 连招切分（Miner）与策略规模
+-- =============================================================================
+Config.max_combo_len = 20           -- 单条连招最多保留的动作数，超过则切段
+Config.min_combo_len = 4            -- 少于该动作数的连招不学习
+Config.min_combo_damage = 0.01      -- 整条连招对玩家造成的最小血量比例，低于该值丢弃
+Config.min_leading_trim = false     -- 是否剔除起手前无伤害的招；false=断点后第一个动作就是起手
+Config.combo_timeout = 4.5          -- 断档超过该时长后，下一个动作作为新连招的起手
+Config.max_combos_per_monster = 24  -- 每个怪物最多保留的候选连招数，保存时按分数淘汰
+
+-- 策略层
+Config.max_policy_combos = 9        -- 固化策略最多取 Top N 组连招
+Config.policy_min_score = 5         -- 低于该分数的连招不进策略
+Config.safe_pool_size = 8           -- 连招策略的安全池最多保留的单招数
+Config.dedupe_consecutive_fsm = true -- 策略构建时去掉连续相同的 fsm（避免写同一招造成重播）
+
+-- =============================================================================
+-- 3. 评分（Policy）
+-- =============================================================================
+-- Top9 连招评分：
+--   damage_score = total_p_loss / sqrt(length) * W_DamageWeight * 高伤倍率
+--   pressure_score = total_combo_hits * W_HitCountWeight
+--   再乘命中率因子 / 大伤害倍率，致死加 KillBonus
+Config.score_damage_weight = 80
+Config.score_hit_count_weight = 20
+Config.score_damage_threshold = 0.80
+Config.score_damage_bonus_high = 2.0
+Config.score_damage_bonus_max = 2.2
+Config.score_low_damage_penalty = 0.85
+Config.score_hit_rate_base = 1.3
+Config.score_min_hit_rate_factor = 0.5
+Config.score_huge_damage_threshold = 0.25
+Config.score_huge_damage_multiplier = 1.5
+Config.score_kill_bonus = 100
+
+-- 贝叶斯收缩：样本少时向先验收缩，避免单次偶然高分
+Config.prior_score = 20             -- 样本为 0 时的先验分数
+Config.prior_weight = 2             -- 先验的等效样本数（越大越保守）
+
+-- =============================================================================
+-- 4. 选择器（Bandit）
+-- =============================================================================
+Config.bandit = "ucb1"              -- 选择算法："ucb1" | "epsilon" | "greedy"
+Config.ucb_c = 35                   -- UCB 探索系数（分数尺度为 0~100，越大越爱探索）
+Config.epsilon = 0.15               -- epsilon-greedy 的随机探索概率
+Config.arm_prior_trials = 1         -- 每个臂的虚拟试验次数（防止除零与过早利用）
+Config.arm_decay = 0.995            -- 每次回放后旧统计的衰减系数，用于适应版本变化
+
+-- =============================================================================
+-- 5. 连招回放/代理（Executor，micro_enabled=false 时使用）
+-- =============================================================================
+Config.intercept_cooldown = 2.0     -- 一次代理结束后的冷却（秒）
+Config.step_timeout = 6.0           -- 单步动作最长等待，超时放弃而不是强推下一招
+Config.step_min_time = 1.2          -- 单步动作确认进入后最短保持时间（秒），不足不推进下一招
+Config.max_stuck = 3                -- 写入后仍切不过去，最多重试几次
+Config.bridge_chance = 0            -- 旧“整套结束再接桥”已移除，结束直接交还 AI
+Config.safe_pool_chance = 0         -- 旧安全池过渡已停用
+Config.fixed_status_interval = 30   -- 固化模式状态心跳间隔（秒，0 关闭）
+Config.fixed_verbose = true         -- 固化模式打印「为什么没代理」的诊断日志
+Config.fixed_learning = true        -- 固定模式用执行反馈强化已有连招评分（不新增连招）
+Config.fixed_sample_every_n_frames = 10 -- 固定模式边学时的采样间隔（越小越能看清短招）
+Config.repeat_chance = 0            -- 普通命中后复读上一招的概率（严格连招默认关闭）
+Config.repeat_high_damage = 0.25    -- 单招累计打掉玩家该比例即视为高伤
+Config.repeat_high_damage_chance = 0.5 -- 高伤后复读该招的概率（每招最多一次）
+Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理的概率
+Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
+Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
+Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
+Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>3600 为 3600_plus）
+Config.max_observe_distance = 6000   -- 普通观察/连招学习距离：<=6000 开启，>6000 跳过；飞行模式另有 >6000 关闭 / <2000 恢复门
+Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
+Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
+
+-- =============================================================================
+-- 单招干预（Pure Micro）：单步派生 + Markov 安全池
+-- =============================================================================
+Config.micro_enabled = true          -- true=独立单招学习（默认）；false=连招模式
+Config.micro_bridge_chance = 0.15    -- 连招每次推进时进入单招 A-B 桥梁的概率
+Config.micro_every_n_frames = 1      -- 单招读帧间隔（1=每帧，2=每两帧；越大越省性能）
+Config.micro_intercept_chance = 0.55 -- 每次可拦截动作有 55% 概率真的代理
+Config.micro_skip_cooldown = 2.5     -- 跳过该动作后的冷却（秒），并重置连续代理计数
+Config.micro_max_chain = 5           -- 连续拦截达到该次数后强制休息
+Config.micro_chain_rest = 5.0        -- 连续拦截达上限后的强制交还时长（秒）
+Config.micro_trigger_progress = 0.98 -- 动作进度达到该比例且接近尾声才允许拦截
+Config.micro_trigger_time = 1.5      -- 完全读不到动作帧时的兜底时长（秒）
+Config.micro_trigger_remaining_frames = 2 -- 剩余帧数不超过该值才允许拦截
+Config.micro_trigger_remaining_ratio = 0 -- 剩余帧占比不超过该值才允许拦截（兼容不同帧长）
+Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
+Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
+Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理
+Config.micro_a_min_samples = 5       -- A 明确样本（伤害动作+待机动作）达到该值才判定白名单
+Config.micro_a_ratio_threshold = 0.5 -- 伤害动作 / (伤害动作+待机动作) >= 该值才允许代理
+Config.micro_a_unknown_allow = false -- 样本不足（a_damage+a_idle < micro_a_min_samples）时不允许探索代理
+Config.micro_a_damage_step = 4       -- A 直接命中一次增加的伤害动作权重（待机仍 +1，避免空招过多压占比）
+Config.micro_a_idle_step = 1         -- A 自然出招未命中一次增加的待机动作权重
+Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
+Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
+Config.micro_repeat_chance = 0.5     -- B 高伤后复读一次的概率
+Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
+Config.micro_prior_samples = 4       -- 黑龙学习机的先验样本数（激进：更快相信实战）
+Config.micro_strength = 2.0          -- 黑龙学习机的强度（高分候选加权）
+Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
+Config.micro_exploration = 0.3       -- 原始分布的保底探索比例（提高随机性）
+Config.micro_self_weight = 0.25      -- 怪物掉血的惩罚权重（激进：允许换血）
+Config.micro_burst_threshold = 0.15  -- 单窗口玩家掉血达到该值视为爆发
+Config.micro_burst_bonus = 0.6       -- 爆发窗口的额外分数（不依赖击杀）
+Config.micro_fallback_min_damage = 0.1 -- 全局兜底池的最低命中伤害
+
+-- 命中 / 方向记录（方向只记录，不参与选招）
+Config.micro_direction_enabled = true -- 是否记录四向：front/back/left/right
+Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 180°
+Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
+Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
+Config.micro_damage_weight = 1.0     -- 普通伤害权重
+Config.micro_aoe_weight = 1.8        -- 范围/大伤害权重
+Config.micro_burst_weight = 2.0      -- 高爆发权重
+Config.micro_distance_priority_bonus = 0.6 -- 当前距离池软优先加分
+Config.micro_observe_combos = false  -- 观测原生/任意连招 A->B，降权写入距离池（由学习流程代理）
+Config.micro_observe_confidence = 0.25 -- 观测样本的置信度
+
+-- =============================================================================
+-- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
+-- =============================================================================
+-- 飞行高度状态追踪（仅内存，无日志写盘/代理台打印；供白名单与飞行判定使用）
+Config.flying_trace_max_distance = 6000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
+Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~6000 仍不学习
+Config.flying_observe_interval = 0.2       -- 白名单定时观察间隔（秒；0.2 接近旧离线整文件采样密度，不写盘）
+Config.flying_trace_every_n_frames = 3     -- 高度状态追踪每 N 帧运行一次（1=每帧；越大越省，20Hz@60fps）
+
+-- 飞行白名单在线推演（只统计/保存白名单，不改学习/选招）
+-- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~170) 忽略
+Config.flying_whitelist_enabled = true
+Config.flying_whitelist_air_dy = 180
+Config.flying_whitelist_ground_dy = 100
+Config.flying_whitelist_air_step = 1       -- dy>=air_dy 时飞行权重 +step
+Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~180) 忽略
+Config.flying_whitelist_max_weight = 100   -- 权重封顶；weight>0 在飞行白名单/飞行技能池，降到 0 即移除
+Config.flying_whitelist_air_ratio = 0.5    -- 明确样本中飞行占比 >= 该值才进入白名单（权重+比例双条件）
+Config.flying_whitelist_min_samples = 5    -- 明确样本（air+ground）至少达到该值才进入白名单
+Config.flying_whitelist_print_interval = 30 -- 白名单变更加总打印间隔（秒，0 关闭）
+-- Config.flying_whitelist_dir = "data/flying_whitelist" -- 可选；默认 <data_dir>/flying_whitelist
+
+-- 过渡动作池：记录学习没有命中/没有伤害的 A 动作（按怪物 id 分文件），选招时排除这些 A
+Config.transition_pool_enabled = true
+Config.transition_min_action_time = 0.2    -- A 动作持续达到该时长才结算入池/移除
+-- Config.transition_pool_dir = "data/transition" -- 可选；默认 <data_dir>/transition
+
+-- 多人：连招与单招学习都统计全队伍受击（队友受击也计伤害/命中）；
+-- 关闭或读不到队伍时回退本地玩家掉血
+Config.party_hp_enabled = true
+Config.party_every_n_frames = 2      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
+
+-- 阶段化档案：>70% benevolent（善意，direction=-1）；<=70% 沿用三阶段恶意：
+-- 55%~70% wounded，25%~55% low_hp，<=25% critical
+Config.micro_phase_enabled = true
+Config.micro_phase_hp_benevolent = 0.70  -- 血量比例 > 该值进入 benevolent（善意）
+Config.micro_phase_hp_wounded = 0.70     -- 血量比例 <= 该值且 > low_hp 进入 wounded
+Config.micro_phase_hp_low_hp = 0.55      -- 怪物血量比例 <= 该值进入 low_hp
+Config.micro_phase_hp_critical = 0.25    -- 怪物血量比例 <= 该值进入 critical
+Config.micro_strength_min_scale = 0.55    -- 样本少时 strength 的最低缩放
+Config.micro_max_pick_prob = 0.60         -- 单个 B 的最高选取概率上限
+Config.micro_phase_profile = {
+    normal = {            -- 血量读不到/阶段关闭时的回退（保守恶意默认）
+        orientation = 1.0,
+        self_weight = 1.0,    -- 正常怕掉血
+        burst_bonus = 1.0,
+        strength = 1.5,
+        exploration = 0.4,
+    },
+    benevolent = {        -- 血量 > 70%：善意方向，回避玩家损失与怪物自损
+        orientation = -1.0,   -- direction=-1：玩家损失越大权重越低，无伤/低命中率权重相对越高
+        self_weight = 2.0,    -- 怪物自损在方向外独立惩罚，善意模式同样怕自己掉血
+        burst_bonus = 2.0,
+        strength = 2.5,
+        exploration = 0.3,
+        damage_weight = 2.0,  -- 放大回避玩家平均掉血
+        aoe_weight = 2.5,     -- 放大回避单次大伤害 max_hit
+        hit_weight = 2.0,     -- 命中率项：玩家被命中的代理，善意下权重越低越好（无玩家动作读取，见切退化为无伤/低命中）
+        deflect_weight = 2.0, -- 无伤窗口率（samples-hits）代理被见切/无敌帧：善意方向下越高权重越大
+    },
+    wounded = {           -- 血量 55% ~ 70%
+        orientation = 1.25,
+        self_weight = 0.5,    -- 允许换血
+        burst_bonus = 1.4,
+        strength = 2.0,
+        exploration = 0.3,
+    },
+    low_hp = {            -- 血量 25% ~ 55%
+        orientation = 1.6,
+        self_weight = 0.8,
+        burst_bonus = 1.6,
+        strength = 2.5,
+        exploration = 0.2,
+    },
+    critical = {          -- 血量 <= 25%
+        orientation = 1.6,
+        self_weight = 1.0,
+        burst_bonus = 1.6,
+        strength = 3.0,
+        exploration = 0.15,
+    },
+}
+
+-- =============================================================================
+-- 阶段 B.2：只读寄存器探测（默认关闭，不改权重、不学习）
+-- =============================================================================
+Config.register_probe_enabled = false -- 是否启用只读寄存器探测（需要插桩 THK）
+Config.register_manifest = "data/register_manifest.lua" -- 寄存器事件清单路径
+Config.register_slots = { 14, 15, 16, 17, 18, 19 } -- 6 个物理寄存器槽位（表码3+选项2+计数器）
+
+-- 阶段 B.3：寄存器事件窗口学习（默认关闭；先确认 B.2 能稳定打印 [PROBE] 事件再开）
+-- 按 counter 变化切分窗口，累计玩家/怪物 HP 负增量并追加写入 JSONL journal；
+-- 不写 THK、不写游戏内存；离线用 tools/thk_learn.py 重算权重生成下一场 THK。
+Config.register_learning_enabled = false
+Config.register_events_path = "MHW-AILearn/data/register_events.jsonl"
+Config.register_window_timeout = 12.0 -- 单个事件窗口最长时间（秒），超时结算并关闭
+
+-- 安全管理：以下任一条件成立立即放弃代理，不写内存
+Config.safe_guard = {
+    require_monster_alive = true,     -- 怪物血量可读且未死亡
+    require_player_alive = true,      -- 玩家血量可读且未死亡
+    require_in_quest = true,         -- 必须处于任务地图且不是据点
+    require_player_near = true,      -- 距离不超过 max_intercept_distance
+    forbid_when_monster_trapped = false, -- 怪物被陷阱代理时是否禁止代理
+}
+
+-- =============================================================================
+-- 6. 数据持久化（Store）
+-- =============================================================================
+Config.data_dir = "MHW-AILearn/data" -- 数据根目录（连招、单招池、各学习池都在其下）
+Config.persist_to_disk = true        -- 启用磁盘持久化：Delete/Home/模式切换/超过6000距离时保存
+Config.backup_count = 1              -- 保留的历史备份份数
+Config.export_json = false           -- 是否额外导出 lab.json 供外部分析
+Config.single_target_damage = true   -- 玩家掉血只归因给最近的一只怪（多怪场景）
+
+-- =============================================================================
+-- 7. 日志
+-- =============================================================================
+Config.log_level = 2                -- 日志级别：0=静默 1=错误 2=信息 3=调试
+Config.log_rate_limit = 0.5         -- 同一日志 key 的最小输出间隔（秒）
+Config.print_enabled = true          -- 诊断打印总开关
+Config.loader_config_path = "loader-config.json" -- F5 重载配置时同步 loader 日志配置
+
+-- =============================================================================
+-- 8. 合法/危险动作池（按怪物 ID）
+-- =============================================================================
+-- RiskActionPool: 明确不参与“安全池”的动作（多为远程/大范围粪招）
+Config.RiskActionPool = {
+    em013_00 = { 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179 }, -- 黑龙：远程/大范围
+    em023_05 = { 195, 196 },          -- 该怪物的高风险动作
+    em104_00 = { 181, 182 },          -- 该怪物的高风险动作
+    em124_00 = { 15, 16, 20 },        -- 该怪物的高风险动作
+    DEFAULT  = { 0 },                 -- 未列出的怪物默认排除 0
+}
+
+-- 明确禁止回放的动作（会让怪物卡死/无敌帧/演出）
+Config.ForbiddenFSM = {
+    [0] = true, [1] = true, [2] = true, [3] = true, [7] = true, [9] = true, [10] = true,
+    [11] = true, [15] = true, [17] = true, [20] = true, [23] = true,
+    [18] = true, [36] = true, [37] = true, [50] = true,
+    -- 非战斗/特殊 THK 状态；与 ForbiddenTHK 同步（ForbiddenFSM 额外禁止 0 待机）
+    -- 不包含 55（Global 为战斗代理主入口）
+}
+
+-- 单招 A 底层过滤：A 为这些 THK 状态时不代理 A->B（优先级高于过渡动作池）
+-- 没有 [0]（Combat_Main 正常战斗主状态）；其余 THK 作用域：
+--   1 Combat_Enter / 2 Search / 3 Discover / 7 Rage_Enter / 9 Exhaust_Enter / 10 Exhaust_End
+--   11 Mount / 15 Non_Combat_Main / 17 Combat_Area_Change / 18 Non_Combat_Hit
+--   20 Combat_Critical_HP / 23 Combat_Turf_War_A / 36 Combat_Blinded / 37 Combat_Blinded_Recovery
+--   50 Combat_Turf_War_B
+-- 不排除 [0] Combat_Main（正常战斗）与 [55] Global（战斗代理主入口）
+Config.ForbiddenTHK = {
+    [1] = true, [2] = true, [3] = true, [7] = true, [9] = true, [10] = true, [11] = true,
+    [15] = true, [17] = true, [18] = true, [20] = true, [23] = true,
+    [36] = true, [37] = true, [50] = true,
+}
+
+-- 据点地图（用于安全判定，据点内禁止代理）
+Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
+
+return Config

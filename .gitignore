@@ -1,0 +1,10 @@
+# Build intermediates
+build/obj/
+build/luacheck/
+build/*.obj
+build/*.exe
+build/*.log
+build/MHW-AILearn.log
+
+# Temporary auth files
+.gh_auth_*

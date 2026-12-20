@@ -1,0 +1,119 @@
+===== flying_whitelist.lua (319 -> 335) =====
+--- 6.6/flying_whitelist.lua
++++ 6.5/flying_whitelist.lua
+@@ -18,7 +18,9 @@
+ FlyingWhitelist.__index = FlyingWhitelist
+ FlyingWhitelist.SCHEMA = 1
++local LogText = require("ai.log_text")
+ 
+ local ensureDir
+ ensureDir = function(path)
++    if _G.MHW_AILearn_DiskEnabled ~= true then return false end
+     if type(path) ~= "string" or path == "" or path == "." then return false end
+     if lfs and lfs.attributes and lfs.attributes(path) then return true end
+@@ -32,4 +34,9 @@
+ end
+ 
++local function fmtHeight(v)
++    if type(v) == "number" then return string.format("%.0f", v) end
++    return "-"
++end
++
+ function FlyingWhitelist.new(core, config, log)
+     local self = setmetatable({}, FlyingWhitelist)
+@@ -46,5 +53,5 @@
+     self.config = config
+     local dir = config.flying_whitelist_dir
+-        or ((config.data_dir or "Lua/data/v6") .. "/flying_whitelist")
++        or ((config.data_dir or "MHW-AILearn/data") .. "/flying_whitelist")
+     if dir ~= self.dir then
+         self.dir = dir
+@@ -147,5 +154,7 @@
+             }
+         end
+-    end
++        return inList
++    end
++    return nil
+ end
+ 
+@@ -157,5 +166,5 @@
+ 
+ -- 每个飞行追踪事件调用一次（init/fsm/rise/fall/sample）
+-function FlyingWhitelist:observe(mon_id, fsm, dy)
++function FlyingWhitelist:observe(mon_id, fsm, dy, y, groundY)
+     local cfg = self.config
+     if cfg.flying_whitelist_enabled == false then return end
+@@ -169,4 +178,8 @@
+ 
+     local st = self:stateOf(mon_id)
++    st.last_y = y
++    st.last_ground = groundY
++    st.last_dy = dy
++    st.last_fsm = fsm
+     local rec = st.fsms[fsm]
+     if not rec then
+@@ -189,5 +202,12 @@
+     end
+     st.dirty = true
+-    self:recomputeFsm(st, fsm, rec, false)
++    local changed = self:recomputeFsm(st, fsm, rec, false)
++    if changed ~= nil and self.log then
++        self.log:info("flying_wl_" .. tostring(mon_id) .. "_" .. tostring(fsm) .. (changed and "_add" or "_remove"),
++            "[飞行白名单] %s 招式=%d %s | 高度=%s 地面高度=%s 高度差=%s | 权重=%.0f 飞行样本=%d 地面样本=%d",
++            mon_id, fsm, LogText.word("加入", "join"),
++            fmtHeight(y), fmtHeight(groundY), fmtHeight(dy),
++            tonumber(rec.weight) or 0, tonumber(rec.air) or 0, tonumber(rec.ground) or 0)
++    end
+ end
+ 
+@@ -227,16 +247,4 @@
+     end
+     return out
+-end
+-
+-function FlyingWhitelist:emit(fmt, ...)
+-    local log = self.log
+-    if log and (log.print_enabled == false or (log.level or 2) < 2) then return end
+-    local body
+-    if self.core and self.core.format then
+-        body = self.core.format(fmt, ...)
+-    else
+-        body = tostring(fmt)
+-    end
+-    print(((log and log.prefix) or "[AI6] ") .. body)
+ end
+ 
+@@ -265,8 +273,12 @@
+                 st.reported_once = true
+                 local wl = self:getWhitelist(mon_id)
+-                self:emit("[飞行白名单] %s 白名单=%d | 新增=%s | 移除=%s",
+-                    tostring(mon_id), #wl,
+-                    #added > 0 and table.concat(added, ",") or "-",
+-                    #removed > 0 and table.concat(removed, ",") or "-")
++                if self.log then
++                    self.log:info("flying_wl_summary_" .. tostring(mon_id),
++                        "[飞行白名单] %s 白名单=%d | 新增=%s | 移除=%s | 高度=%s 地面高度=%s 高度差=%s",
++                        tostring(mon_id), #wl,
++                        #added > 0 and table.concat(added, ",") or "-",
++                        #removed > 0 and table.concat(removed, ",") or "-",
++                        fmtHeight(st.last_y), fmtHeight(st.last_ground), fmtHeight(st.last_dy))
++                end
+             end
+         end
+@@ -277,4 +289,8 @@
+     local st = self.cache[mon_id]
+     if not st or not st.dirty then return true end
++    if not (self.core and self.core.diskEnabled) then
++        st.dirty = false
++        return true
++    end
+     local cfg = self.config
+     local out = {
+@@ -304,5 +320,5 @@
+     local ok, err = self.core.writeFileAtomic(self:path(mon_id), content)
+     if not ok then
+-        self.log:error("flying_whitelist_save", "写入 %s 失败: %s", tostring(mon_id), tostring(err))
++        self.log:error("flying_whitelist_save", "保存 %s 失败: %s", tostring(mon_id), tostring(err))
+         return false
+     end
