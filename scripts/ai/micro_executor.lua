@@ -136,12 +136,22 @@ function Micro:distanceOf(d)
     return "4000_plus"
 end
 
--- 方向记录 + 距离池上下文：四向 + 四段距离 + plus（方向不参与选招）
-function Micro:contextOf(mon, player)
+-- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向与玩家受击状态参与选招评分
+function Micro:contextOf(mon, player, now)
     local direction = self.adapter:directionOf(mon, player)
+    local react = false
+    local reactUntil = self.adapter and self.adapter.player_react_until
+    if reactUntil and now and now <= reactUntil then
+        react = true
+    end
+    if not react and player then
+        local loss = tonumber(player.direct_p_loss) or tonumber(player.p_loss) or 0
+        react = loss > 0
+    end
     return {
         direction = direction,
         distance = self:distanceOf(mon and mon.distance),
+        player_react = react,
     }
 end
 
@@ -219,7 +229,7 @@ function Micro:bridge(mon, player, a_fsm, now)
         and tp:isAction(mon.mon_id, a_fsm) then return nil end
 
     local flying = self:flyingNow(mon)
-    local context = self:contextOf(mon, player)
+    local context = self:contextOf(mon, player, now)
     self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     -- A 权重门（初始权重允许有限探索，权重归零后暂停兜底/种子代理）
@@ -264,7 +274,7 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
     state.learn_until = now + (self.config.micro_learn_window or 2.0)
     state.p_acc = 0
     state.m_acc = 0
-    state.repeat_used = false
+    state.repeat_count = 0
     state.seen_b = false
     state.skip_fsm = nil
     state.last_fsm = mon.fsm
@@ -398,8 +408,10 @@ function Micro:repeatOrRelease(state, mon, now)
     self.stats.learnings = self.stats.learnings + 1
     if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
 
+    local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
+    if maxRepeat < 0 then maxRepeat = 0 end
     if p >= (cfg.micro_repeat_damage or 0.25)
-        and not state.repeat_used
+        and (state.repeat_count or 0) < maxRepeat
         and not state.is_bridge
         and math.random() < (cfg.micro_repeat_chance or 0.5)
         and self:write(mon, state.b) then
@@ -413,10 +425,11 @@ function Micro:repeatOrRelease(state, mon, now)
         state.party_acc = 0
         state.party_distances = nil
         state.seen_b = false
-        state.repeat_used = true
+        state.repeat_count = (state.repeat_count or 0) + 1
         self.stats.repeats = self.stats.repeats + 1
         self.log:info("micro_repeat_" .. tostring(mon.mon_id),
-            "[单招] %s 高伤复读 %d", tostring(mon.mon_id), state.b)
+            "[单招] %s 高伤复读 %d（%d/%d）", tostring(mon.mon_id), state.b,
+            state.repeat_count, maxRepeat)
         return
     end
 
@@ -602,7 +615,7 @@ function Micro:update(mon, player, now, allowNew)
 
     -- A 比例白名单门：明确样本足够后按伤害动作占比判定；样本不足允许探索
     local flying = self:flyingNow(mon)
-    local context = self:contextOf(mon, player)
+    local context = self:contextOf(mon, player, now)
     self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     if self.config.micro_a_weight_gate ~= false
@@ -654,7 +667,7 @@ function Micro:force(mon, player, now)
     if not self.enabled then return false, "disabled" end
     if not self:canAct(mon, player) then return false, "guard" end
     local phase, profile = self:phaseOf(mon)
-    local context = self:contextOf(mon, player)
+    local context = self:contextOf(mon, player, now)
     self:applyHealFocus(mon, context)
     local flying = self:flyingNow(mon)
     local pool = self:pickPool(flying, context)

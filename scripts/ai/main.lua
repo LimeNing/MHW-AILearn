@@ -563,7 +563,7 @@ function Main:observeCombos(mon, player, now)
 
     local s = self.observe_states[mon.ptr]
     if not s or s.mon_id ~= mon.mon_id then
-        local ctx = self.micro:contextOf(mon, player)
+        local ctx = self.micro:contextOf(mon, player, now)
         if ctx then ctx.distance = self.micro:distanceOf(mon.party_distance or mon.distance) end
         s = {
             mon_id = mon.mon_id,
@@ -601,7 +601,7 @@ function Main:observeCombos(mon, player, now)
     s.prev_duration = ended_duration
     s.p, s.m, s.hit = 0, 0, false
     s.party_distances = nil
-    s.ctx = self.micro:contextOf(mon, player)
+    s.ctx = self.micro:contextOf(mon, player, now)
     if s.ctx then s.ctx.distance = self.micro:distanceOf(mon.party_distance or mon.distance) end
 end
 
@@ -1128,7 +1128,7 @@ function Main:fixedStatus(now)
             end
             local ps = self.micro_pool:stats(snap.mon_id)
             local phase = self.micro:phaseOf(mon)
-            local ctx = self.micro:contextOf(mon, p)
+            local ctx = self.micro:contextOf(mon, p, now)
             zh[#zh + 1] = string.format(
                 "  %s | 阶段=%s 方向=%s 距离=%d(%s) | 招式状态=%d 进度=%.2f | 池=%d键/%d候选/%.0f样本 | %s",
                 tostring(snap.mon_id), LogText.phaseName(phase, false),

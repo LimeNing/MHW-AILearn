@@ -105,6 +105,9 @@ function Pool.new(core, config, log, subdir)
     self.dir = (config.data_dir or "MHW-AILearn/data") .. "/" .. self.subdir
     self.cache = {}
     self._pick_cache = {}
+    -- 选招多样性用内存态：最近被选的 B 时间、最近选招序列（不写盘）
+    self.recent = {}
+    self.history = {}
     ensureDir(self.dir)
     return self
 end
@@ -201,12 +204,41 @@ function Pool:saveAll(reason)
     end
 end
 
-local function scoreOf(cfg, entry, profile, priority)
-    local samples = tonumber(entry.samples) or 0
-    local p = tonumber(entry.player_loss) or 0
-    local m = tonumber(entry.monster_loss) or 0
-    local hits = tonumber(entry.hits) or 0
-    local bursts = tonumber(entry.bursts) or 0
+-- 样本时间衰减：entry.updated 记录上次写入样本的时刻，选招/写入时按半衰期折算。
+-- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
+local DECAY_FIELDS = {
+    "samples", "hits", "player_loss", "monster_loss", "bursts",
+    "max_hit", "observe_samples", "observe_hits", "observe_p",
+}
+
+local function decayFactor(entry, now, halfLife)
+    if not halfLife or halfLife <= 0 then return 1 end
+    local last = tonumber(entry and entry.updated) or 0
+    if last <= 0 or not now or now <= last then return 1 end
+    return 0.5 ^ ((now - last) / halfLife)
+end
+
+local function decayEntry(entry, factor)
+    if factor >= 1 then return end
+    for _, k in ipairs(DECAY_FIELDS) do
+        local v = tonumber(entry[k])
+        if v then entry[k] = v * factor end
+    end
+    if type(entry.dir_weights) == "table" then
+        for dk, dv in pairs(entry.dir_weights) do
+            entry.dir_weights[dk] = (tonumber(dv) or 0) * factor
+        end
+    end
+end
+
+local function scoreOf(cfg, entry, profile, priority, context, now)
+    local halfLife = cfg.micro_sample_half_life or 0
+    local df = now and decayFactor(entry, now, halfLife) or 1
+    local samples = (tonumber(entry.samples) or 0) * df
+    local p = (tonumber(entry.player_loss) or 0) * df
+    local m = (tonumber(entry.monster_loss) or 0) * df
+    local hits = (tonumber(entry.hits) or 0) * df
+    local bursts = (tonumber(entry.bursts) or 0) * df
     local prior = cfg.micro_prior_samples or 4
     local selfWeight = (cfg.micro_self_weight or 0.25)
         * ((profile and profile.self_weight) or 1)
@@ -226,11 +258,24 @@ local function scoreOf(cfg, entry, profile, priority)
     if samples > 0 then
         noHitRate = math.max(0, samples - hits) / (samples + prior)
     end
-    local aoe = tonumber(entry.max_hit) or 0
+    local aoe = (tonumber(entry.max_hit) or 0) * df
     if aoe < 0 then aoe = 0 elseif aoe > 1 then aoe = 1 end
 
     local damage = p / (samples + prior)
     local taken = m / (samples + prior)
+    -- 方向匹配：历史 dir_weights 在当前玩家相对方向的命中偏好，归一到 [-1, 1]
+    local directionBonus = 0
+    local direction = context and context.direction
+    if direction and type(entry.dir_weights) == "table" then
+        local scale = ((tonumber(entry.dir_weights[direction]) or 0) * df) / (samples + prior)
+        if scale > 1 then scale = 1 elseif scale < -1 then scale = -1 end
+        directionBonus = (cfg.micro_direction_weight or 0) * scale
+    end
+    -- 玩家当前受击/硬直状态：玩家无法躲避时，优先命中率高的 B（方向由 orientation 决定）
+    local reactBonus = 0
+    if context and context.player_react then
+        reactBonus = (cfg.micro_react_hit_bonus or 0) * hitRate
+    end
     -- benefit：玩家损失相关（平均伤害、爆发率、单次大伤害、命中率、距离优先），
     -- 其方向由阶段 profile.orientation 决定（善意=-1 时越低越好）；
     -- cost：怪物自损，独立于方向始终惩罚，善意/恶意都会回避怪物自己掉血。
@@ -240,6 +285,8 @@ local function scoreOf(cfg, entry, profile, priority)
         + hitWeight * hitRate
         + (cfg.micro_distance_priority_bonus or 0) * (priority or 0)
         - deflectWeight * noHitRate
+        + directionBonus
+        + reactBonus
     local cost = selfWeight * taken
     return benefit, cost
 end
@@ -254,37 +301,58 @@ end
 -- pickWeighted 复用缓冲表，避免每次选招都新建 values/weights 表
 local scratchValues, scratchWeights = {}, {}
 
-local function pickWeighted(cfg, list, profile, context)
+local function pickWeighted(cfg, list, profile, context, opts)
     local n = #list
     if n == 0 then return nil end
     if n == 1 then return list[1] end
+    opts = opts or {}
 
     local prior = cfg.micro_prior_samples or 4
+    local halfLife = cfg.micro_sample_half_life or 0
+    local now = opts.now or os.time()
     local baseStrength = cfg.micro_strength or 2
     local minScale = cfg.micro_strength_min_scale or 0.55
     local orientation = (cfg.micro_orientation or 1)
         * ((profile and profile.orientation) or 1)
     local profileStrength = (profile and profile.strength) or 1
+    local recent = opts.recent
+    local cooldown = cfg.micro_diversity_cooldown or 0
+    local diversityPenalty = cfg.micro_diversity_penalty or 0
 
     local values, weights = scratchValues, scratchWeights
     local sum = 0
     for i, item in ipairs(list) do
-        local samples = tonumber(item.entry.samples) or 0
+        local samples = (tonumber(item.entry.samples) or 0)
+            * decayFactor(item.entry, now, halfLife)
         local confidence = samples / (samples + prior)
         local strength = baseStrength
             * (minScale + (1 - minScale) * confidence)
             * profileStrength
-        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority)
-        local value = math.exp(strength * (orientation * benefit - cost))
+        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now)
+        -- 最近被选过的 B 临时降权：避免同一招连续刷屏，与复读逻辑互补
+        local penalty = 0
+        if recent and cooldown > 0 and diversityPenalty > 0 then
+            local last = recent[item.fsm]
+            if last then
+                local elapsed = now - last
+                if elapsed >= 0 and elapsed < cooldown then
+                    penalty = diversityPenalty * (1 - elapsed / cooldown)
+                end
+            end
+        end
+        local value = math.exp(strength * (orientation * benefit - cost) - penalty)
         values[i] = value
         sum = sum + value
     end
 
     local invN = 1 / n
     local invSum = (sum > 0 and sum == sum) and (1 / sum) or nil
-    local exploration = clamp(
-        (profile and profile.exploration) or cfg.micro_exploration or 0.3,
-        0.05, 1.0)
+    local exploration = opts.exploration
+        or (profile and profile.exploration)
+        or cfg.micro_exploration or 0.3
+    local expMin = cfg.micro_exploration_min or 0.05
+    if expMin < 0.05 then expMin = 0.05 end
+    exploration = clamp(exploration, expMin, 1.0)
     -- 先保留探索，再对最终概率做上限
     for i = 1, n do
         local p = invSum and (values[i] * invSum) or invN
@@ -343,12 +411,17 @@ local function normalizeDistance(d)
     return DIST_NEAR
 end
 
+-- 距离段软化：当前段优先，同时允许相邻段候选，避免某段只学出少数几招就锁死
+local ADJACENT_DISTANCES = {
+    [DIST_NEAR] = { DIST_NEAR, DIST_MID },
+    [DIST_MID] = { DIST_MID, DIST_NEAR, DIST_FAR },
+    [DIST_FAR] = { DIST_FAR, DIST_MID, DIST_VERY_FAR },
+    [DIST_VERY_FAR] = { DIST_VERY_FAR, DIST_FAR },
+}
+
 local function allowedDistances(current)
     current = normalizeDistance(current)
-    if current == DIST_NEAR then
-        return { DIST_NEAR, DIST_MID }
-    end
-    return { current }
+    return ADJACENT_DISTANCES[current] or { current }
 end
 
 local function copyEntry(entry)
@@ -456,6 +529,95 @@ function Pool:pickCache(data, mon_id)
     return c
 end
 
+-- 记录一次选招：用于多样性冷却与自适应探索（只存内存）
+function Pool:rememberPick(mon_id, fsm, now)
+    local recent = self.recent[mon_id]
+    if not recent then
+        recent = {}
+        self.recent[mon_id] = recent
+    end
+    recent[fsm] = now
+    local hist = self.history[mon_id]
+    if not hist then
+        hist = {}
+        self.history[mon_id] = hist
+    end
+    hist[#hist + 1] = fsm
+    local win = self.config.micro_adaptive_window or 12
+    if win < 1 then win = 1 end
+    while #hist > win do table.remove(hist, 1) end
+end
+
+-- 有效探索率：阶段基础值 + 最近同招占比过高时的自适应加成，并钳制在下限/上限内
+function Pool:effectiveExploration(mon_id, profile)
+    local cfg = self.config
+    local base = (profile and profile.exploration) or cfg.micro_exploration or 0.3
+    if cfg.micro_adaptive_exploration ~= false then
+        local hist = self.history[mon_id]
+        local n = hist and #hist or 0
+        local minHist = cfg.micro_adaptive_min_history or 4
+        if n >= minHist then
+            local counts, top = {}, 0
+            for i = 1, n do
+                local b = hist[i]
+                local c = (counts[b] or 0) + 1
+                counts[b] = c
+                if c > top then top = c end
+            end
+            local share = top / n
+            if share > 0.5 then
+                base = base + (cfg.micro_adaptive_boost or 0.2) * (share - 0.5) / 0.5
+            end
+        end
+    end
+    local lo = cfg.micro_exploration_min or 0.05
+    local hi = cfg.micro_exploration_max or 1.0
+    if lo < 0.05 then lo = 0.05 end
+    if hi > 1.0 then hi = 1.0 end
+    if hi < lo then hi = lo end
+    return clamp(base, lo, hi)
+end
+
+-- 统一选招入口：计算自适应探索率、多样性惩罚后调用 pickWeighted 并记录本次选择
+function Pool:chooseFrom(mon_id, list, profile, context, now)
+    now = now or os.time()
+    local chosen = pickWeighted(self.config, list, profile, context, {
+        exploration = self:effectiveExploration(mon_id, profile),
+        recent = self.recent[mon_id],
+        now = now,
+    })
+    if not chosen then return nil end
+    self:rememberPick(mon_id, chosen.fsm, now)
+    return chosen
+end
+
+-- 跨距离池试招：从该 A 其他距离池里取一个当前候选之外的已知 B，小概率强制探索
+function Pool:pickUnsampled(mon_id, a_fsm, list, filter)
+    local data = self:load(mon_id)
+    local row = data.entries[tostring(a_fsm)]
+    if type(row) ~= "table" then return nil end
+    local present = {}
+    if list then
+        for i = 1, #list do present[list[i].fsm] = true end
+    end
+    local choices, seen = {}, {}
+    for _, pool in pairs(row) do
+        if type(pool) == "table" then
+            for b, entry in pairs(pool) do
+                if type(b) == "number" and type(entry) == "table"
+                    and b ~= a_fsm and not present[b] and not seen[b]
+                    and (not filter or filter(b)) then
+                    seen[b] = true
+                    choices[#choices + 1] = { fsm = b, entry = entry }
+                end
+            end
+        end
+    end
+    if #choices == 0 then return nil end
+    local item = choices[math.random(#choices)]
+    return item.fsm, item.entry
+end
+
 function Pool:pick(mon_id, a_fsm, profile, context, filter)
     local data = self:load(mon_id)
     --[[ [隔离：空伤害池] 选招不再按 no_damage 池排除 A
@@ -475,7 +637,16 @@ function Pool:pick(mon_id, a_fsm, profile, context, filter)
     if not list then return nil end
     local candidates = filterCandidates(list, filter)
     if #candidates == 0 then return nil end
-    local chosen = pickWeighted(self.config, candidates, profile, context)
+    local now = os.time()
+    local chance = tonumber(self.config.micro_unsampled_chance) or 0
+    if chance > 0 and math.random() < chance then
+        local b, entry = self:pickUnsampled(mon_id, a_fsm, list, filter)
+        if b then
+            self:rememberPick(mon_id, b, now)
+            return b, entry
+        end
+    end
+    local chosen = self:chooseFrom(mon_id, candidates, profile, context, now)
     if not chosen then return nil end
     return chosen.fsm, chosen.entry
 end
@@ -575,7 +746,7 @@ function Pool:pickGlobal(mon_id, exclude_fsm, profile, context, filter)
         end
         if #list == 0 then return nil end
     end
-    local chosen = pickWeighted(cfg, list, profile, context)
+    local chosen = self:chooseFrom(mon_id, list, profile, context)
     if not chosen then return nil end
     return chosen.fsm, chosen.entry
 end
@@ -627,6 +798,15 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
         }
         pool[b_fsm] = entry
     end
+
+    -- 写入新样本前先把旧样本衰减到当前时刻，再把这次样本按时间累积
+    local now = os.time()
+    local halfLife = self.config.micro_sample_half_life or 0
+    if entry.samples then
+        local f = decayFactor(entry, now, halfLife)
+        if f < 1 then decayEntry(entry, f) end
+    end
+    entry.updated = now
 
     entry.samples = (entry.samples or 0) + confidence
     entry.hits = (entry.hits or 0) + hit

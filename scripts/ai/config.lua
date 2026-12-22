@@ -125,12 +125,13 @@ Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
 Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.5     -- B 高伤后复读一次的概率
+Config.micro_repeat_chance = 0.4     -- B 高伤后复读的概率
+Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
-Config.micro_prior_samples = 4       -- 黑龙学习机的先验样本数（激进：更快相信实战）
-Config.micro_strength = 2.0          -- 黑龙学习机的强度（高分候选加权）
+Config.micro_prior_samples = 5       -- 黑龙学习机的先验样本数（平滑小样本，防止早期偶然高伤锁死）
+Config.micro_strength = 1.6          -- 黑龙学习机的强度（高分候选加权）
 Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
-Config.micro_exploration = 0.3       -- 原始分布的保底探索比例（提高随机性）
+Config.micro_exploration = 0.4       -- 原始分布的保底探索比例（提高随机性）
 Config.micro_self_weight = 0.25      -- 怪物掉血的惩罚权重（激进：允许换血）
 Config.micro_burst_threshold = 0.15  -- 单窗口玩家掉血达到该值视为爆发
 Config.micro_burst_bonus = 0.6       -- 爆发窗口的额外分数（不依赖击杀）
@@ -147,6 +148,20 @@ Config.micro_burst_weight = 2.0      -- 高爆发权重
 Config.micro_distance_priority_bonus = 0.6 -- 当前距离池软优先加分
 Config.micro_observe_combos = false  -- 观测原生/任意连招 A->B，降权写入距离池（由学习流程代理）
 Config.micro_observe_confidence = 0.25 -- 观测样本的置信度
+
+-- 防固化微调（选招侧，均在内存中生效，不增加写盘）
+Config.micro_sample_half_life = 3600  -- 样本半衰期（秒；0=不按时间衰减，旧数据写新样本时才开始衰减）
+Config.micro_diversity_penalty = 0.8  -- 最近被选过的 B 的临时降权强度
+Config.micro_diversity_cooldown = 6.0 -- 多样性冷却时长（秒）
+Config.micro_adaptive_exploration = true -- 最近选招过于集中时自动提高探索
+Config.micro_adaptive_window = 12     -- 统计最近选招的条数
+Config.micro_adaptive_min_history = 4 -- 历史条数达到该值才开始自适应
+Config.micro_adaptive_boost = 0.2     -- 最近同招占比 100% 时的额外探索加成
+Config.micro_exploration_min = 0.22   -- 所有阶段探索率的硬下限（含 critical）
+Config.micro_exploration_max = 0.75   -- 自适应探索率上限
+Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
+Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
+Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -188,7 +203,7 @@ Config.micro_phase_hp_wounded = 0.70     -- 血量比例 <= 该值且 > low_hp �
 Config.micro_phase_hp_low_hp = 0.55      -- 怪物血量比例 <= 该值进入 low_hp
 Config.micro_phase_hp_critical = 0.25    -- 怪物血量比例 <= 该值进入 critical
 Config.micro_strength_min_scale = 0.55    -- 样本少时 strength 的最低缩放
-Config.micro_max_pick_prob = 0.60         -- 单个 B 的最高选取概率上限
+Config.micro_max_pick_prob = 0.49         -- 单个 B 的最高选取概率上限
 Config.micro_phase_profile = {
     normal = {            -- 血量读不到/阶段关闭时的回退（保守恶意默认）
         orientation = 1.0,
@@ -227,7 +242,7 @@ Config.micro_phase_profile = {
         self_weight = 1.0,
         burst_bonus = 1.6,
         strength = 3.0,
-        exploration = 0.15,
+        exploration = 0.22,
     },
 }
 
