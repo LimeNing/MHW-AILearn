@@ -18,7 +18,7 @@ MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin
 - **Dangerous-action isolation**: `RiskActionPool` / `ForbiddenFSM` / `ForbiddenTHK` filter out moves and states that could soft-lock a monster, enter invincibility frames, or leave combat.
 - **Lightweight persistence**: in-memory only by default; when `persist_to_disk` is explicitly enabled, data is stored per monster ID as versioned Lua files with backup rotation.
 - **In-game log panel**: a D3D11 hook overlay with no external UI library, with Chinese/English switching.
-- **Hot-reloadable config**: all tunable parameters live in `scripts/ai/config.lua` and can be reloaded in-game with `F5`.
+- **Auto proxy learning**: on non-town map change, learning auto-starts and Del auto-runs after 2 seconds to enter move acting; `F5` toggles this automation (when off, map changes do not auto-start learning/acting; the four town maps still force-disable learning and clear/reset state). All tunable parameters live in `scripts/ai/config.lua` and hot-reload automatically on map change.
 
 ## Modes and Hotkeys
 
@@ -35,7 +35,7 @@ The mode is set by `Config.mode`:
 | `Insert` | Start / pause learning |
 | `Delete` | In learning mode: settle and enter move acting; in acting mode: iterate moves / update checkpoint |
 | `Home` | Exit acting → back to native learning |
-| `F5` | Hot-reload `ai/config.lua` |
+| `F5` | Enable / disable auto proxy learning |
 | `F6` | Show / hide the log panel |
 | `F7` | Switch panel/log between Chinese and English |
 | `F12` | Toggle combo mode / single-move mode |
@@ -63,7 +63,7 @@ Runtime logs are written to `MHW-AILearn.log` next to the DLL.
 
 ## Configuration
 
-All tunable parameters live in [`scripts/ai/config.lua`](scripts/ai/config.lua): sampling frequency, combo segmentation thresholds, scoring weights, bandit parameters, single-move interception probability, phase profiles, safety guards, data directory and logging. Changes can be hot-reloaded in-game with `F5`.
+All tunable parameters live in [`scripts/ai/config.lua`](scripts/ai/config.lua): sampling frequency, combo segmentation thresholds, scoring weights, bandit parameters, single-move interception probability, phase profiles, safety guards, data directory and logging. Changes hot-reload automatically on map change (`F5` is now the auto proxy learning toggle).
 
 Note: runtime scripts are **embedded in the DLL**. After editing anything under `scripts/`, you must regenerate the embedded source and rebuild the DLL for the change to take effect (see "Building from Source" below).
 

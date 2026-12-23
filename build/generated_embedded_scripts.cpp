@@ -449,6 +449,8 @@ function Adapter.new(core, config, log, clock)
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
+    self.player_action_changed_at = nil -- 本地玩家最近一次动作变化时刻（命中但无伤判定）
+    self.party_action_changed_at = nil  -- 队伍任一玩家最近一次动作变化时刻
     self.exec_last_player_hp = nil -- 高频执行器专用，不与学习采样混用
     self.exec_last_mon_hp = {}
     self.frame_player = nil
@@ -569,6 +571,8 @@ function Adapter:reset()
     self.last_player_lmt = nil
     self.player_action_frame = nil
     self.player_react_until = nil
+    self.player_action_changed_at = nil
+    self.party_action_changed_at = nil
     self.frame_player = nil
     self.id_cache = {}
     self.last_map_id = nil
@@ -651,6 +655,7 @@ function Adapter:playerActionChanged(ptr, now)
     self.last_player_fsm = fsm
     self.last_player_lmt = lmt
     self.last_player_action_ok = true
+    if changed then self.player_action_changed_at = now end
     return changed
 end
 
@@ -824,6 +829,7 @@ function Adapter:partyLoss()
                     end
                     local act = self.party_actions[ptr]
                     local changed = act and (act.fsm ~= fsm or act.lmt ~= lmt)
+                    if changed then self.party_action_changed_at = now end
                     if not act then
                         act = { fsm = fsm, lmt = lmt, react_until = 0 }
                     else
@@ -1365,7 +1371,7 @@ return Adapter
 static const char kFileData2[] = R"MHWS_2_END(-- ai/config.lua
 -- =============================================================================
 -- MHW-AILearn v6 —— 配置层
--- 所有可调参数集中于此；修改后可在游戏内热重载（见 main.lua 热键）
+-- 所有可调参数集中于此；切换地图时自动热重载（F5 为自动代理学习开关，见 main.lua）
 -- 设计原则：
 --   1. 只放数据，不放逻辑；每个字段都有注释与默认值
 --   2. learner / miner / policy / executor 均不硬编码数值，全部从这里取
@@ -1489,11 +1495,11 @@ Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
 Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.4     -- B 高伤后复读的概率
+Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
 Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 Config.micro_prior_samples = 5       -- 黑龙学习机的先验样本数（平滑小样本，防止早期偶然高伤锁死）
-Config.micro_strength = 1.6          -- 黑龙学习机的强度（高分候选加权）
+Config.micro_strength = 1.65         -- 黑龙学习机的强度（高分候选加权）
 Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
 Config.micro_exploration = 0.4       -- 原始分布的保底探索比例（提高随机性）
 Config.micro_self_weight = 0.25      -- 怪物掉血的惩罚权重（激进：允许换血）
@@ -1526,6 +1532,7 @@ Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
+Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -1648,7 +1655,7 @@ Config.single_target_damage = true   -- 玩家掉血只归因给最近的一只�
 Config.log_level = 2                -- 日志级别：0=静默 1=错误 2=信息 3=调试
 Config.log_rate_limit = 0.5         -- 同一日志 key 的最小输出间隔（秒）
 Config.print_enabled = true          -- 诊断打印总开关
-Config.loader_config_path = "loader-config.json" -- F5 重载配置时同步 loader 日志配置
+Config.loader_config_path = "loader-config.json" -- 配置重载时同步 loader 日志配置
 
 -- =============================================================================
 -- 8. 合法/危险动作池（按怪物 ID）
@@ -1686,6 +1693,9 @@ Config.ForbiddenTHK = {
 
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
+-- 换图自动化（F5 热开关：运行时切换，不写盘）
+Config.auto_proxy_learning = true    -- 默认开启：非据点地图换图后自动学习并在延迟后自动 Del 进入代理
+Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
 
 return Config
 )MHWS_2_END";
@@ -3377,10 +3387,12 @@ return {
     ["当前已关闭"] = "Currently disabled",
     ["配置已重载（模式保持 %s）"] = "Config reloaded (mode kept as %s)",
     ["配置重载失败: %s"] = "Config reload failed: %s",
-    ["地图切换 %d → %d，已清除临时数据并重置所有状态，停止学习与代理"] = "Map changed %d -> %d: temporary data cleared, all states reset, learning and control stopped",
-    ["地图切换 %d → %d，0.2 秒后自动执行一次 Del（先结算记录写盘保存，再清空状态并切换到代理模式）"] = "Map changed %d -> %d: auto Del in 0.2s (settle records and save to disk first, then clear state and switch to control mode)",
-    ["地图切换 %d → %d，%s，据点地图强制关闭学习"] = "Map changed %d -> %d: %s; town map, learning force-disabled",
-    ["地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）"] = "Map changed %d -> %d: memory cleared and states reset; auto-toggling learning state in 1s (learning off -> learning on)",
+    ["地图切换 %d → %d，已清空内存重置状态，据点地图强制关闭学习"] = "Map changed %d -> %d: memory cleared and states reset; town map, learning force-disabled",
+    ["地图切换 %d → %d，已清空内存重置状态，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式"] = "Map changed %d -> %d: memory cleared and states reset; learning auto-started, auto Del in %.1f s to enter control mode",
+    ["地图切换 %d → %d，已清空内存重置状态（自动代理学习已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: memory cleared and states reset (auto proxy learning is off; no auto learning/control)",
+    ["自动代理学习已开启：非据点地图换图后自动开启学习，延迟 %.1f 秒后自动执行 Del 进入代理"] = "Auto proxy learning enabled: on non-town map change, learning auto-starts and Del auto-runs after %.1f s to enter control mode",
+    ["自动代理学习已关闭：换图后不自动开启学习，也不自动执行 Del 自动代理"] = "Auto proxy learning disabled: map changes will not auto-start learning or auto-run Del control",
+    ["[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +1 current=%s -> next=%s (hit without direct damage) distance=%s",
     ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
     ["反馈失败: %s"] = "Feedback failed: %s",
     ["快照接口已启用"] = "Snapshot interface enabled",
@@ -3397,7 +3409,7 @@ return {
     ["未检测到 MHW_AILearn.Player / MHW_AILearn.Monster，AI 将保持待机"] = "MHW_AILearn.Player / MHW_AILearn.Monster not found; AI stays idle",
     ["MHW_AILearn.Player 缺失"] = "MHW_AILearn.Player missing",
     ["核心 v%s 已加载 | 模式=%s | 数据=%s"] = "Core v%s loaded | mode=%s | data=%s",
-    ["热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 重载配置 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招"] = "Hotkeys: Insert start/pause learning | Delete control attacks/iterate attacks | Home exit control -> native learning | F5 reload config | F6 log panel | F7 Chinese/English Language toggle | F12 combo/single-skill",
+    ["热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 开启自动代理学习 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招"] = "Hotkeys: Insert start/pause learning | Delete control attacks/iterate attacks | Home exit control -> native learning | F5 enable auto proxy learning | F6 log panel | F7 Chinese/English Language toggle | F12 combo/single-skill",
     ["已保存 %s（%d 条连招）"] = "Saved %s (%d combos)",
     ["已保存单招安全池 %s"] = "Saved single-skill safe pool %s",
     ["读取 %s 失败: %s"] = "Failed to load %s: %s",
@@ -3733,6 +3745,7 @@ function Main:doBoot()
     self.guard_log = {}     -- ptr..reason -> 上次打印时间
     self.policy_logged = {} -- mon_id -> 是否已打印策略就绪
     self.learning_in_fixed = false -- 固化模式下边代理边学习的开关
+    self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
     self.repeat_seen = {}   -- ptr -> 已观察到的复读序号
@@ -3823,7 +3836,7 @@ function Main:doBoot()
 
     self.log:info("boot", "核心 v%s 已加载 | 模式=%s | 数据=%s",
         tostring(Core.VERSION), LogText.modeName(self:modeStateKey()), tostring(cfg.data_dir))
-    self.log:info("boot", "热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 重载配置 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招")
+    self.log:info("boot", "热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 开启自动代理学习 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招")
     if self.micro and self.micro.enabled then
         self.log:info("boot", "纯单招学习已启用：当前招→接续招 单步派生 | 安全池 %s/micro", tostring(cfg.data_dir))
     elseif self.micro then
@@ -4190,7 +4203,6 @@ function Main:observeCombos(mon, player, now)
     -- 动作切换：结算上一段 A->B
     addObserveDamage(self, mon, s)
     local a, b = s.prev, s.cur
-    local oldCtx = s.ctx
     local written = ms and ms.b == b
     local ended_duration = now - (s.cur_since or now)
     if not written then
@@ -4336,63 +4348,36 @@ function Main:sample(now)
     local frame = self.adapter:collect()
     local player = frame.player
 
-    -- 换图：Ins 学习为 true 时先不结算/不清空，0.2 秒后自动 Del 完整执行
-    -- “结算 → 写盘保存 → 切换到代理模式”，保证保存先于清空；
-    -- 学习关闭时沿用原有逻辑；据点地图不自动代理，但仍先保存再清空。
+    -- 换图：先热重载配置，再结算保存并清空重置；
+    -- 据点地图强制关闭学习；非据点地图在自动代理学习开启时自动开启学习，
+    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理；关闭时只重置，不自动学习/代理。
     if frame.map_id and frame.map_id > 0 then
         if self.last_map and self.last_map > 0 and self.last_map ~= frame.map_id then
             -- 换图热重载配置（保留当前模式/观察开关）
             self:reloadConfig()
-            local learningOn = self.learning == true
             local isTown = self.config.town_maps and self.config.town_maps[frame.map_id] == true
-            local pendingAutoDel = learningOn and not isTown
-            if pendingAutoDel then
-                self.pendingDeleteAt = now + 0.2
+            self.miner:flushAll(now)
+            self:saveAll("地图切换")
+            self:resetForMapSwitch()
+            if isTown then
+                self.pendingInsertAt = nil
+                self.pendingDeleteAt = nil
+                self.log:info("map",
+                    "地图切换 %d → %d，已清空内存重置状态，据点地图强制关闭学习",
+                    self.last_map, frame.map_id)
+            elseif self.auto_proxy_learning then
+                self:handleInsert(now)
+                self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
                 self.pendingInsertAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，0.2 秒后自动执行一次 Del（先结算记录写盘保存，再清空状态并切换到代理模式）",
-                    self.last_map, frame.map_id)
+                    "地图切换 %d → %d，已清空内存重置状态，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
+                    self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
             else
-                if learningOn then
-                    -- 目标是据点等不自动代理的情况：先结算写盘保存，再清空
-                    self.miner:flushAll(now)
-                    self:saveAll("地图切换")
-                end
-                self.miner:reset()
-                self.observe_states = {}
-                self.executor:reset()
-                if self.micro then
-                    self.micro:reset()
-                    self.micro:setPaused(false)
-                end
-                self.adapter:reset()
-                self:resetPartyLoss()
-                if self.flying_trace then self.flying_trace:resetAll() end
-                self.repeat_seen = {}
-                self.alive = {}
-                self.last_monsters = {}
-                self.guard_log = {}
-                self.policy_logged = {}
-                self.micro_seed_cache = {}
-                self.last_status = 0
-                self.learning = false
-                self.learning_in_fixed = false
-                self.mode = "learning"
-                self.config.mode = "learning"
-                self.config.micro_observe_combos = false
+                self.pendingInsertAt = nil
                 self.pendingDeleteAt = nil
-                self.pendingInsertAt = (not isTown) and (now + 1.0) or nil
-                collectgarbage("collect")
-                if isTown then
-                    self.log:info("map",
-                        "地图切换 %d → %d，%s，据点地图强制关闭学习",
-                        self.last_map, frame.map_id,
-                        learningOn and LogText.word("已保存连招写盘并清空内存重置状态", "combos saved to disk and memory cleared, states reset") or LogText.word("已清空内存重置状态", "memory cleared and states reset"))
-                else
-                    self.log:info("map",
-                        "地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）",
-                        self.last_map, frame.map_id)
-                end
+                self.log:info("map",
+                    "地图切换 %d → %d，已清空内存重置状态（自动代理学习已关闭，不自动开启学习/代理）",
+                    self.last_map, frame.map_id)
             end
         end
         self.last_map = frame.map_id
@@ -4956,6 +4941,35 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
+-- 换图统一重置：清空内存状态并把学习/代理切回初始态（调用方负责保存与 pending 设置）
+function Main:resetForMapSwitch()
+    self.miner:reset()
+    self.observe_states = {}
+    self.executor:reset()
+    if self.micro then
+        self.micro:reset()
+        self.micro:setPaused(false)
+    end
+    self.adapter:reset()
+    self:resetPartyLoss()
+    if self.flying_trace then self.flying_trace:resetAll() end
+    self.repeat_seen = {}
+    self.alive = {}
+    self.last_monsters = {}
+    self.guard_log = {}
+    self.policy_logged = {}
+    self.micro_seed_cache = {}
+    self.last_status = 0
+    self.learning = false
+    self.learning_in_fixed = false
+    self.mode = "learning"
+    self.config.mode = "learning"
+    self.config.micro_observe_combos = false
+    self.pendingDeleteAt = nil
+    self.pendingInsertAt = nil
+    collectgarbage("collect")
+end
+
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
@@ -4989,9 +5003,17 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(116) then         -- F5
+    if self:edge(116) then         -- F5：自动代理学习热开关
         self.last_key = now
-        self:reloadConfig()
+        self.auto_proxy_learning = not self.auto_proxy_learning
+        if self.auto_proxy_learning then
+            self.log:info("hotkey",
+                "自动代理学习已开启：非据点地图换图后自动开启学习，延迟 %.1f 秒后自动执行 Del 进入代理",
+                self.config.map_auto_delete_delay or 2.0)
+        else
+            self.log:info("hotkey",
+                "自动代理学习已关闭：换图后不自动开启学习，也不自动执行 Del 自动代理")
+        end
         return
     end
 
@@ -5070,7 +5092,6 @@ function Main:setMode(mode, now)
     self.log:info("mode", "当前模式 → %s", LogText.modeName(self:modeStateKey()))
 end
 
--- F5：只刷新诊断配置，不重置学习/代理状态
 -- 定位并预写 loader-config.json；loader 只在启动时读取
 function Main:resolveLoaderConfig()
     local configured = self.config.loader_config_path or "loader-config.json"
@@ -5107,14 +5128,6 @@ function Main:setLoaderLogging(enabled)
     return true
 end
 
-function Main:reloadDiagnostics()
-    package.loaded["ai.config"] = nil
-    local ok, cfg = pcall(require, "ai.config")
-    if not ok or type(cfg) ~= "table" then return end
-    self.config.fixed_verbose = cfg.fixed_verbose
-    self.config.fixed_status_interval = cfg.fixed_status_interval
-end
-
 function Main:reloadConfig()
     package.loaded["ai.config"] = nil
     local ok, cfg = pcall(require, "ai.config")
@@ -5123,12 +5136,14 @@ function Main:reloadConfig()
         return
     end
 
-    -- 保留运行时模式与单招观察开关，避免热重载把学习/代理状态重置
+    -- 保留运行时模式、单招观察开关与自动代理学习热开关，避免热重载把运行时状态重置
     local keep_mode = self.mode
     local keep_observe = self.config.micro_observe_combos == true
+    local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
     cfg.mode = keep_mode
     cfg.micro_observe_combos = keep_observe
+    if keep_auto_proxy ~= nil then self.auto_proxy_learning = keep_auto_proxy end
     self.log:configure(cfg)
     if cfg.frame_dt then self.clock.frame_dt = cfg.frame_dt end
     self.store:setConfig(cfg)
@@ -5195,14 +5210,14 @@ function Main:tick()
 
     self:hotkeys(now)
 
-    -- 地图切换后延迟 1 秒自动切换一次学习状态（等效按 Insert）
+    -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
     if self.pendingInsertAt and now >= self.pendingInsertAt then
         self.pendingInsertAt = nil
         self.last_key = now
         self:handleInsert(now)
     end
 
-    -- 地图切换后 0.2 秒自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
+    -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
         self.last_key = now
@@ -5690,6 +5705,7 @@ function Micro:repeatOrRelease(state, mon, now)
     -- 只标记 dirty；写盘交给 saveAll（越界保留/手动/模式切换），避免每学完一个 B 就同步写盘
     self.stats.learnings = self.stats.learnings + 1
     if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
+    self:recordKindHit(mon, state, now)
 
     local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
     if maxRepeat < 0 then maxRepeat = 0 end
@@ -5732,6 +5748,21 @@ function Micro:repeatOrRelease(state, mon, now)
     else
         self.cooldowns[mon.ptr] = now + (cfg.micro_cooldown or 2.0)
     end
+end
+
+-- 善良权重：窗口内出现玩家受击动作变化且没有直接伤害（p_acc 已过滤 DoT）时，
+-- 给该 A->B 的 B 的善良权重 +1，供善良阶段（benevolent）代理选招使用。
+function Micro:recordKindHit(mon, state, now)
+    if not state or not state.seen_b then return end
+    if (state.p_acc or 0) > 0 then return end
+    local adapter = self.adapter
+    if not adapter then return end
+    local last = math.max(tonumber(adapter.player_action_changed_at) or 0,
+        tonumber(adapter.party_action_changed_at) or 0)
+    if last < (state.start or 0) or last > now then return end
+    local pool = self:observePool(state, mon)
+    if not pool or not pool.addKindWeight then return end
+    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context)
 end
 
 function Micro:seedPick(mon_id, exclude, flyingOnly)
@@ -6196,7 +6227,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "observe_samples", "observe_hits", "observe_p",
+    "max_hit", "observe_samples", "observe_hits", "observe_p", "kind_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -6219,9 +6250,11 @@ local function decayEntry(entry, factor)
     end
 end
 
-local function scoreOf(cfg, entry, profile, priority, context, now)
-    local halfLife = cfg.micro_sample_half_life or 0
-    local df = now and decayFactor(entry, now, halfLife) or 1
+local function scoreOf(cfg, entry, profile, priority, context, now, df)
+    if not df then
+        local halfLife = cfg.micro_sample_half_life or 0
+        df = now and decayFactor(entry, now, halfLife) or 1
+    end
     local samples = (tonumber(entry.samples) or 0) * df
     local p = (tonumber(entry.player_loss) or 0) * df
     local m = (tonumber(entry.monster_loss) or 0) * df
@@ -6310,13 +6343,13 @@ local function pickWeighted(cfg, list, profile, context, opts)
     local values, weights = scratchValues, scratchWeights
     local sum = 0
     for i, item in ipairs(list) do
-        local samples = (tonumber(item.entry.samples) or 0)
-            * decayFactor(item.entry, now, halfLife)
+        local df = decayFactor(item.entry, now, halfLife)
+        local samples = (tonumber(item.entry.samples) or 0) * df
         local confidence = samples / (samples + prior)
         local strength = baseStrength
             * (minScale + (1 - minScale) * confidence)
             * profileStrength
-        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now)
+        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now, df)
         -- 最近被选过的 B 临时降权：避免同一招连续刷屏，与复读逻辑互补
         local penalty = 0
         if recent and cooldown > 0 and diversityPenalty > 0 then
@@ -6328,7 +6361,15 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 end
             end
         end
-        local value = math.exp(strength * (orientation * benefit - cost) - penalty)
+        -- 善良权重：命中但无直接伤害的累计；仅善意阶段（orientation < 0）作为独立正向加分
+        local kindBonus = 0
+        if orientation < 0 then
+            local kind = (tonumber(item.entry.kind_weight) or 0) * df
+            if kind > 0 then
+                kindBonus = (cfg.micro_kind_weight or 0) * (kind / (samples + prior))
+            end
+        end
+        local value = math.exp(strength * (orientation * benefit - cost + kindBonus) - penalty)
         values[i] = value
         sum = sum + value
     end
@@ -6694,6 +6735,45 @@ function Pool:aAllowed(mon_id, a_fsm)
         return self.config.micro_a_unknown_allow ~= false
     end
     return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
+end
+
+-- 善良权重：命中但无直接伤害（过滤中毒/灼烧等 DoT 后）时给该 A->B 的 B 权重 +1
+function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    local row = data.entries[key]
+    if type(row) ~= "table" then
+        row = {}
+        data.entries[key] = row
+    end
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    local pool = row[dist]
+    if type(pool) ~= "table" then
+        pool = {}
+        row[dist] = pool
+    end
+    local entry = pool[b_fsm]
+    if type(entry) ~= "table" then
+        entry = {
+            samples = 0, hits = 0, player_loss = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0,
+        }
+        pool[b_fsm] = entry
+    end
+    local now = os.time()
+    local halfLife = self.config.micro_sample_half_life or 0
+    if entry.samples then
+        local f = decayFactor(entry, now, halfLife)
+        if f < 1 then decayEntry(entry, f) end
+    end
+    entry.updated = now
+    entry.kind_weight = (tonumber(entry.kind_weight) or 0) + 1
+    data.version = (data.version or 0) + 1
+    data.dirty = true
+    self.log:info("micro_kind",
+        "[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
+        tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
 end
 
 -- 全局兜底：当前距离池软优先

@@ -407,6 +407,7 @@ function Micro:repeatOrRelease(state, mon, now)
     -- 只标记 dirty；写盘交给 saveAll（越界保留/手动/模式切换），避免每学完一个 B 就同步写盘
     self.stats.learnings = self.stats.learnings + 1
     if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
+    self:recordKindHit(mon, state, now)
 
     local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
     if maxRepeat < 0 then maxRepeat = 0 end
@@ -449,6 +450,21 @@ function Micro:repeatOrRelease(state, mon, now)
     else
         self.cooldowns[mon.ptr] = now + (cfg.micro_cooldown or 2.0)
     end
+end
+
+-- 善良权重：窗口内出现玩家受击动作变化且没有直接伤害（p_acc 已过滤 DoT）时，
+-- 给该 A->B 的 B 的善良权重 +1，供善良阶段（benevolent）代理选招使用。
+function Micro:recordKindHit(mon, state, now)
+    if not state or not state.seen_b then return end
+    if (state.p_acc or 0) > 0 then return end
+    local adapter = self.adapter
+    if not adapter then return end
+    local last = math.max(tonumber(adapter.player_action_changed_at) or 0,
+        tonumber(adapter.party_action_changed_at) or 0)
+    if last < (state.start or 0) or last > now then return end
+    local pool = self:observePool(state, mon)
+    if not pool or not pool.addKindWeight then return end
+    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context)
 end
 
 function Micro:seedPick(mon_id, exclude, flyingOnly)

@@ -131,6 +131,7 @@ function Main:doBoot()
     self.guard_log = {}     -- ptr..reason -> 上次打印时间
     self.policy_logged = {} -- mon_id -> 是否已打印策略就绪
     self.learning_in_fixed = false -- 固化模式下边代理边学习的开关
+    self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
     self.repeat_seen = {}   -- ptr -> 已观察到的复读序号
@@ -221,7 +222,7 @@ function Main:doBoot()
 
     self.log:info("boot", "核心 v%s 已加载 | 模式=%s | 数据=%s",
         tostring(Core.VERSION), LogText.modeName(self:modeStateKey()), tostring(cfg.data_dir))
-    self.log:info("boot", "热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 重载配置 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招")
+    self.log:info("boot", "热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 开启自动代理学习 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招")
     if self.micro and self.micro.enabled then
         self.log:info("boot", "纯单招学习已启用：当前招→接续招 单步派生 | 安全池 %s/micro", tostring(cfg.data_dir))
     elseif self.micro then
@@ -588,7 +589,6 @@ function Main:observeCombos(mon, player, now)
     -- 动作切换：结算上一段 A->B
     addObserveDamage(self, mon, s)
     local a, b = s.prev, s.cur
-    local oldCtx = s.ctx
     local written = ms and ms.b == b
     local ended_duration = now - (s.cur_since or now)
     if not written then
@@ -734,63 +734,36 @@ function Main:sample(now)
     local frame = self.adapter:collect()
     local player = frame.player
 
-    -- 换图：Ins 学习为 true 时先不结算/不清空，0.2 秒后自动 Del 完整执行
-    -- “结算 → 写盘保存 → 切换到代理模式”，保证保存先于清空；
-    -- 学习关闭时沿用原有逻辑；据点地图不自动代理，但仍先保存再清空。
+    -- 换图：先热重载配置，再结算保存并清空重置；
+    -- 据点地图强制关闭学习；非据点地图在自动代理学习开启时自动开启学习，
+    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理；关闭时只重置，不自动学习/代理。
     if frame.map_id and frame.map_id > 0 then
         if self.last_map and self.last_map > 0 and self.last_map ~= frame.map_id then
             -- 换图热重载配置（保留当前模式/观察开关）
             self:reloadConfig()
-            local learningOn = self.learning == true
             local isTown = self.config.town_maps and self.config.town_maps[frame.map_id] == true
-            local pendingAutoDel = learningOn and not isTown
-            if pendingAutoDel then
-                self.pendingDeleteAt = now + 0.2
+            self.miner:flushAll(now)
+            self:saveAll("地图切换")
+            self:resetForMapSwitch()
+            if isTown then
+                self.pendingInsertAt = nil
+                self.pendingDeleteAt = nil
+                self.log:info("map",
+                    "地图切换 %d → %d，已清空内存重置状态，据点地图强制关闭学习",
+                    self.last_map, frame.map_id)
+            elseif self.auto_proxy_learning then
+                self:handleInsert(now)
+                self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
                 self.pendingInsertAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，0.2 秒后自动执行一次 Del（先结算记录写盘保存，再清空状态并切换到代理模式）",
-                    self.last_map, frame.map_id)
+                    "地图切换 %d → %d，已清空内存重置状态，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
+                    self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
             else
-                if learningOn then
-                    -- 目标是据点等不自动代理的情况：先结算写盘保存，再清空
-                    self.miner:flushAll(now)
-                    self:saveAll("地图切换")
-                end
-                self.miner:reset()
-                self.observe_states = {}
-                self.executor:reset()
-                if self.micro then
-                    self.micro:reset()
-                    self.micro:setPaused(false)
-                end
-                self.adapter:reset()
-                self:resetPartyLoss()
-                if self.flying_trace then self.flying_trace:resetAll() end
-                self.repeat_seen = {}
-                self.alive = {}
-                self.last_monsters = {}
-                self.guard_log = {}
-                self.policy_logged = {}
-                self.micro_seed_cache = {}
-                self.last_status = 0
-                self.learning = false
-                self.learning_in_fixed = false
-                self.mode = "learning"
-                self.config.mode = "learning"
-                self.config.micro_observe_combos = false
+                self.pendingInsertAt = nil
                 self.pendingDeleteAt = nil
-                self.pendingInsertAt = (not isTown) and (now + 1.0) or nil
-                collectgarbage("collect")
-                if isTown then
-                    self.log:info("map",
-                        "地图切换 %d → %d，%s，据点地图强制关闭学习",
-                        self.last_map, frame.map_id,
-                        learningOn and LogText.word("已保存连招写盘并清空内存重置状态", "combos saved to disk and memory cleared, states reset") or LogText.word("已清空内存重置状态", "memory cleared and states reset"))
-                else
-                    self.log:info("map",
-                        "地图切换 %d → %d，已清空内存重置状态，1 秒后自动切换学习状态（学习关闭 → 学习开启）",
-                        self.last_map, frame.map_id)
-                end
+                self.log:info("map",
+                    "地图切换 %d → %d，已清空内存重置状态（自动代理学习已关闭，不自动开启学习/代理）",
+                    self.last_map, frame.map_id)
             end
         end
         self.last_map = frame.map_id
@@ -1354,6 +1327,35 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
+-- 换图统一重置：清空内存状态并把学习/代理切回初始态（调用方负责保存与 pending 设置）
+function Main:resetForMapSwitch()
+    self.miner:reset()
+    self.observe_states = {}
+    self.executor:reset()
+    if self.micro then
+        self.micro:reset()
+        self.micro:setPaused(false)
+    end
+    self.adapter:reset()
+    self:resetPartyLoss()
+    if self.flying_trace then self.flying_trace:resetAll() end
+    self.repeat_seen = {}
+    self.alive = {}
+    self.last_monsters = {}
+    self.guard_log = {}
+    self.policy_logged = {}
+    self.micro_seed_cache = {}
+    self.last_status = 0
+    self.learning = false
+    self.learning_in_fixed = false
+    self.mode = "learning"
+    self.config.mode = "learning"
+    self.config.micro_observe_combos = false
+    self.pendingDeleteAt = nil
+    self.pendingInsertAt = nil
+    collectgarbage("collect")
+end
+
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
@@ -1387,9 +1389,17 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(116) then         -- F5
+    if self:edge(116) then         -- F5：自动代理学习热开关
         self.last_key = now
-        self:reloadConfig()
+        self.auto_proxy_learning = not self.auto_proxy_learning
+        if self.auto_proxy_learning then
+            self.log:info("hotkey",
+                "自动代理学习已开启：非据点地图换图后自动开启学习，延迟 %.1f 秒后自动执行 Del 进入代理",
+                self.config.map_auto_delete_delay or 2.0)
+        else
+            self.log:info("hotkey",
+                "自动代理学习已关闭：换图后不自动开启学习，也不自动执行 Del 自动代理")
+        end
         return
     end
 
@@ -1468,7 +1478,6 @@ function Main:setMode(mode, now)
     self.log:info("mode", "当前模式 → %s", LogText.modeName(self:modeStateKey()))
 end
 
--- F5：只刷新诊断配置，不重置学习/代理状态
 -- 定位并预写 loader-config.json；loader 只在启动时读取
 function Main:resolveLoaderConfig()
     local configured = self.config.loader_config_path or "loader-config.json"
@@ -1505,14 +1514,6 @@ function Main:setLoaderLogging(enabled)
     return true
 end
 
-function Main:reloadDiagnostics()
-    package.loaded["ai.config"] = nil
-    local ok, cfg = pcall(require, "ai.config")
-    if not ok or type(cfg) ~= "table" then return end
-    self.config.fixed_verbose = cfg.fixed_verbose
-    self.config.fixed_status_interval = cfg.fixed_status_interval
-end
-
 function Main:reloadConfig()
     package.loaded["ai.config"] = nil
     local ok, cfg = pcall(require, "ai.config")
@@ -1521,12 +1522,14 @@ function Main:reloadConfig()
         return
     end
 
-    -- 保留运行时模式与单招观察开关，避免热重载把学习/代理状态重置
+    -- 保留运行时模式、单招观察开关与自动代理学习热开关，避免热重载把运行时状态重置
     local keep_mode = self.mode
     local keep_observe = self.config.micro_observe_combos == true
+    local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
     cfg.mode = keep_mode
     cfg.micro_observe_combos = keep_observe
+    if keep_auto_proxy ~= nil then self.auto_proxy_learning = keep_auto_proxy end
     self.log:configure(cfg)
     if cfg.frame_dt then self.clock.frame_dt = cfg.frame_dt end
     self.store:setConfig(cfg)
@@ -1593,14 +1596,14 @@ function Main:tick()
 
     self:hotkeys(now)
 
-    -- 地图切换后延迟 1 秒自动切换一次学习状态（等效按 Insert）
+    -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
     if self.pendingInsertAt and now >= self.pendingInsertAt then
         self.pendingInsertAt = nil
         self.last_key = now
         self:handleInsert(now)
     end
 
-    -- 地图切换后 0.2 秒自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
+    -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
         self.last_key = now

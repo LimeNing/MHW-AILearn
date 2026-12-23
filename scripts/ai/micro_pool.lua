@@ -208,7 +208,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "observe_samples", "observe_hits", "observe_p",
+    "max_hit", "observe_samples", "observe_hits", "observe_p", "kind_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -231,9 +231,11 @@ local function decayEntry(entry, factor)
     end
 end
 
-local function scoreOf(cfg, entry, profile, priority, context, now)
-    local halfLife = cfg.micro_sample_half_life or 0
-    local df = now and decayFactor(entry, now, halfLife) or 1
+local function scoreOf(cfg, entry, profile, priority, context, now, df)
+    if not df then
+        local halfLife = cfg.micro_sample_half_life or 0
+        df = now and decayFactor(entry, now, halfLife) or 1
+    end
     local samples = (tonumber(entry.samples) or 0) * df
     local p = (tonumber(entry.player_loss) or 0) * df
     local m = (tonumber(entry.monster_loss) or 0) * df
@@ -322,13 +324,13 @@ local function pickWeighted(cfg, list, profile, context, opts)
     local values, weights = scratchValues, scratchWeights
     local sum = 0
     for i, item in ipairs(list) do
-        local samples = (tonumber(item.entry.samples) or 0)
-            * decayFactor(item.entry, now, halfLife)
+        local df = decayFactor(item.entry, now, halfLife)
+        local samples = (tonumber(item.entry.samples) or 0) * df
         local confidence = samples / (samples + prior)
         local strength = baseStrength
             * (minScale + (1 - minScale) * confidence)
             * profileStrength
-        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now)
+        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now, df)
         -- 最近被选过的 B 临时降权：避免同一招连续刷屏，与复读逻辑互补
         local penalty = 0
         if recent and cooldown > 0 and diversityPenalty > 0 then
@@ -340,7 +342,15 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 end
             end
         end
-        local value = math.exp(strength * (orientation * benefit - cost) - penalty)
+        -- 善良权重：命中但无直接伤害的累计；仅善意阶段（orientation < 0）作为独立正向加分
+        local kindBonus = 0
+        if orientation < 0 then
+            local kind = (tonumber(item.entry.kind_weight) or 0) * df
+            if kind > 0 then
+                kindBonus = (cfg.micro_kind_weight or 0) * (kind / (samples + prior))
+            end
+        end
+        local value = math.exp(strength * (orientation * benefit - cost + kindBonus) - penalty)
         values[i] = value
         sum = sum + value
     end
@@ -706,6 +716,45 @@ function Pool:aAllowed(mon_id, a_fsm)
         return self.config.micro_a_unknown_allow ~= false
     end
     return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
+end
+
+-- 善良权重：命中但无直接伤害（过滤中毒/灼烧等 DoT 后）时给该 A->B 的 B 权重 +1
+function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    local row = data.entries[key]
+    if type(row) ~= "table" then
+        row = {}
+        data.entries[key] = row
+    end
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    local pool = row[dist]
+    if type(pool) ~= "table" then
+        pool = {}
+        row[dist] = pool
+    end
+    local entry = pool[b_fsm]
+    if type(entry) ~= "table" then
+        entry = {
+            samples = 0, hits = 0, player_loss = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0,
+        }
+        pool[b_fsm] = entry
+    end
+    local now = os.time()
+    local halfLife = self.config.micro_sample_half_life or 0
+    if entry.samples then
+        local f = decayFactor(entry, now, halfLife)
+        if f < 1 then decayEntry(entry, f) end
+    end
+    entry.updated = now
+    entry.kind_weight = (tonumber(entry.kind_weight) or 0) + 1
+    data.version = (data.version or 0) + 1
+    data.dirty = true
+    self.log:info("micro_kind",
+        "[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
+        tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
 end
 
 -- 全局兜底：当前距离池软优先

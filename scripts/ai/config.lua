@@ -1,7 +1,7 @@
 -- ai/config.lua
 -- =============================================================================
 -- MHW-AILearn v6 —— 配置层
--- 所有可调参数集中于此；修改后可在游戏内热重载（见 main.lua 热键）
+-- 所有可调参数集中于此；切换地图时自动热重载（F5 为自动代理学习开关，见 main.lua）
 -- 设计原则：
 --   1. 只放数据，不放逻辑；每个字段都有注释与默认值
 --   2. learner / miner / policy / executor 均不硬编码数值，全部从这里取
@@ -125,11 +125,11 @@ Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
 Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.4     -- B 高伤后复读的概率
+Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
 Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 Config.micro_prior_samples = 5       -- 黑龙学习机的先验样本数（平滑小样本，防止早期偶然高伤锁死）
-Config.micro_strength = 1.6          -- 黑龙学习机的强度（高分候选加权）
+Config.micro_strength = 1.65         -- 黑龙学习机的强度（高分候选加权）
 Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
 Config.micro_exploration = 0.4       -- 原始分布的保底探索比例（提高随机性）
 Config.micro_self_weight = 0.25      -- 怪物掉血的惩罚权重（激进：允许换血）
@@ -162,6 +162,7 @@ Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
+Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -284,7 +285,7 @@ Config.single_target_damage = true   -- 玩家掉血只归因给最近的一只�
 Config.log_level = 2                -- 日志级别：0=静默 1=错误 2=信息 3=调试
 Config.log_rate_limit = 0.5         -- 同一日志 key 的最小输出间隔（秒）
 Config.print_enabled = true          -- 诊断打印总开关
-Config.loader_config_path = "loader-config.json" -- F5 重载配置时同步 loader 日志配置
+Config.loader_config_path = "loader-config.json" -- 配置重载时同步 loader 日志配置
 
 -- =============================================================================
 -- 8. 合法/危险动作池（按怪物 ID）
@@ -322,5 +323,8 @@ Config.ForbiddenTHK = {
 
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
+-- 换图自动化（F5 热开关：运行时切换，不写盘）
+Config.auto_proxy_learning = true    -- 默认开启：非据点地图换图后自动学习并在延迟后自动 Del 进入代理
+Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
 
 return Config

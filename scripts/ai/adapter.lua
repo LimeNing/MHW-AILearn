@@ -235,6 +235,8 @@ function Adapter.new(core, config, log, clock)
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
+    self.player_action_changed_at = nil -- 本地玩家最近一次动作变化时刻（命中但无伤判定）
+    self.party_action_changed_at = nil  -- 队伍任一玩家最近一次动作变化时刻
     self.exec_last_player_hp = nil -- 高频执行器专用，不与学习采样混用
     self.exec_last_mon_hp = {}
     self.frame_player = nil
@@ -355,6 +357,8 @@ function Adapter:reset()
     self.last_player_lmt = nil
     self.player_action_frame = nil
     self.player_react_until = nil
+    self.player_action_changed_at = nil
+    self.party_action_changed_at = nil
     self.frame_player = nil
     self.id_cache = {}
     self.last_map_id = nil
@@ -437,6 +441,7 @@ function Adapter:playerActionChanged(ptr, now)
     self.last_player_fsm = fsm
     self.last_player_lmt = lmt
     self.last_player_action_ok = true
+    if changed then self.player_action_changed_at = now end
     return changed
 end
 
@@ -610,6 +615,7 @@ function Adapter:partyLoss()
                     end
                     local act = self.party_actions[ptr]
                     local changed = act and (act.fsm ~= fsm or act.lmt ~= lmt)
+                    if changed then self.party_action_changed_at = now end
                     if not act then
                         act = { fsm = fsm, lmt = lmt, react_until = 0 }
                     else
