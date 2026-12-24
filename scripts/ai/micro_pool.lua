@@ -208,7 +208,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "observe_samples", "observe_hits", "observe_p", "kind_weight",
+    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -231,6 +231,13 @@ local function decayEntry(entry, factor)
     end
 end
 
+-- 阶段可覆盖全局先验样本数（profile.prior_samples）
+local function priorOf(cfg, profile)
+    local p = profile and tonumber(profile.prior_samples)
+    if p and p > 0 then return p end
+    return tonumber(cfg.micro_prior_samples) or 4
+end
+
 local function scoreOf(cfg, entry, profile, priority, context, now, df)
     if not df then
         local halfLife = cfg.micro_sample_half_life or 0
@@ -241,7 +248,7 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
     local m = (tonumber(entry.monster_loss) or 0) * df
     local hits = (tonumber(entry.hits) or 0) * df
     local bursts = (tonumber(entry.bursts) or 0) * df
-    local prior = cfg.micro_prior_samples or 4
+    local prior = priorOf(cfg, profile)
     local selfWeight = (cfg.micro_self_weight or 0.25)
         * ((profile and profile.self_weight) or 1)
     local burstWeight = (cfg.micro_burst_weight or cfg.micro_burst_bonus or 0.6)
@@ -309,13 +316,13 @@ local function pickWeighted(cfg, list, profile, context, opts)
     if n == 1 then return list[1] end
     opts = opts or {}
 
-    local prior = cfg.micro_prior_samples or 4
+    local prior = priorOf(cfg, profile)
     local halfLife = cfg.micro_sample_half_life or 0
     local now = opts.now or os.time()
     local baseStrength = cfg.micro_strength or 2
     local minScale = cfg.micro_strength_min_scale or 0.55
     local orientation = (cfg.micro_orientation or 1)
-        * ((profile and profile.orientation) or 1)
+        * ((profile and (profile.orientation or profile.direction)) or 1)
     local profileStrength = (profile and profile.strength) or 1
     local recent = opts.recent
     local cooldown = cfg.micro_diversity_cooldown or 0
@@ -342,15 +349,98 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 end
             end
         end
-        -- 善良权重：命中但无直接伤害的累计；仅善意阶段（orientation < 0）作为独立正向加分
+        -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
+        --   kind：命中但无直接伤害（受击动作变化+无直伤）历史权重
+        --   zeroRate：零掉血窗口率（总体）
+        --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
+        --   lowDamageRate：平均伤害越低越善良
+        --   lowBurstRate：爆发窗口占比越低越善良
+        --   lowMaxHitRate：单次最大伤害越低越善良
+        --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
         local kindBonus = 0
         if orientation < 0 then
+            local denom = samples + prior
+            local hits = (tonumber(item.entry.hits) or 0) * df
             local kind = (tonumber(item.entry.kind_weight) or 0) * df
-            if kind > 0 then
-                kindBonus = (cfg.micro_kind_weight or 0) * (kind / (samples + prior))
+            local bursts = (tonumber(item.entry.bursts) or 0) * df
+            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
+            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local zeroRate = math.max(0, samples - hits) / denom
+            local missRate = math.max(0, samples - hits - kind) / denom
+            local ref = tonumber(cfg.micro_kind_damage_ref) or 0.15
+            local lowDamageRate = ref > 0 and (1 - math.min(1, damage / ref)) or 0
+            local burstRate = samples > 0 and (bursts / samples) or 0
+            local lowBurstRate = 1 - math.min(1, burstRate)
+            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+            local lowMaxHitRate = maxRef > 0 and (1 - math.min(1, maxHit / maxRef)) or 0
+            local zeroW = (profile and tonumber(profile.zero_hp_bonus))
+                or cfg.micro_kind_zero_hp_weight or 0
+            local missW = (profile and tonumber(profile.miss_bonus))
+                or cfg.micro_kind_miss_weight or 0
+            local lowW = (profile and tonumber(profile.low_damage_bonus))
+                or cfg.micro_kind_low_damage_weight or 0
+            local lowBurstW = (profile and tonumber(profile.low_burst_bonus))
+                or cfg.micro_kind_low_burst_weight or 0
+            local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
+                or cfg.micro_kind_low_maxhit_weight or 0
+            kindBonus = (cfg.micro_kind_weight or 0) * (kind / denom)
+                + zeroW * zeroRate
+                + missW * missRate
+                + lowW * lowDamageRate
+                + lowBurstW * lowBurstRate
+                + lowMaxW * lowMaxHitRate
+            local protect = 1
+            local hpRatio = context and tonumber(context.player_hp_ratio)
+            if hpRatio and hpRatio <= (cfg.micro_kind_low_hp_threshold or 0.5) then
+                protect = protect * (cfg.micro_kind_low_hp_protect or 1.5)
             end
+            if context and context.heal_focus then
+                protect = protect * (cfg.micro_kind_heal_protect or 1.3)
+            end
+            if context and context.player_react then
+                protect = protect * (cfg.micro_kind_react_protect or 1.2)
+            end
+            kindBonus = kindBonus * protect
         end
-        local value = math.exp(strength * (orientation * benefit - cost + kindBonus) - penalty)
+        -- 有伤害学习细化评分（仅恶意阶段，与善良评分对称）：多维组合 + 玩家状态倍率
+        local damageBonus = 0
+        if orientation > 0 then
+            local denom = samples + prior
+            local hits = (tonumber(item.entry.hits) or 0) * df
+            local bursts = (tonumber(item.entry.bursts) or 0) * df
+            local heavy = (tonumber(item.entry.heavy_hits) or 0) * df
+            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
+            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local kind = (tonumber(item.entry.kind_weight) or 0) * df
+            local zeroRate = math.max(0, samples - hits) / denom
+            local hitRate = hits / denom
+            local burstRate = samples > 0 and (bursts / samples) or 0
+            local heavyRate = heavy / denom
+            local damageRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
+            local damageRatio = damageRef > 0 and math.min(1, damage / damageRef) or 0
+            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+            local maxRatio = maxRef > 0 and math.min(1, maxHit / maxRef) or 0
+            damageBonus = (cfg.micro_damage_avg_weight or 0.6) * damageRatio
+                + (cfg.micro_damage_burst_weight or 0.6) * burstRate
+                + (cfg.micro_damage_heavy_weight or 0.6) * heavyRate
+                + (cfg.micro_damage_maxhit_weight or 0.5) * maxRatio
+                + (cfg.micro_damage_hitrate_weight or 0.4) * hitRate
+                - (cfg.micro_damage_zero_penalty or 0.8) * zeroRate
+                - (cfg.micro_damage_kind_penalty or 0.6) * (kind / denom)
+            local mult = 1
+            local hpRatio = context and tonumber(context.player_hp_ratio)
+            if hpRatio and hpRatio <= (cfg.micro_damage_low_hp_threshold or 0.5) then
+                mult = mult * (cfg.micro_damage_low_hp_mult or 1.4)
+            end
+            if context and context.heal_focus then
+                mult = mult * (cfg.micro_damage_heal_mult or 1.3)
+            end
+            if context and context.player_react then
+                mult = mult * (cfg.micro_damage_react_mult or 1.2)
+            end
+            damageBonus = damageBonus * mult
+        end
+        local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value
         sum = sum + value
     end
@@ -361,6 +451,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
         or (profile and profile.exploration)
         or cfg.micro_exploration or 0.3
     local expMin = cfg.micro_exploration_min or 0.05
+    if opts.exploration then expMin = 0.05 end -- effectiveExploration 已按阶段下限钳制
     if expMin < 0.05 then expMin = 0.05 end
     exploration = clamp(exploration, expMin, 1.0)
     -- 先保留探索，再对最终概率做上限
@@ -581,6 +672,10 @@ function Pool:effectiveExploration(mon_id, profile)
         end
     end
     local lo = cfg.micro_exploration_min or 0.05
+    local profileExplore = profile and tonumber(profile.exploration)
+    if profileExplore and profileExplore >= 0.05 and profileExplore < lo then
+        lo = profileExplore -- 阶段显式值优先于全局硬下限
+    end
     local hi = cfg.micro_exploration_max or 1.0
     if lo < 0.05 then lo = 0.05 end
     if hi > 1.0 then hi = 1.0 end
@@ -832,6 +927,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     local p = rawP * confidence
     local m = rawM * confidence
     local burst = rawP >= (self.config.micro_burst_threshold or 0.15) and 1 or 0
+    local heavy = rawP >= (self.config.micro_heavy_threshold or 0.25) and 1 or 0
     local hit
     if source == "observe" then
         hit = rawP > 0 and 1 or 0
@@ -885,6 +981,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     entry.player_loss = (entry.player_loss or 0) + p
     entry.monster_loss = (entry.monster_loss or 0) + m
     entry.bursts = (entry.bursts or 0) + burst
+    entry.heavy_hits = (entry.heavy_hits or 0) + heavy
     if p > (entry.max_hit or 0) then entry.max_hit = p end
     if source == "observe" then
         entry.observe_samples = (entry.observe_samples or 0) + confidence

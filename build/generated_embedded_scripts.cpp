@@ -316,16 +316,18 @@ function Adapter:prepareFrame(snaps)
     if not ptrs then
         ptrs = {}
         self.frame_ptrs = ptrs
-    else
-        for i = #ptrs, 1, -1 do ptrs[i] = nil end
     end
-    for _, snap in ipairs(snaps or {}) do
-        if type(snap.ptr) == "number" and snap.ptr >= 0x10000 then
-            ptrs[#ptrs + 1] = snap.ptr
+    -- 怪物指针列表在两次采样之间不变：只在快照表变化时重建，避免每帧清空/重填
+    if self._prep_snaps ~= snaps then
+        self._prep_snaps = snaps
+        for i = #ptrs, 1, -1 do ptrs[i] = nil end
+        for _, snap in ipairs(snaps or {}) do
+            if type(snap.ptr) == "number" and snap.ptr >= 0x10000 then
+                ptrs[#ptrs + 1] = snap.ptr
+            end
         end
     end
 
-    if not HAS.frameSnapshot then return end
     local data = MHW_AILearn_GetFrameSnapshot(ptrs)
     if type(data) ~= "table" then return end
 
@@ -361,7 +363,14 @@ function Adapter:traceFrame(snaps)
 
     local player = nil
     if ff and ff.player then
-        player = { x = ff.player.x or 0, y = ff.player.y or 0, z = ff.player.z or 0 }
+        player = self._trace_player
+        if not player then
+            player = {}
+            self._trace_player = player
+        end
+        player.x = ff.player.x or 0
+        player.y = ff.player.y or 0
+        player.z = ff.player.z or 0
     else
         local ptr = self.player_ptr or 0
         if ptr <= 0 then
@@ -372,15 +381,29 @@ function Adapter:traceFrame(snaps)
             end
         end
         if ptr > 0 then
-            player = {
-                x = read(ptr + 0x160, "float"),
-                y = read(ptr + 0x164, "float"),
-                z = read(ptr + 0x168, "float"),
-            }
+            player = self._trace_player
+            if not player then
+                player = {}
+                self._trace_player = player
+            end
+            player.x = read(ptr + 0x160, "float")
+            player.y = read(ptr + 0x164, "float")
+            player.z = read(ptr + 0x168, "float")
         end
     end
 
-    local monsters = {}
+    local traceFrame = self._trace_frame
+    if not traceFrame then
+        traceFrame = { player = nil, monsters = {} }
+        self._trace_frame = traceFrame
+    end
+    local traceMon = self._trace_mon
+    if not traceMon then
+        traceMon = {}
+        self._trace_mon = traceMon
+    end
+    local monsters = traceFrame.monsters
+    local out = 0
     for _, snap in ipairs(snaps or {}) do
         local ptr = snap.ptr
         if type(ptr) == "number" and ptr >= 0x10000 then
@@ -389,39 +412,50 @@ function Adapter:traceFrame(snaps)
             if s and s.fsm_valid == true then
                 local frame = tonumber(s.frame) or 0
                 local frameEnd = tonumber(s.frame_end) or 0
-                mon = {
-                    ptr = ptr,
-                    mon_id = snap.mon_id or "",
-                    fsm = s.fsm,
-                    x = s.x or 0,
-                    y = s.y or 0,
-                    z = s.z or 0,
-                    frame = frame,
-                    frame_end = frameEnd,
-                    progress = (frameEnd > 0.001) and self.core.clamp(frame / frameEnd, 0, 1) or 0,
-                    dead = s.dead == true,
-                }
+                mon = traceMon[ptr]
+                if not mon then
+                    mon = {}
+                    traceMon[ptr] = mon
+                end
+                mon.ptr = ptr
+                mon.mon_id = snap.mon_id or ""
+                mon.fsm = s.fsm
+                mon.x = s.x or 0
+                mon.y = s.y or 0
+                mon.z = s.z or 0
+                mon.frame = frame
+                mon.frame_end = frameEnd
+                mon.progress = (frameEnd > 0.001) and self.core.clamp(frame / frameEnd, 0, 1) or 0
+                mon.dead = s.dead == true
             else
                 local fsm, fsmOk = read(ptr + 0x6278, "int")
                 if fsmOk then
-                    mon = {
-                        ptr = ptr,
-                        mon_id = snap.mon_id or "",
-                        fsm = fsm,
-                        x = read(ptr + 0x160, "float"),
-                        y = read(ptr + 0x164, "float"),
-                        z = read(ptr + 0x168, "float"),
-                        frame = 0,
-                        frame_end = 0,
-                        progress = 0,
-                        dead = false,
-                    }
+                    mon = traceMon[ptr]
+                    if not mon then
+                        mon = {}
+                        traceMon[ptr] = mon
+                    end
+                    mon.ptr = ptr
+                    mon.mon_id = snap.mon_id or ""
+                    mon.fsm = fsm
+                    mon.x = read(ptr + 0x160, "float")
+                    mon.y = read(ptr + 0x164, "float")
+                    mon.z = read(ptr + 0x168, "float")
+                    mon.frame = 0
+                    mon.frame_end = 0
+                    mon.progress = 0
+                    mon.dead = false
                 end
             end
-            if mon then monsters[#monsters + 1] = mon end
+            if mon then
+                out = out + 1
+                monsters[out] = mon
+            end
         end
     end
-    return { player = player, monsters = monsters }
+    for i = out + 1, #monsters do monsters[i] = nil end
+    traceFrame.player = player
+    return traceFrame
 end
 
 function Adapter.new(core, config, log, clock)
@@ -456,6 +490,11 @@ function Adapter.new(core, config, log, clock)
     self.frame_player = nil
     self.fast_frame = nil
     self.fast_frame_id = -1
+    self._prep_snaps = nil
+    self._monview = {}     -- ptr -> 复用的怪物视图表（避免每帧分配）
+    self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
+    self._trace_player = nil
+    self._trace_frame = nil
     self.map_id = 0
     self.map_checked = 0
     self.player = {
@@ -574,6 +613,13 @@ function Adapter:reset()
     self.player_action_changed_at = nil
     self.party_action_changed_at = nil
     self.frame_player = nil
+    self._prep_snaps = nil
+    self.fast_frame = nil
+    self.fast_frame_id = -1
+    self._monview = {}     -- ptr -> 复用的怪物视图表
+    self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
+    self._trace_player = nil
+    self._trace_frame = nil
     self.id_cache = {}
     self.last_map_id = nil
     self.rebase_tries = 0
@@ -947,29 +993,38 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
         if type(s) == "table" then snap = s end
     end
 
+    -- 复用每只怪的视图表（按 ptr 池化），避免每帧创建大量临时表造成 GC 压力
+    local view = self._monview
+    if not view then
+        view = {}
+        self._monview = view
+    end
+    local mon = view[ptr]
+    if not mon then
+        mon = {}
+        view[ptr] = mon
+    end
+    mon.ptr = ptr
+    mon.mon_id = snapshot and snapshot.mon_id or ""
+    mon.p_loss = 0
+    mon.m_loss = 0
+    mon.player_dead = false
+    mon.is_target = false
+
     if snap and snap.fsm_valid == true then
         local hpValid = snap.hp_valid == true
-        local mon = {
-            ptr = ptr,
-            mon_id = snapshot and snapshot.mon_id or "",
-            fsm = snap.fsm,
-            fsm_valid = true,
-            hp = snap.hp or 0,
-            hp_max = snap.hp_max or 0,
-            hp_valid = hpValid,
-            dead = snap.dead == true,
-            x = snap.x or 0,
-            y = snap.y or 0,
-            z = snap.z or 0,
-            distance = 0,
-            p_loss = 0,
-            m_loss = 0,
-            player_dead = false,
-            is_target = false,
-            frame = snap.frame or 0,
-            frame_end = snap.frame_end or 0,
-            progress = snap.progress or 0,
-        }
+        mon.fsm = snap.fsm
+        mon.fsm_valid = true
+        mon.hp = snap.hp or 0
+        mon.hp_max = snap.hp_max or 0
+        mon.hp_valid = hpValid
+        mon.dead = snap.dead == true
+        mon.x = snap.x or 0
+        mon.y = snap.y or 0
+        mon.z = snap.z or 0
+        mon.frame = snap.frame or 0
+        mon.frame_end = snap.frame_end or 0
+        mon.progress = snap.progress or 0
         mon.distance = self.core.dist2(mon, self.frame_player or self.player)
 
         local last = self.exec_last_mon_hp[ptr]
@@ -989,27 +1044,18 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     local max, maxOk = read(hpPtr + 0x60, "float")
     local hpValid = hpOk and maxOk and max > 0
 
-    local mon = {
-        ptr = ptr,
-        mon_id = snapshot and snapshot.mon_id or "",
-        fsm = fsm,
-        fsm_valid = true,
-        hp = hp,
-        hp_max = max,
-        hp_valid = hpValid,
-        dead = hpValid and hp <= 0.01 or false,
-        x = read(ptr + 0x160, "float"),
-        y = read(ptr + 0x164, "float"),
-        z = read(ptr + 0x168, "float"),
-        distance = 0,
-        p_loss = 0,
-        m_loss = 0,
-        player_dead = false,
-        is_target = false,
-        frame = 0,
-        frame_end = 0,
-        progress = 0,
-    }
+    mon.fsm = fsm
+    mon.fsm_valid = true
+    mon.hp = hp
+    mon.hp_max = max
+    mon.hp_valid = hpValid
+    mon.dead = hpValid and hp <= 0.01 or false
+    mon.x = read(ptr + 0x160, "float")
+    mon.y = read(ptr + 0x164, "float")
+    mon.z = read(ptr + 0x168, "float")
+    mon.frame = 0
+    mon.frame_end = 0
+    mon.progress = 0
     mon.distance = self.core.dist2(mon, self.frame_player or self.player)
 
     -- 动作帧进度：monster+0x468 -> frame(+0x10C) / frameEnd(+0x114)
@@ -1520,6 +1566,7 @@ Config.micro_fallback_min_damage = 0.1 -- 全局兜底池的最低命中伤害
 -- 命中 / 方向记录（方向只记录，不参与选招）
 Config.micro_direction_enabled = true -- 是否记录四向：front/back/left/right
 Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 180°
+Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
@@ -1546,6 +1593,31 @@ Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
 Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
 Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
+-- 善良阶段“多元化善良评分”（仅 benevolent / orientation<0 生效，作为独立正向加分）
+Config.micro_kind_zero_hp_weight = 1.0    -- 零掉血窗口率（samples-hits）权重
+Config.micro_kind_low_damage_weight = 0.6 -- 低伤害率（平均伤害越低越善良）权重
+Config.micro_kind_damage_ref = 0.15       -- 平均伤害达到该值时低伤害率记 0
+Config.micro_kind_miss_weight = 0.8       -- 完全未命中/无接触率权重（扣除命中无伤后剩余无伤窗口）
+Config.micro_kind_low_burst_weight = 0.4  -- 低爆发率权重（samples 中 bursts 占比越低越善良）
+Config.micro_kind_low_maxhit_weight = 0.4 -- 低单次最大伤害率权重（max_hit 越低越善良）
+Config.micro_kind_maxhit_ref = 0.30       -- max_hit 达到该值时低单次伤害率记 0
+Config.micro_kind_low_hp_threshold = 0.5  -- 玩家血量比例不大于该值时启用低血保护
+Config.micro_kind_low_hp_protect = 1.5    -- 低血保护倍率（放大善良评分）
+Config.micro_kind_heal_protect = 1.3      -- 玩家正在回血时善良评分保护倍率
+Config.micro_kind_react_protect = 1.2     -- 玩家处于受击/硬直时善良评分保护倍率
+-- 恶意阶段“有伤害学习细化评分”（仅 orientation>0 生效，作为独立正向加分，与善良评分对称）
+Config.micro_heavy_threshold = 0.25        -- 高伤窗口阈值（玩家掉血比例）
+Config.micro_damage_avg_weight = 0.6       -- 平均伤害权重（按 micro_kind_damage_ref 归一化）
+Config.micro_damage_burst_weight = 0.6     -- 爆发窗口占比权重
+Config.micro_damage_heavy_weight = 0.6     -- 高伤窗口占比权重
+Config.micro_damage_maxhit_weight = 0.5    -- 单次最大伤害权重
+Config.micro_damage_hitrate_weight = 0.4   -- 命中率权重
+Config.micro_damage_zero_penalty = 0.8     -- 零掉血窗口率惩罚
+Config.micro_damage_kind_penalty = 0.6     -- 命中无伤权重惩罚
+Config.micro_damage_low_hp_threshold = 0.5 -- 玩家血量比例不大于该值时启用伤害加成
+Config.micro_damage_low_hp_mult = 1.4      -- 玩家低血时伤害评分倍率
+Config.micro_damage_heal_mult = 1.3        -- 玩家正在回血时伤害评分倍率
+Config.micro_damage_react_mult = 1.2       -- 玩家处于受击/硬直时伤害评分倍率
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -1597,11 +1669,17 @@ Config.micro_phase_profile = {
         exploration = 0.4,
     },
     benevolent = {        -- 血量 > 70%：善意方向，回避玩家损失与怪物自损
-        orientation = -1.0,   -- direction=-1：玩家损失越大权重越低，无伤/低命中率权重相对越高
+        direction = -1.0,     -- 善意方向（<0 触发善良评分；orientation 的别名）
+        strength = 3.0,       -- 参考 4.0 保守取 3.0，避免分布过度集中
+        prior_samples = 2.0,  -- 阶段先验样本覆盖（比全局 5 更快响应实战）
+        exploration = 0.22,   -- 保持全局探索硬下限，避免固化
+        zero_hp_bonus = 1.0,  -- 善良评分维度：零掉血窗口率权重
+        low_damage_bonus = 0.6, -- 善良评分维度：低伤害率权重
+        miss_bonus = 0.8,     -- 善良评分维度：完全未命中/无接触率权重
+        low_burst_bonus = 0.4, -- 善良评分维度：低爆发率权重
+        low_maxhit_bonus = 0.4, -- 善良评分维度：低单次最大伤害率权重
         self_weight = 2.0,    -- 怪物自损在方向外独立惩罚，善意模式同样怕自己掉血
         burst_bonus = 2.0,
-        strength = 2.5,
-        exploration = 0.3,
         damage_weight = 2.0,  -- 放大回避玩家平均掉血
         aoe_weight = 2.5,     -- 放大回避单次大伤害 max_hit
         hit_weight = 2.0,     -- 命中率项：玩家被命中的代理，善意下权重越低越好（无玩家动作读取，见切退化为无伤/低命中）
@@ -3407,6 +3485,11 @@ return {
     ["一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）"] = "One-key automation: OFF (map changes do not auto-start learning/auto Del; the four town maps still disable learning, clear memory and hot-reload)",
     ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
     ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
+    ["[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）"] = "[Control] Not controlling: no monsters in view (raw=%d failed=%d)",
+    ["[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）"] = "[Single] Not controlling current=%d: guard failed (%s)",
+    ["[单招] 暂未代理 当前招=%d：属于过渡动作"] = "[Single] Not controlling current=%d: transition action",
+    ["[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）"] = "[Single] Not controlling current=%d: no selectable next move (empty/filtered pool)",
+    ["[单招] 代理写入失败 当前招=%d → 接续招=%d"] = "[Single] Control write failed current=%d -> next=%d",
     ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
     ["反馈失败: %s"] = "Feedback failed: %s",
     ["快照接口已启用"] = "Snapshot interface enabled",
@@ -3762,6 +3845,8 @@ function Main:doBoot()
     self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
+    self._micro_monsters = {} -- microFrame 复用的怪物数组（避免每帧分配）
+    self._exec_monsters = {}  -- executorFrame 复用的怪物数组
     self.repeat_seen = {}   -- ptr -> 已观察到的复读序号
     self.last_status = 0
     self.party_tick_frame = nil
@@ -4284,8 +4369,9 @@ end
 -- 是否处于单招学习活跃期（独立单招启用且未暂停，或有待结算的 B 窗口）
 function Main:isMicroPartyActive()
     if self.mode ~= "fixed" or not self.micro then return false end
-    if self.micro.paused and not self.micro:hasBusy() then return false end
-    return self.micro.enabled or self.micro:hasBusy()
+    local busy = self.micro:hasBusy()
+    if self.micro.paused and not busy then return false end
+    return self.micro.enabled or busy
 end
 
 function Main:resetPartyLoss()
@@ -4513,7 +4599,10 @@ end
 function Main:microFrame(now, allowNew)
     if self.mode ~= "fixed" or not self.micro then return end
     local snaps = self.last_monsters
-    if not snaps or #snaps == 0 then return end
+    if not snaps or #snaps == 0 then
+        self:logNoMonsters(now)
+        return
+    end
     -- 暂停且没有待结算的 B：直接交还原生 AI，不读帧
     if self.micro.paused and not self.micro:hasBusy() then return end
 
@@ -4529,14 +4618,17 @@ function Main:microFrame(now, allowNew)
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
         player.p_loss = tonumber(player.direct_p_loss) or 0
     end
-    local monsters = {}
+    local monsters = self._micro_monsters
+    local n = 0
     for _, snap in ipairs(snaps) do
         local mon = self.adapter:readMonsterFrame(snap.ptr, snap, allowNew)
         if mon and mon.mon_id ~= "" then
-            monsters[#monsters + 1] = mon
+            n = n + 1
+            monsters[n] = mon
         end
     end
-    if #monsters == 0 then return end
+    for i = n + 1, #monsters do monsters[i] = nil end
+    if n == 0 then return end
 
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
     local partyDmg = tonumber(partyDirect) or 0
@@ -4577,19 +4669,25 @@ end
 function Main:executorFrame(now)
     if self.mode ~= "fixed" then return end
     local snaps = self.last_monsters
-    if not snaps or #snaps == 0 then return end
+    if not snaps or #snaps == 0 then
+        self:logNoMonsters(now)
+        return
+    end
 
     if self.adapter.prepareFrame then self.adapter:prepareFrame(snaps) end
     local player = self.adapter:readPlayerFrame()
-    local monsters = {}
+    local monsters = self._exec_monsters
+    local n = 0
 
     for _, snap in ipairs(snaps) do
         local mon = self.adapter:readMonsterFrame(snap.ptr, snap, false)
         if mon and mon.mon_id ~= "" then
-            monsters[#monsters + 1] = mon
+            n = n + 1
+            monsters[n] = mon
         end
     end
-    if #monsters == 0 then return end
+    for i = n + 1, #monsters do monsters[i] = nil end
+    if n == 0 then return end
 
     -- 玩家掉血只归因给最近的非死亡怪
     local target
@@ -4632,9 +4730,14 @@ function Main:logGuard(mon, reason, now)
     if self.config.fixed_verbose == false then return end
     if not mon or not mon.ptr then return end
 
-    local key = tostring(mon.ptr) .. "_" .. tostring(reason)
-    if now - (self.guard_log[key] or 0) < 8 then return end
-    self.guard_log[key] = now
+    -- 用两级表缓存（ptr -> reason -> 时间），避免每帧拼接字符串
+    local byMon = self.guard_log[mon.ptr]
+    if type(byMon) ~= "table" then
+        byMon = {}
+        self.guard_log[mon.ptr] = byMon
+    end
+    if now - (byMon[reason] or 0) < 8 then return end
+    byMon[reason] = now
 
     local text = LogText.reasonName(reason)
 
@@ -4647,10 +4750,30 @@ end
 function Main:logNoPolicy(mon, now)
     if self.config.print_enabled == false then return end
     if self.config.fixed_verbose == false then return end
-    local key = "nopolicy_" .. tostring(mon.mon_id)
-    if now - (self.guard_log[key] or 0) < 30 then return end
-    self.guard_log[key] = now
+    local byMon = self.guard_log[mon.ptr]
+    if type(byMon) ~= "table" then
+        byMon = {}
+        self.guard_log[mon.ptr] = byMon
+    end
+    if now - (byMon.nopolicy or 0) < 30 then return end
+    byMon.nopolicy = now
     self.log:info("nopolicy", "[%s] 策略为空，暂无连招可代理", tostring(mon.mon_id))
+end
+
+-- 视野内无怪物时的限频诊断（8 秒最多一条；同时输出接口原始/解析失败计数）
+function Main:logNoMonsters(now)
+    if self.config.print_enabled == false then return end
+    local byKey = self.guard_log[0]
+    if type(byKey) ~= "table" then
+        byKey = {}
+        self.guard_log[0] = byKey
+    end
+    if now - (byKey.nomonster or 0) < 8 then return end
+    byKey.nomonster = now
+    local cs = self.adapter.last_collect_stats
+    self.log:info("guard_no_monster",
+        "[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）",
+        cs and cs.raw or 0, cs and cs.failed or 0)
 end
 
 -- 当前被观察中的怪物：优先取 sample 标记的目标怪（is_target），否则回退为最近的一只
@@ -4708,7 +4831,9 @@ function Main:fixedStatus(now)
     if self.micro and self.micro.enabled then
         zh[#zh + 1] = "  " .. self.micro:summary(false)
         en[#en + 1] = "  " .. self.micro:summary(true)
+        local count = 0
         for _, snap in ipairs(self:observedMonsters()) do
+            count = count + 1
             local mon = self.adapter:readMonsterFrame(snap.ptr, snap) or snap
             local st = self.micro.states[snap.ptr]
             local cd = self.micro.cooldowns[snap.ptr]
@@ -4743,6 +4868,13 @@ function Main:fixedStatus(now)
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
                 ps.keys, ps.candidates, ps.samples, stateEn)
+        end
+        if count == 0 then
+            local cs = self.adapter.last_collect_stats
+            zh[#zh + 1] = string.format("  （视野内没有怪物：接口原始=%d 解析失败=%d）",
+                cs and cs.raw or 0, cs and cs.failed or 0)
+            en[#en + 1] = string.format("  (no monsters in view: raw=%d failed=%d)",
+                cs and cs.raw or 0, cs and cs.failed or 0)
         end
         Core.logBilingual(2, table.concat(zh, "\n"), table.concat(en, "\n"))
         return
@@ -4999,6 +5131,7 @@ end
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
+    if (self.frame % 2) ~= 0 then return end -- 30Hz 轮询足够，减少每帧 C 接口调用
 
     if self:edge(45) then          -- Insert
         self.last_key = now
@@ -5384,6 +5517,7 @@ function Micro:reset()
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self._dir_cache = {}
 end
 
 -- 当前是否判定为飞行（由 Main:isFlyingMonster 注入：dy 阈值 + 白名单灰区）
@@ -5412,11 +5546,31 @@ function Micro:observePool(state, mon)
 end
 
 function Micro:canAct(mon, player)
-    if not mon or type(mon.ptr) ~= "number" then return false end
-    if mon.dead or mon.hp_valid == false then return false end
-    if not player or player.dead or player.hp_valid == false then return false end
-    local ok = self.adapter:canIntervene(mon, player)
-    return ok and true or false
+    if not mon or type(mon.ptr) ~= "number" then return false, "invalid_monster" end
+    if mon.dead or mon.hp_valid == false then return false, "monster_dead" end
+    if not player or player.dead or player.hp_valid == false then return false, "player_unreadable" end
+    local ok, reason = self.adapter:canIntervene(mon, player)
+    return ok and true or false, reason
+end
+
+-- 代理静默返回路径的限频诊断（同一怪同一原因 8 秒最多一条）
+function Micro:diagnose(mon, reason, now, fmt, ...)
+    local cfg = self.config
+    if cfg.print_enabled == false or cfg.fixed_verbose == false then return end
+    local buf = self._diag
+    if not buf then
+        buf = {}
+        self._diag = buf
+    end
+    local ptr = mon and mon.ptr or 0
+    local per = buf[ptr]
+    if not per then
+        per = {}
+        buf[ptr] = per
+    end
+    if now - (per[reason] or 0) < 8 then return end
+    per[reason] = now
+    self.log:info("micro_diag_" .. tostring(reason), fmt, ...)
 end
 
 -- 血量阶段：benevolent（>70%，善意）/ wounded / low_hp / critical（<=70%，恶意）
@@ -5464,7 +5618,29 @@ end
 
 -- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向与玩家受击状态参与选招评分
 function Micro:contextOf(mon, player, now)
-    local direction = self.adapter:directionOf(mon, player)
+    -- 方向四元数读取较重：按怪缓存一小段时间，采样/触发时复用
+    local ptr = mon and mon.ptr
+    local cache = self._dir_cache
+    if not cache then
+        cache = {}
+        self._dir_cache = cache
+    end
+    local dirCache = type(ptr) == "number" and cache[ptr] or nil
+    local ttl = tonumber(self.config.micro_direction_cache) or 0.2
+    local direction
+    if dirCache and ttl > 0 and now and (now - dirCache.t) < ttl then
+        direction = dirCache.d
+    else
+        direction = self.adapter:directionOf(mon, player)
+        if type(ptr) == "number" then
+            if not dirCache then
+                dirCache = { t = 0, d = nil }
+                cache[ptr] = dirCache
+            end
+            dirCache.t = now or 0
+            dirCache.d = direction
+        end
+    end
     local react = false
     local reactUntil = self.adapter and self.adapter.player_react_until
     if reactUntil and now and now <= reactUntil then
@@ -5474,10 +5650,17 @@ function Micro:contextOf(mon, player, now)
         local loss = tonumber(player.direct_p_loss) or tonumber(player.p_loss) or 0
         react = loss > 0
     end
+    local hpRatio = nil
+    if type(player) == "table" then
+        local hp = tonumber(player.hp)
+        local hpMax = tonumber(player.hp_max)
+        if hp and hpMax and hpMax > 0 then hpRatio = hp / hpMax end
+    end
     return {
         direction = direction,
         distance = self:distanceOf(mon and mon.distance),
         player_react = react,
+        player_hp_ratio = hpRatio,
     }
 end
 
@@ -5940,7 +6123,13 @@ function Micro:update(mon, player, now, allowNew)
     if not trigger then return end
 
     -- 只有真的接近尾声、准备代理时才做安全闸门检查，减少每帧开销
-    if not self:canAct(mon, player) then return end
+    local canAct, actReason = self:canAct(mon, player)
+    if not canAct then
+        self:diagnose(mon, "guard", now,
+            "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
+            mon.fsm, tostring(actReason))
+        return
+    end
 
     -- 同一动作已经决定跳过：不再反复尝试，直接交给原生 AI
     if state.skip_fsm == mon.fsm then return end
@@ -5957,6 +6146,8 @@ function Micro:update(mon, player, now, allowNew)
 
     -- 过渡动作池（state 中缓存）：A 属于过渡动作时不代理
     if state.a_transition == true then
+        self:diagnose(mon, "transition", now,
+            "[单招] 暂未代理 当前招=%d：属于过渡动作", mon.fsm)
         return
     end
 
@@ -5988,9 +6179,15 @@ function Micro:update(mon, player, now, allowNew)
 
     local phase, profile = self:phaseOf(mon)
     local b, entry = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
-    if not b then return end
+    if not b then
+        self:diagnose(mon, "empty_pool", now,
+            "[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）", mon.fsm)
+        return
+    end
 
     if not self:write(mon, b) then
+        self:diagnose(mon, "write_failed", now,
+            "[单招] 代理写入失败 当前招=%d → 接续招=%d", mon.fsm, b)
         self.cooldowns[mon.ptr] = now + 0.3
         return
     end
@@ -6260,7 +6457,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "observe_samples", "observe_hits", "observe_p", "kind_weight",
+    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -6283,6 +6480,13 @@ local function decayEntry(entry, factor)
     end
 end
 
+-- 阶段可覆盖全局先验样本数（profile.prior_samples）
+local function priorOf(cfg, profile)
+    local p = profile and tonumber(profile.prior_samples)
+    if p and p > 0 then return p end
+    return tonumber(cfg.micro_prior_samples) or 4
+end
+
 local function scoreOf(cfg, entry, profile, priority, context, now, df)
     if not df then
         local halfLife = cfg.micro_sample_half_life or 0
@@ -6293,7 +6497,7 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
     local m = (tonumber(entry.monster_loss) or 0) * df
     local hits = (tonumber(entry.hits) or 0) * df
     local bursts = (tonumber(entry.bursts) or 0) * df
-    local prior = cfg.micro_prior_samples or 4
+    local prior = priorOf(cfg, profile)
     local selfWeight = (cfg.micro_self_weight or 0.25)
         * ((profile and profile.self_weight) or 1)
     local burstWeight = (cfg.micro_burst_weight or cfg.micro_burst_bonus or 0.6)
@@ -6361,13 +6565,13 @@ local function pickWeighted(cfg, list, profile, context, opts)
     if n == 1 then return list[1] end
     opts = opts or {}
 
-    local prior = cfg.micro_prior_samples or 4
+    local prior = priorOf(cfg, profile)
     local halfLife = cfg.micro_sample_half_life or 0
     local now = opts.now or os.time()
     local baseStrength = cfg.micro_strength or 2
     local minScale = cfg.micro_strength_min_scale or 0.55
     local orientation = (cfg.micro_orientation or 1)
-        * ((profile and profile.orientation) or 1)
+        * ((profile and (profile.orientation or profile.direction)) or 1)
     local profileStrength = (profile and profile.strength) or 1
     local recent = opts.recent
     local cooldown = cfg.micro_diversity_cooldown or 0
@@ -6394,15 +6598,98 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 end
             end
         end
-        -- 善良权重：命中但无直接伤害的累计；仅善意阶段（orientation < 0）作为独立正向加分
+        -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
+        --   kind：命中但无直接伤害（受击动作变化+无直伤）历史权重
+        --   zeroRate：零掉血窗口率（总体）
+        --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
+        --   lowDamageRate：平均伤害越低越善良
+        --   lowBurstRate：爆发窗口占比越低越善良
+        --   lowMaxHitRate：单次最大伤害越低越善良
+        --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
         local kindBonus = 0
         if orientation < 0 then
+            local denom = samples + prior
+            local hits = (tonumber(item.entry.hits) or 0) * df
             local kind = (tonumber(item.entry.kind_weight) or 0) * df
-            if kind > 0 then
-                kindBonus = (cfg.micro_kind_weight or 0) * (kind / (samples + prior))
+            local bursts = (tonumber(item.entry.bursts) or 0) * df
+            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
+            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local zeroRate = math.max(0, samples - hits) / denom
+            local missRate = math.max(0, samples - hits - kind) / denom
+            local ref = tonumber(cfg.micro_kind_damage_ref) or 0.15
+            local lowDamageRate = ref > 0 and (1 - math.min(1, damage / ref)) or 0
+            local burstRate = samples > 0 and (bursts / samples) or 0
+            local lowBurstRate = 1 - math.min(1, burstRate)
+            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+            local lowMaxHitRate = maxRef > 0 and (1 - math.min(1, maxHit / maxRef)) or 0
+            local zeroW = (profile and tonumber(profile.zero_hp_bonus))
+                or cfg.micro_kind_zero_hp_weight or 0
+            local missW = (profile and tonumber(profile.miss_bonus))
+                or cfg.micro_kind_miss_weight or 0
+            local lowW = (profile and tonumber(profile.low_damage_bonus))
+                or cfg.micro_kind_low_damage_weight or 0
+            local lowBurstW = (profile and tonumber(profile.low_burst_bonus))
+                or cfg.micro_kind_low_burst_weight or 0
+            local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
+                or cfg.micro_kind_low_maxhit_weight or 0
+            kindBonus = (cfg.micro_kind_weight or 0) * (kind / denom)
+                + zeroW * zeroRate
+                + missW * missRate
+                + lowW * lowDamageRate
+                + lowBurstW * lowBurstRate
+                + lowMaxW * lowMaxHitRate
+            local protect = 1
+            local hpRatio = context and tonumber(context.player_hp_ratio)
+            if hpRatio and hpRatio <= (cfg.micro_kind_low_hp_threshold or 0.5) then
+                protect = protect * (cfg.micro_kind_low_hp_protect or 1.5)
             end
+            if context and context.heal_focus then
+                protect = protect * (cfg.micro_kind_heal_protect or 1.3)
+            end
+            if context and context.player_react then
+                protect = protect * (cfg.micro_kind_react_protect or 1.2)
+            end
+            kindBonus = kindBonus * protect
         end
-        local value = math.exp(strength * (orientation * benefit - cost + kindBonus) - penalty)
+        -- 有伤害学习细化评分（仅恶意阶段，与善良评分对称）：多维组合 + 玩家状态倍率
+        local damageBonus = 0
+        if orientation > 0 then
+            local denom = samples + prior
+            local hits = (tonumber(item.entry.hits) or 0) * df
+            local bursts = (tonumber(item.entry.bursts) or 0) * df
+            local heavy = (tonumber(item.entry.heavy_hits) or 0) * df
+            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
+            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local kind = (tonumber(item.entry.kind_weight) or 0) * df
+            local zeroRate = math.max(0, samples - hits) / denom
+            local hitRate = hits / denom
+            local burstRate = samples > 0 and (bursts / samples) or 0
+            local heavyRate = heavy / denom
+            local damageRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
+            local damageRatio = damageRef > 0 and math.min(1, damage / damageRef) or 0
+            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+            local maxRatio = maxRef > 0 and math.min(1, maxHit / maxRef) or 0
+            damageBonus = (cfg.micro_damage_avg_weight or 0.6) * damageRatio
+                + (cfg.micro_damage_burst_weight or 0.6) * burstRate
+                + (cfg.micro_damage_heavy_weight or 0.6) * heavyRate
+                + (cfg.micro_damage_maxhit_weight or 0.5) * maxRatio
+                + (cfg.micro_damage_hitrate_weight or 0.4) * hitRate
+                - (cfg.micro_damage_zero_penalty or 0.8) * zeroRate
+                - (cfg.micro_damage_kind_penalty or 0.6) * (kind / denom)
+            local mult = 1
+            local hpRatio = context and tonumber(context.player_hp_ratio)
+            if hpRatio and hpRatio <= (cfg.micro_damage_low_hp_threshold or 0.5) then
+                mult = mult * (cfg.micro_damage_low_hp_mult or 1.4)
+            end
+            if context and context.heal_focus then
+                mult = mult * (cfg.micro_damage_heal_mult or 1.3)
+            end
+            if context and context.player_react then
+                mult = mult * (cfg.micro_damage_react_mult or 1.2)
+            end
+            damageBonus = damageBonus * mult
+        end
+        local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value
         sum = sum + value
     end
@@ -6413,6 +6700,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
         or (profile and profile.exploration)
         or cfg.micro_exploration or 0.3
     local expMin = cfg.micro_exploration_min or 0.05
+    if opts.exploration then expMin = 0.05 end -- effectiveExploration 已按阶段下限钳制
     if expMin < 0.05 then expMin = 0.05 end
     exploration = clamp(exploration, expMin, 1.0)
     -- 先保留探索，再对最终概率做上限
@@ -6633,6 +6921,10 @@ function Pool:effectiveExploration(mon_id, profile)
         end
     end
     local lo = cfg.micro_exploration_min or 0.05
+    local profileExplore = profile and tonumber(profile.exploration)
+    if profileExplore and profileExplore >= 0.05 and profileExplore < lo then
+        lo = profileExplore -- 阶段显式值优先于全局硬下限
+    end
     local hi = cfg.micro_exploration_max or 1.0
     if lo < 0.05 then lo = 0.05 end
     if hi > 1.0 then hi = 1.0 end
@@ -6884,6 +7176,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     local p = rawP * confidence
     local m = rawM * confidence
     local burst = rawP >= (self.config.micro_burst_threshold or 0.15) and 1 or 0
+    local heavy = rawP >= (self.config.micro_heavy_threshold or 0.25) and 1 or 0
     local hit
     if source == "observe" then
         hit = rawP > 0 and 1 or 0
@@ -6937,6 +7230,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     entry.player_loss = (entry.player_loss or 0) + p
     entry.monster_loss = (entry.monster_loss or 0) + m
     entry.bursts = (entry.bursts or 0) + burst
+    entry.heavy_hits = (entry.heavy_hits or 0) + heavy
     if p > (entry.max_hit or 0) then entry.max_hit = p end
     if source == "observe" then
         entry.observe_samples = (entry.observe_samples or 0) + confidence

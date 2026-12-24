@@ -134,6 +134,8 @@ function Main:doBoot()
     self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
+    self._micro_monsters = {} -- microFrame 复用的怪物数组（避免每帧分配）
+    self._exec_monsters = {}  -- executorFrame 复用的怪物数组
     self.repeat_seen = {}   -- ptr -> 已观察到的复读序号
     self.last_status = 0
     self.party_tick_frame = nil
@@ -656,8 +658,9 @@ end
 -- 是否处于单招学习活跃期（独立单招启用且未暂停，或有待结算的 B 窗口）
 function Main:isMicroPartyActive()
     if self.mode ~= "fixed" or not self.micro then return false end
-    if self.micro.paused and not self.micro:hasBusy() then return false end
-    return self.micro.enabled or self.micro:hasBusy()
+    local busy = self.micro:hasBusy()
+    if self.micro.paused and not busy then return false end
+    return self.micro.enabled or busy
 end
 
 function Main:resetPartyLoss()
@@ -885,7 +888,10 @@ end
 function Main:microFrame(now, allowNew)
     if self.mode ~= "fixed" or not self.micro then return end
     local snaps = self.last_monsters
-    if not snaps or #snaps == 0 then return end
+    if not snaps or #snaps == 0 then
+        self:logNoMonsters(now)
+        return
+    end
     -- 暂停且没有待结算的 B：直接交还原生 AI，不读帧
     if self.micro.paused and not self.micro:hasBusy() then return end
 
@@ -901,14 +907,17 @@ function Main:microFrame(now, allowNew)
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
         player.p_loss = tonumber(player.direct_p_loss) or 0
     end
-    local monsters = {}
+    local monsters = self._micro_monsters
+    local n = 0
     for _, snap in ipairs(snaps) do
         local mon = self.adapter:readMonsterFrame(snap.ptr, snap, allowNew)
         if mon and mon.mon_id ~= "" then
-            monsters[#monsters + 1] = mon
+            n = n + 1
+            monsters[n] = mon
         end
     end
-    if #monsters == 0 then return end
+    for i = n + 1, #monsters do monsters[i] = nil end
+    if n == 0 then return end
 
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
     local partyDmg = tonumber(partyDirect) or 0
@@ -949,19 +958,25 @@ end
 function Main:executorFrame(now)
     if self.mode ~= "fixed" then return end
     local snaps = self.last_monsters
-    if not snaps or #snaps == 0 then return end
+    if not snaps or #snaps == 0 then
+        self:logNoMonsters(now)
+        return
+    end
 
     if self.adapter.prepareFrame then self.adapter:prepareFrame(snaps) end
     local player = self.adapter:readPlayerFrame()
-    local monsters = {}
+    local monsters = self._exec_monsters
+    local n = 0
 
     for _, snap in ipairs(snaps) do
         local mon = self.adapter:readMonsterFrame(snap.ptr, snap, false)
         if mon and mon.mon_id ~= "" then
-            monsters[#monsters + 1] = mon
+            n = n + 1
+            monsters[n] = mon
         end
     end
-    if #monsters == 0 then return end
+    for i = n + 1, #monsters do monsters[i] = nil end
+    if n == 0 then return end
 
     -- 玩家掉血只归因给最近的非死亡怪
     local target
@@ -1004,9 +1019,14 @@ function Main:logGuard(mon, reason, now)
     if self.config.fixed_verbose == false then return end
     if not mon or not mon.ptr then return end
 
-    local key = tostring(mon.ptr) .. "_" .. tostring(reason)
-    if now - (self.guard_log[key] or 0) < 8 then return end
-    self.guard_log[key] = now
+    -- 用两级表缓存（ptr -> reason -> 时间），避免每帧拼接字符串
+    local byMon = self.guard_log[mon.ptr]
+    if type(byMon) ~= "table" then
+        byMon = {}
+        self.guard_log[mon.ptr] = byMon
+    end
+    if now - (byMon[reason] or 0) < 8 then return end
+    byMon[reason] = now
 
     local text = LogText.reasonName(reason)
 
@@ -1019,10 +1039,30 @@ end
 function Main:logNoPolicy(mon, now)
     if self.config.print_enabled == false then return end
     if self.config.fixed_verbose == false then return end
-    local key = "nopolicy_" .. tostring(mon.mon_id)
-    if now - (self.guard_log[key] or 0) < 30 then return end
-    self.guard_log[key] = now
+    local byMon = self.guard_log[mon.ptr]
+    if type(byMon) ~= "table" then
+        byMon = {}
+        self.guard_log[mon.ptr] = byMon
+    end
+    if now - (byMon.nopolicy or 0) < 30 then return end
+    byMon.nopolicy = now
     self.log:info("nopolicy", "[%s] 策略为空，暂无连招可代理", tostring(mon.mon_id))
+end
+
+-- 视野内无怪物时的限频诊断（8 秒最多一条；同时输出接口原始/解析失败计数）
+function Main:logNoMonsters(now)
+    if self.config.print_enabled == false then return end
+    local byKey = self.guard_log[0]
+    if type(byKey) ~= "table" then
+        byKey = {}
+        self.guard_log[0] = byKey
+    end
+    if now - (byKey.nomonster or 0) < 8 then return end
+    byKey.nomonster = now
+    local cs = self.adapter.last_collect_stats
+    self.log:info("guard_no_monster",
+        "[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）",
+        cs and cs.raw or 0, cs and cs.failed or 0)
 end
 
 -- 当前被观察中的怪物：优先取 sample 标记的目标怪（is_target），否则回退为最近的一只
@@ -1080,7 +1120,9 @@ function Main:fixedStatus(now)
     if self.micro and self.micro.enabled then
         zh[#zh + 1] = "  " .. self.micro:summary(false)
         en[#en + 1] = "  " .. self.micro:summary(true)
+        local count = 0
         for _, snap in ipairs(self:observedMonsters()) do
+            count = count + 1
             local mon = self.adapter:readMonsterFrame(snap.ptr, snap) or snap
             local st = self.micro.states[snap.ptr]
             local cd = self.micro.cooldowns[snap.ptr]
@@ -1115,6 +1157,13 @@ function Main:fixedStatus(now)
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
                 ps.keys, ps.candidates, ps.samples, stateEn)
+        end
+        if count == 0 then
+            local cs = self.adapter.last_collect_stats
+            zh[#zh + 1] = string.format("  （视野内没有怪物：接口原始=%d 解析失败=%d）",
+                cs and cs.raw or 0, cs and cs.failed or 0)
+            en[#en + 1] = string.format("  (no monsters in view: raw=%d failed=%d)",
+                cs and cs.raw or 0, cs and cs.failed or 0)
         end
         Core.logBilingual(2, table.concat(zh, "\n"), table.concat(en, "\n"))
         return
@@ -1371,6 +1420,7 @@ end
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
+    if (self.frame % 2) ~= 0 then return end -- 30Hz 轮询足够，减少每帧 C 接口调用
 
     if self:edge(45) then          -- Insert
         self.last_key = now

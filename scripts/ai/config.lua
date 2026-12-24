@@ -140,6 +140,7 @@ Config.micro_fallback_min_damage = 0.1 -- 全局兜底池的最低命中伤害
 -- 命中 / 方向记录（方向只记录，不参与选招）
 Config.micro_direction_enabled = true -- 是否记录四向：front/back/left/right
 Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 180°
+Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
@@ -166,6 +167,31 @@ Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
 Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
 Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
+-- 善良阶段“多元化善良评分”（仅 benevolent / orientation<0 生效，作为独立正向加分）
+Config.micro_kind_zero_hp_weight = 1.0    -- 零掉血窗口率（samples-hits）权重
+Config.micro_kind_low_damage_weight = 0.6 -- 低伤害率（平均伤害越低越善良）权重
+Config.micro_kind_damage_ref = 0.15       -- 平均伤害达到该值时低伤害率记 0
+Config.micro_kind_miss_weight = 0.8       -- 完全未命中/无接触率权重（扣除命中无伤后剩余无伤窗口）
+Config.micro_kind_low_burst_weight = 0.4  -- 低爆发率权重（samples 中 bursts 占比越低越善良）
+Config.micro_kind_low_maxhit_weight = 0.4 -- 低单次最大伤害率权重（max_hit 越低越善良）
+Config.micro_kind_maxhit_ref = 0.30       -- max_hit 达到该值时低单次伤害率记 0
+Config.micro_kind_low_hp_threshold = 0.5  -- 玩家血量比例不大于该值时启用低血保护
+Config.micro_kind_low_hp_protect = 1.5    -- 低血保护倍率（放大善良评分）
+Config.micro_kind_heal_protect = 1.3      -- 玩家正在回血时善良评分保护倍率
+Config.micro_kind_react_protect = 1.2     -- 玩家处于受击/硬直时善良评分保护倍率
+-- 恶意阶段“有伤害学习细化评分”（仅 orientation>0 生效，作为独立正向加分，与善良评分对称）
+Config.micro_heavy_threshold = 0.25        -- 高伤窗口阈值（玩家掉血比例）
+Config.micro_damage_avg_weight = 0.6       -- 平均伤害权重（按 micro_kind_damage_ref 归一化）
+Config.micro_damage_burst_weight = 0.6     -- 爆发窗口占比权重
+Config.micro_damage_heavy_weight = 0.6     -- 高伤窗口占比权重
+Config.micro_damage_maxhit_weight = 0.5    -- 单次最大伤害权重
+Config.micro_damage_hitrate_weight = 0.4   -- 命中率权重
+Config.micro_damage_zero_penalty = 0.8     -- 零掉血窗口率惩罚
+Config.micro_damage_kind_penalty = 0.6     -- 命中无伤权重惩罚
+Config.micro_damage_low_hp_threshold = 0.5 -- 玩家血量比例不大于该值时启用伤害加成
+Config.micro_damage_low_hp_mult = 1.4      -- 玩家低血时伤害评分倍率
+Config.micro_damage_heal_mult = 1.3        -- 玩家正在回血时伤害评分倍率
+Config.micro_damage_react_mult = 1.2       -- 玩家处于受击/硬直时伤害评分倍率
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -217,11 +243,17 @@ Config.micro_phase_profile = {
         exploration = 0.4,
     },
     benevolent = {        -- 血量 > 70%：善意方向，回避玩家损失与怪物自损
-        orientation = -1.0,   -- direction=-1：玩家损失越大权重越低，无伤/低命中率权重相对越高
+        direction = -1.0,     -- 善意方向（<0 触发善良评分；orientation 的别名）
+        strength = 3.0,       -- 参考 4.0 保守取 3.0，避免分布过度集中
+        prior_samples = 2.0,  -- 阶段先验样本覆盖（比全局 5 更快响应实战）
+        exploration = 0.22,   -- 保持全局探索硬下限，避免固化
+        zero_hp_bonus = 1.0,  -- 善良评分维度：零掉血窗口率权重
+        low_damage_bonus = 0.6, -- 善良评分维度：低伤害率权重
+        miss_bonus = 0.8,     -- 善良评分维度：完全未命中/无接触率权重
+        low_burst_bonus = 0.4, -- 善良评分维度：低爆发率权重
+        low_maxhit_bonus = 0.4, -- 善良评分维度：低单次最大伤害率权重
         self_weight = 2.0,    -- 怪物自损在方向外独立惩罚，善意模式同样怕自己掉血
         burst_bonus = 2.0,
-        strength = 2.5,
-        exploration = 0.3,
         damage_weight = 2.0,  -- 放大回避玩家平均掉血
         aoe_weight = 2.5,     -- 放大回避单次大伤害 max_hit
         hit_weight = 2.0,     -- 命中率项：玩家被命中的代理，善意下权重越低越好（无玩家动作读取，见切退化为无伤/低命中）

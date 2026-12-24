@@ -102,16 +102,18 @@ function Adapter:prepareFrame(snaps)
     if not ptrs then
         ptrs = {}
         self.frame_ptrs = ptrs
-    else
-        for i = #ptrs, 1, -1 do ptrs[i] = nil end
     end
-    for _, snap in ipairs(snaps or {}) do
-        if type(snap.ptr) == "number" and snap.ptr >= 0x10000 then
-            ptrs[#ptrs + 1] = snap.ptr
+    -- 怪物指针列表在两次采样之间不变：只在快照表变化时重建，避免每帧清空/重填
+    if self._prep_snaps ~= snaps then
+        self._prep_snaps = snaps
+        for i = #ptrs, 1, -1 do ptrs[i] = nil end
+        for _, snap in ipairs(snaps or {}) do
+            if type(snap.ptr) == "number" and snap.ptr >= 0x10000 then
+                ptrs[#ptrs + 1] = snap.ptr
+            end
         end
     end
 
-    if not HAS.frameSnapshot then return end
     local data = MHW_AILearn_GetFrameSnapshot(ptrs)
     if type(data) ~= "table" then return end
 
@@ -147,7 +149,14 @@ function Adapter:traceFrame(snaps)
 
     local player = nil
     if ff and ff.player then
-        player = { x = ff.player.x or 0, y = ff.player.y or 0, z = ff.player.z or 0 }
+        player = self._trace_player
+        if not player then
+            player = {}
+            self._trace_player = player
+        end
+        player.x = ff.player.x or 0
+        player.y = ff.player.y or 0
+        player.z = ff.player.z or 0
     else
         local ptr = self.player_ptr or 0
         if ptr <= 0 then
@@ -158,15 +167,29 @@ function Adapter:traceFrame(snaps)
             end
         end
         if ptr > 0 then
-            player = {
-                x = read(ptr + 0x160, "float"),
-                y = read(ptr + 0x164, "float"),
-                z = read(ptr + 0x168, "float"),
-            }
+            player = self._trace_player
+            if not player then
+                player = {}
+                self._trace_player = player
+            end
+            player.x = read(ptr + 0x160, "float")
+            player.y = read(ptr + 0x164, "float")
+            player.z = read(ptr + 0x168, "float")
         end
     end
 
-    local monsters = {}
+    local traceFrame = self._trace_frame
+    if not traceFrame then
+        traceFrame = { player = nil, monsters = {} }
+        self._trace_frame = traceFrame
+    end
+    local traceMon = self._trace_mon
+    if not traceMon then
+        traceMon = {}
+        self._trace_mon = traceMon
+    end
+    local monsters = traceFrame.monsters
+    local out = 0
     for _, snap in ipairs(snaps or {}) do
         local ptr = snap.ptr
         if type(ptr) == "number" and ptr >= 0x10000 then
@@ -175,39 +198,50 @@ function Adapter:traceFrame(snaps)
             if s and s.fsm_valid == true then
                 local frame = tonumber(s.frame) or 0
                 local frameEnd = tonumber(s.frame_end) or 0
-                mon = {
-                    ptr = ptr,
-                    mon_id = snap.mon_id or "",
-                    fsm = s.fsm,
-                    x = s.x or 0,
-                    y = s.y or 0,
-                    z = s.z or 0,
-                    frame = frame,
-                    frame_end = frameEnd,
-                    progress = (frameEnd > 0.001) and self.core.clamp(frame / frameEnd, 0, 1) or 0,
-                    dead = s.dead == true,
-                }
+                mon = traceMon[ptr]
+                if not mon then
+                    mon = {}
+                    traceMon[ptr] = mon
+                end
+                mon.ptr = ptr
+                mon.mon_id = snap.mon_id or ""
+                mon.fsm = s.fsm
+                mon.x = s.x or 0
+                mon.y = s.y or 0
+                mon.z = s.z or 0
+                mon.frame = frame
+                mon.frame_end = frameEnd
+                mon.progress = (frameEnd > 0.001) and self.core.clamp(frame / frameEnd, 0, 1) or 0
+                mon.dead = s.dead == true
             else
                 local fsm, fsmOk = read(ptr + 0x6278, "int")
                 if fsmOk then
-                    mon = {
-                        ptr = ptr,
-                        mon_id = snap.mon_id or "",
-                        fsm = fsm,
-                        x = read(ptr + 0x160, "float"),
-                        y = read(ptr + 0x164, "float"),
-                        z = read(ptr + 0x168, "float"),
-                        frame = 0,
-                        frame_end = 0,
-                        progress = 0,
-                        dead = false,
-                    }
+                    mon = traceMon[ptr]
+                    if not mon then
+                        mon = {}
+                        traceMon[ptr] = mon
+                    end
+                    mon.ptr = ptr
+                    mon.mon_id = snap.mon_id or ""
+                    mon.fsm = fsm
+                    mon.x = read(ptr + 0x160, "float")
+                    mon.y = read(ptr + 0x164, "float")
+                    mon.z = read(ptr + 0x168, "float")
+                    mon.frame = 0
+                    mon.frame_end = 0
+                    mon.progress = 0
+                    mon.dead = false
                 end
             end
-            if mon then monsters[#monsters + 1] = mon end
+            if mon then
+                out = out + 1
+                monsters[out] = mon
+            end
         end
     end
-    return { player = player, monsters = monsters }
+    for i = out + 1, #monsters do monsters[i] = nil end
+    traceFrame.player = player
+    return traceFrame
 end
 
 function Adapter.new(core, config, log, clock)
@@ -242,6 +276,11 @@ function Adapter.new(core, config, log, clock)
     self.frame_player = nil
     self.fast_frame = nil
     self.fast_frame_id = -1
+    self._prep_snaps = nil
+    self._monview = {}     -- ptr -> 复用的怪物视图表（避免每帧分配）
+    self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
+    self._trace_player = nil
+    self._trace_frame = nil
     self.map_id = 0
     self.map_checked = 0
     self.player = {
@@ -360,6 +399,13 @@ function Adapter:reset()
     self.player_action_changed_at = nil
     self.party_action_changed_at = nil
     self.frame_player = nil
+    self._prep_snaps = nil
+    self.fast_frame = nil
+    self.fast_frame_id = -1
+    self._monview = {}     -- ptr -> 复用的怪物视图表
+    self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
+    self._trace_player = nil
+    self._trace_frame = nil
     self.id_cache = {}
     self.last_map_id = nil
     self.rebase_tries = 0
@@ -733,29 +779,38 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
         if type(s) == "table" then snap = s end
     end
 
+    -- 复用每只怪的视图表（按 ptr 池化），避免每帧创建大量临时表造成 GC 压力
+    local view = self._monview
+    if not view then
+        view = {}
+        self._monview = view
+    end
+    local mon = view[ptr]
+    if not mon then
+        mon = {}
+        view[ptr] = mon
+    end
+    mon.ptr = ptr
+    mon.mon_id = snapshot and snapshot.mon_id or ""
+    mon.p_loss = 0
+    mon.m_loss = 0
+    mon.player_dead = false
+    mon.is_target = false
+
     if snap and snap.fsm_valid == true then
         local hpValid = snap.hp_valid == true
-        local mon = {
-            ptr = ptr,
-            mon_id = snapshot and snapshot.mon_id or "",
-            fsm = snap.fsm,
-            fsm_valid = true,
-            hp = snap.hp or 0,
-            hp_max = snap.hp_max or 0,
-            hp_valid = hpValid,
-            dead = snap.dead == true,
-            x = snap.x or 0,
-            y = snap.y or 0,
-            z = snap.z or 0,
-            distance = 0,
-            p_loss = 0,
-            m_loss = 0,
-            player_dead = false,
-            is_target = false,
-            frame = snap.frame or 0,
-            frame_end = snap.frame_end or 0,
-            progress = snap.progress or 0,
-        }
+        mon.fsm = snap.fsm
+        mon.fsm_valid = true
+        mon.hp = snap.hp or 0
+        mon.hp_max = snap.hp_max or 0
+        mon.hp_valid = hpValid
+        mon.dead = snap.dead == true
+        mon.x = snap.x or 0
+        mon.y = snap.y or 0
+        mon.z = snap.z or 0
+        mon.frame = snap.frame or 0
+        mon.frame_end = snap.frame_end or 0
+        mon.progress = snap.progress or 0
         mon.distance = self.core.dist2(mon, self.frame_player or self.player)
 
         local last = self.exec_last_mon_hp[ptr]
@@ -775,27 +830,18 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     local max, maxOk = read(hpPtr + 0x60, "float")
     local hpValid = hpOk and maxOk and max > 0
 
-    local mon = {
-        ptr = ptr,
-        mon_id = snapshot and snapshot.mon_id or "",
-        fsm = fsm,
-        fsm_valid = true,
-        hp = hp,
-        hp_max = max,
-        hp_valid = hpValid,
-        dead = hpValid and hp <= 0.01 or false,
-        x = read(ptr + 0x160, "float"),
-        y = read(ptr + 0x164, "float"),
-        z = read(ptr + 0x168, "float"),
-        distance = 0,
-        p_loss = 0,
-        m_loss = 0,
-        player_dead = false,
-        is_target = false,
-        frame = 0,
-        frame_end = 0,
-        progress = 0,
-    }
+    mon.fsm = fsm
+    mon.fsm_valid = true
+    mon.hp = hp
+    mon.hp_max = max
+    mon.hp_valid = hpValid
+    mon.dead = hpValid and hp <= 0.01 or false
+    mon.x = read(ptr + 0x160, "float")
+    mon.y = read(ptr + 0x164, "float")
+    mon.z = read(ptr + 0x168, "float")
+    mon.frame = 0
+    mon.frame_end = 0
+    mon.progress = 0
     mon.distance = self.core.dist2(mon, self.frame_player or self.player)
 
     -- 动作帧进度：monster+0x468 -> frame(+0x10C) / frameEnd(+0x114)

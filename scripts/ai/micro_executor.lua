@@ -58,6 +58,7 @@ function Micro:reset()
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self._dir_cache = {}
 end
 
 -- 当前是否判定为飞行（由 Main:isFlyingMonster 注入：dy 阈值 + 白名单灰区）
@@ -86,11 +87,31 @@ function Micro:observePool(state, mon)
 end
 
 function Micro:canAct(mon, player)
-    if not mon or type(mon.ptr) ~= "number" then return false end
-    if mon.dead or mon.hp_valid == false then return false end
-    if not player or player.dead or player.hp_valid == false then return false end
-    local ok = self.adapter:canIntervene(mon, player)
-    return ok and true or false
+    if not mon or type(mon.ptr) ~= "number" then return false, "invalid_monster" end
+    if mon.dead or mon.hp_valid == false then return false, "monster_dead" end
+    if not player or player.dead or player.hp_valid == false then return false, "player_unreadable" end
+    local ok, reason = self.adapter:canIntervene(mon, player)
+    return ok and true or false, reason
+end
+
+-- 代理静默返回路径的限频诊断（同一怪同一原因 8 秒最多一条）
+function Micro:diagnose(mon, reason, now, fmt, ...)
+    local cfg = self.config
+    if cfg.print_enabled == false or cfg.fixed_verbose == false then return end
+    local buf = self._diag
+    if not buf then
+        buf = {}
+        self._diag = buf
+    end
+    local ptr = mon and mon.ptr or 0
+    local per = buf[ptr]
+    if not per then
+        per = {}
+        buf[ptr] = per
+    end
+    if now - (per[reason] or 0) < 8 then return end
+    per[reason] = now
+    self.log:info("micro_diag_" .. tostring(reason), fmt, ...)
 end
 
 -- 血量阶段：benevolent（>70%，善意）/ wounded / low_hp / critical（<=70%，恶意）
@@ -138,7 +159,29 @@ end
 
 -- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向与玩家受击状态参与选招评分
 function Micro:contextOf(mon, player, now)
-    local direction = self.adapter:directionOf(mon, player)
+    -- 方向四元数读取较重：按怪缓存一小段时间，采样/触发时复用
+    local ptr = mon and mon.ptr
+    local cache = self._dir_cache
+    if not cache then
+        cache = {}
+        self._dir_cache = cache
+    end
+    local dirCache = type(ptr) == "number" and cache[ptr] or nil
+    local ttl = tonumber(self.config.micro_direction_cache) or 0.2
+    local direction
+    if dirCache and ttl > 0 and now and (now - dirCache.t) < ttl then
+        direction = dirCache.d
+    else
+        direction = self.adapter:directionOf(mon, player)
+        if type(ptr) == "number" then
+            if not dirCache then
+                dirCache = { t = 0, d = nil }
+                cache[ptr] = dirCache
+            end
+            dirCache.t = now or 0
+            dirCache.d = direction
+        end
+    end
     local react = false
     local reactUntil = self.adapter and self.adapter.player_react_until
     if reactUntil and now and now <= reactUntil then
@@ -148,10 +191,17 @@ function Micro:contextOf(mon, player, now)
         local loss = tonumber(player.direct_p_loss) or tonumber(player.p_loss) or 0
         react = loss > 0
     end
+    local hpRatio = nil
+    if type(player) == "table" then
+        local hp = tonumber(player.hp)
+        local hpMax = tonumber(player.hp_max)
+        if hp and hpMax and hpMax > 0 then hpRatio = hp / hpMax end
+    end
     return {
         direction = direction,
         distance = self:distanceOf(mon and mon.distance),
         player_react = react,
+        player_hp_ratio = hpRatio,
     }
 end
 
@@ -614,7 +664,13 @@ function Micro:update(mon, player, now, allowNew)
     if not trigger then return end
 
     -- 只有真的接近尾声、准备代理时才做安全闸门检查，减少每帧开销
-    if not self:canAct(mon, player) then return end
+    local canAct, actReason = self:canAct(mon, player)
+    if not canAct then
+        self:diagnose(mon, "guard", now,
+            "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
+            mon.fsm, tostring(actReason))
+        return
+    end
 
     -- 同一动作已经决定跳过：不再反复尝试，直接交给原生 AI
     if state.skip_fsm == mon.fsm then return end
@@ -631,6 +687,8 @@ function Micro:update(mon, player, now, allowNew)
 
     -- 过渡动作池（state 中缓存）：A 属于过渡动作时不代理
     if state.a_transition == true then
+        self:diagnose(mon, "transition", now,
+            "[单招] 暂未代理 当前招=%d：属于过渡动作", mon.fsm)
         return
     end
 
@@ -662,9 +720,15 @@ function Micro:update(mon, player, now, allowNew)
 
     local phase, profile = self:phaseOf(mon)
     local b, entry = self:chooseB(mon, mon.fsm, flying, profile, context, pool)
-    if not b then return end
+    if not b then
+        self:diagnose(mon, "empty_pool", now,
+            "[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）", mon.fsm)
+        return
+    end
 
     if not self:write(mon, b) then
+        self:diagnose(mon, "write_failed", now,
+            "[单招] 代理写入失败 当前招=%d → 接续招=%d", mon.fsm, b)
         self.cooldowns[mon.ptr] = now + 0.3
         return
     end
