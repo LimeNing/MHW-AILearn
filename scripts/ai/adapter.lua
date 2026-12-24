@@ -973,6 +973,7 @@ function Adapter:collect()
     local player = self:readPlayer()
     result.player = player
     result.map_id = self:mapId()
+    self.last_collect_stats = { raw = 0, failed = 0, list_type = "none" }
 
     -- 换图：清掉上一张图的血量基准与 id 缓存，避免跨图串数据
     if self.last_map_id and self.last_map_id ~= result.map_id then
@@ -984,19 +985,28 @@ function Adapter:collect()
     if not HAS.allMonster then return result end
 
     local list = MHW_AILearn_GetAllMonster()
+    self.last_collect_stats.list_type = type(list)
     if type(list) ~= "table" then return result end
 
     local monsters = result.monsters
     local seen = {}
+    local rawCount, failedCount = 0, 0
     for key, value in pairs(list) do
         local ptr = tonumber(key)
         if not ptr or ptr < 0x10000 then ptr = tonumber(value) end
         if ptr and ptr >= 0x10000 and not seen[ptr] then
             seen[ptr] = true
+            rawCount = rawCount + 1
             local mon = self:readMonster(ptr, player)
-            if mon then monsters[#monsters + 1] = mon end
+            if mon then
+                monsters[#monsters + 1] = mon
+            else
+                failedCount = failedCount + 1
+            end
         end
     end
+    self.last_collect_stats.raw = rawCount
+    self.last_collect_stats.failed = failedCount
 
     -- 清理本帧未出现的指针，避免指针复用后沿用旧 id / 旧血量
     for ptr in pairs(self.id_cache) do

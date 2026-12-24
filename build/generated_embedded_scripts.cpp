@@ -1187,6 +1187,7 @@ function Adapter:collect()
     local player = self:readPlayer()
     result.player = player
     result.map_id = self:mapId()
+    self.last_collect_stats = { raw = 0, failed = 0, list_type = "none" }
 
     -- 换图：清掉上一张图的血量基准与 id 缓存，避免跨图串数据
     if self.last_map_id and self.last_map_id ~= result.map_id then
@@ -1198,19 +1199,28 @@ function Adapter:collect()
     if not HAS.allMonster then return result end
 
     local list = MHW_AILearn_GetAllMonster()
+    self.last_collect_stats.list_type = type(list)
     if type(list) ~= "table" then return result end
 
     local monsters = result.monsters
     local seen = {}
+    local rawCount, failedCount = 0, 0
     for key, value in pairs(list) do
         local ptr = tonumber(key)
         if not ptr or ptr < 0x10000 then ptr = tonumber(value) end
         if ptr and ptr >= 0x10000 and not seen[ptr] then
             seen[ptr] = true
+            rawCount = rawCount + 1
             local mon = self:readMonster(ptr, player)
-            if mon then monsters[#monsters + 1] = mon end
+            if mon then
+                monsters[#monsters + 1] = mon
+            else
+                failedCount = failedCount + 1
+            end
         end
     end
+    self.last_collect_stats.raw = rawCount
+    self.last_collect_stats.failed = failedCount
 
     -- 清理本帧未出现的指针，避免指针复用后沿用旧 id / 旧血量
     for ptr in pairs(self.id_cache) do
@@ -3387,11 +3397,11 @@ return {
     ["当前已关闭"] = "Currently disabled",
     ["配置已重载（模式保持 %s）"] = "Config reloaded (mode kept as %s)",
     ["配置重载失败: %s"] = "Config reload failed: %s",
-    ["地图切换 %d → %d，已清空内存重置状态，据点地图强制关闭学习"] = "Map changed %d -> %d: memory cleared and states reset; town map, learning force-disabled",
-    ["地图切换 %d → %d，已清空内存重置状态，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式"] = "Map changed %d -> %d: memory cleared and states reset; learning auto-started, auto Del in %.1f s to enter control mode",
-    ["地图切换 %d → %d，已清空内存重置状态（自动代理学习已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: memory cleared and states reset (auto proxy learning is off; no auto learning/control)",
-    ["自动代理学习已开启：非据点地图换图后自动开启学习，延迟 %.1f 秒后自动执行 Del 进入代理"] = "Auto proxy learning enabled: on non-town map change, learning auto-starts and Del auto-runs after %.1f s to enter control mode",
-    ["自动代理学习已关闭：换图后不自动开启学习，也不自动执行 Del 自动代理"] = "Auto proxy learning disabled: map changes will not auto-start learning or auto-run Del control",
+    ["地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习"] = "Map changed %d -> %d: town map; config hot-reloaded, memory cleared and states reset, learning force-disabled",
+    ["地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式"] = "Map changed %d -> %d: non-town; memory kept, learning auto-started, auto Del in %.1f s to enter control mode",
+    ["地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: non-town; memory kept (one-key automation is off; no auto learning/control)",
+    ["一键自动化切换：开（非营地换图后自动开启学习，%.1f 秒后自动 Del 进入代理）"] = "One-key automation: ON (non-town map change auto-starts learning, auto Del after %.1f s to enter control)",
+    ["一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）"] = "One-key automation: OFF (map changes do not auto-start learning/auto Del; the four town maps still disable learning, clear memory and hot-reload)",
     ["[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +1 current=%s -> next=%s (hit without direct damage) distance=%s",
     ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
     ["反馈失败: %s"] = "Feedback failed: %s",
@@ -4348,35 +4358,34 @@ function Main:sample(now)
     local frame = self.adapter:collect()
     local player = frame.player
 
-    -- 换图：先热重载配置，再结算保存并清空重置；
-    -- 据点地图强制关闭学习；非据点地图在自动代理学习开启时自动开启学习，
-    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理；关闭时只重置，不自动学习/代理。
+    -- 换图：仅营地 4 图热重载配置并清空内存重置（强制关闭学习）；
+    -- 非营地换图保留内存数据、不热重载；一键自动化开启时自动开启学习，
+    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理。
     if frame.map_id and frame.map_id > 0 then
         if self.last_map and self.last_map > 0 and self.last_map ~= frame.map_id then
-            -- 换图热重载配置（保留当前模式/观察开关）
-            self:reloadConfig()
             local isTown = self.config.town_maps and self.config.town_maps[frame.map_id] == true
-            self.miner:flushAll(now)
-            self:saveAll("地图切换")
-            self:resetForMapSwitch()
             if isTown then
+                self:reloadConfig()
+                self.miner:flushAll(now)
+                self:saveAll("地图切换")
+                self:resetForMapSwitch()
                 self.pendingInsertAt = nil
                 self.pendingDeleteAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，已清空内存重置状态，据点地图强制关闭学习",
+                    "地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习",
                     self.last_map, frame.map_id)
             elseif self.auto_proxy_learning then
-                self:handleInsert(now)
+                self:autoStartLearning(now)
                 self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
                 self.pendingInsertAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，已清空内存重置状态，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
+                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
                     self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
             else
                 self.pendingInsertAt = nil
                 self.pendingDeleteAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，已清空内存重置状态（自动代理学习已关闭，不自动开启学习/代理）",
+                    "地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）",
                     self.last_map, frame.map_id)
             end
         end
@@ -4790,8 +4799,11 @@ function Main:fixedStatus(now)
     end
 
     if count == 0 then
-        zh[#zh + 1] = "  （视野内没有怪物）"
-        en[#en + 1] = "  (no monsters in view)"
+        local cs = self.adapter.last_collect_stats
+        local raw = cs and cs.raw or 0
+        local failed = cs and cs.failed or 0
+        zh[#zh + 1] = string.format("  （视野内没有怪物：接口原始=%d 解析失败=%d）", raw, failed)
+        en[#en + 1] = string.format("  (no monsters in view: raw=%d failed=%d)", raw, failed)
     end
     zh[#zh + 1] = "  " .. self.executor:summary(false)
     en[#en + 1] = "  " .. self.executor:summary(true)
@@ -4941,6 +4953,16 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
+-- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
+function Main:autoStartLearning(now)
+    if self.mode ~= "learning" then
+        self:setMode("learning", now)
+    end
+    if not self.learning then
+        self:handleInsert(now)
+    end
+end
+
 -- 换图统一重置：清空内存状态并把学习/代理切回初始态（调用方负责保存与 pending 设置）
 function Main:resetForMapSwitch()
     self.miner:reset()
@@ -5008,11 +5030,13 @@ function Main:hotkeys(now)
         self.auto_proxy_learning = not self.auto_proxy_learning
         if self.auto_proxy_learning then
             self.log:info("hotkey",
-                "自动代理学习已开启：非据点地图换图后自动开启学习，延迟 %.1f 秒后自动执行 Del 进入代理",
+                "一键自动化切换：开（非营地换图后自动开启学习，%.1f 秒后自动 Del 进入代理）",
                 self.config.map_auto_delete_delay or 2.0)
         else
+            self.pendingDeleteAt = nil
+            self.pendingInsertAt = nil
             self.log:info("hotkey",
-                "自动代理学习已关闭：换图后不自动开启学习，也不自动执行 Del 自动代理")
+                "一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）")
         end
         return
     end
