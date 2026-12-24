@@ -452,19 +452,24 @@ function Micro:repeatOrRelease(state, mon, now)
     end
 end
 
--- 善良权重：窗口内出现玩家受击动作变化且没有直接伤害（p_acc 已过滤 DoT）时，
--- 给该 A->B 的 B 的善良权重 +1，供善良阶段（benevolent）代理选招使用。
+-- 善良权重（双向）：
+--   B 窗口造成直接伤害（p_acc 已过滤 DoT）-> 善良权重减少；
+--   窗口内出现玩家受击动作变化且没有直接伤害 -> 善良权重增加。
+-- 权重写入 A->B 的 B，供善良阶段（benevolent）代理选招使用。
 function Micro:recordKindHit(mon, state, now)
     if not state or not state.seen_b then return end
-    if (state.p_acc or 0) > 0 then return end
+    local pool = self:observePool(state, mon)
+    if not pool or not pool.addKindWeight then return end
+    if (state.p_acc or 0) > 0 then
+        pool:addKindWeight(mon.mon_id, state.a, state.b, state.context, "damage")
+        return
+    end
     local adapter = self.adapter
     if not adapter then return end
     local last = math.max(tonumber(adapter.player_action_changed_at) or 0,
         tonumber(adapter.party_action_changed_at) or 0)
     if last < (state.start or 0) or last > now then return end
-    local pool = self:observePool(state, mon)
-    if not pool or not pool.addKindWeight then return end
-    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context)
+    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context, "hit")
 end
 
 function Micro:seedPick(mon_id, exclude, flyingOnly)

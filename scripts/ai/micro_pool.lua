@@ -718,8 +718,11 @@ function Pool:aAllowed(mon_id, a_fsm)
     return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
 end
 
--- 善良权重：命中但无直接伤害（过滤中毒/灼烧等 DoT 后）时给该 A->B 的 B 权重 +1
-function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
+-- 善良权重（双向，类似 A 的伤害/待机权重）：
+--   reason="hit"    命中但无直接伤害（已过滤 DoT）-> +micro_kind_hit_step
+--   reason="damage" 造成直接伤害                    -> -micro_kind_damage_step
+-- 结果限制在 [0, micro_kind_weight_cap]；A->B 的 B 权重，供善良阶段代理选招使用。
+function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
     if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
     local data = self:load(mon_id)
     local key = tostring(a_fsm)
@@ -749,12 +752,32 @@ function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
         if f < 1 then decayEntry(entry, f) end
     end
     entry.updated = now
-    entry.kind_weight = (tonumber(entry.kind_weight) or 0) + 1
+    local cfg = self.config
+    local cur = tonumber(entry.kind_weight) or 0
+    local step, isDamage
+    if reason == "damage" then
+        step = tonumber(cfg.micro_kind_damage_step) or 1
+        isDamage = true
+        cur = cur - step
+    else
+        step = tonumber(cfg.micro_kind_hit_step) or 1
+        cur = cur + step
+    end
+    if cur < 0 then cur = 0 end
+    local cap = tonumber(cfg.micro_kind_weight_cap) or 51
+    if cap > 0 and cur > cap then cur = cap end
+    entry.kind_weight = cur
     data.version = (data.version or 0) + 1
     data.dirty = true
-    self.log:info("micro_kind",
-        "[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
-        tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    if isDamage then
+        self.log:info("micro_kind",
+            "[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s",
+            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    else
+        self.log:info("micro_kind",
+            "[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
+            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    end
 end
 
 -- 全局兜底：当前距离池软优先

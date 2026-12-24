@@ -1543,6 +1543,9 @@ Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候
 Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
+Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
+Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
+Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
@@ -3402,7 +3405,8 @@ return {
     ["地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: non-town; memory kept (one-key automation is off; no auto learning/control)",
     ["一键自动化切换：开（非营地换图后自动开启学习，%.1f 秒后自动 Del 进入代理）"] = "One-key automation: ON (non-town map change auto-starts learning, auto Del after %.1f s to enter control)",
     ["一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）"] = "One-key automation: OFF (map changes do not auto-start learning/auto Del; the four town maps still disable learning, clear memory and hot-reload)",
-    ["[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +1 current=%s -> next=%s (hit without direct damage) distance=%s",
+    ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
+    ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
     ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
     ["反馈失败: %s"] = "Feedback failed: %s",
     ["快照接口已启用"] = "Snapshot interface enabled",
@@ -5774,19 +5778,24 @@ function Micro:repeatOrRelease(state, mon, now)
     end
 end
 
--- 善良权重：窗口内出现玩家受击动作变化且没有直接伤害（p_acc 已过滤 DoT）时，
--- 给该 A->B 的 B 的善良权重 +1，供善良阶段（benevolent）代理选招使用。
+-- 善良权重（双向）：
+--   B 窗口造成直接伤害（p_acc 已过滤 DoT）-> 善良权重减少；
+--   窗口内出现玩家受击动作变化且没有直接伤害 -> 善良权重增加。
+-- 权重写入 A->B 的 B，供善良阶段（benevolent）代理选招使用。
 function Micro:recordKindHit(mon, state, now)
     if not state or not state.seen_b then return end
-    if (state.p_acc or 0) > 0 then return end
+    local pool = self:observePool(state, mon)
+    if not pool or not pool.addKindWeight then return end
+    if (state.p_acc or 0) > 0 then
+        pool:addKindWeight(mon.mon_id, state.a, state.b, state.context, "damage")
+        return
+    end
     local adapter = self.adapter
     if not adapter then return end
     local last = math.max(tonumber(adapter.player_action_changed_at) or 0,
         tonumber(adapter.party_action_changed_at) or 0)
     if last < (state.start or 0) or last > now then return end
-    local pool = self:observePool(state, mon)
-    if not pool or not pool.addKindWeight then return end
-    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context)
+    pool:addKindWeight(mon.mon_id, state.a, state.b, state.context, "hit")
 end
 
 function Micro:seedPick(mon_id, exclude, flyingOnly)
@@ -6761,8 +6770,11 @@ function Pool:aAllowed(mon_id, a_fsm)
     return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
 end
 
--- 善良权重：命中但无直接伤害（过滤中毒/灼烧等 DoT 后）时给该 A->B 的 B 权重 +1
-function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
+-- 善良权重（双向，类似 A 的伤害/待机权重）：
+--   reason="hit"    命中但无直接伤害（已过滤 DoT）-> +micro_kind_hit_step
+--   reason="damage" 造成直接伤害                    -> -micro_kind_damage_step
+-- 结果限制在 [0, micro_kind_weight_cap]；A->B 的 B 权重，供善良阶段代理选招使用。
+function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
     if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
     local data = self:load(mon_id)
     local key = tostring(a_fsm)
@@ -6792,12 +6804,32 @@ function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context)
         if f < 1 then decayEntry(entry, f) end
     end
     entry.updated = now
-    entry.kind_weight = (tonumber(entry.kind_weight) or 0) + 1
+    local cfg = self.config
+    local cur = tonumber(entry.kind_weight) or 0
+    local step, isDamage
+    if reason == "damage" then
+        step = tonumber(cfg.micro_kind_damage_step) or 1
+        isDamage = true
+        cur = cur - step
+    else
+        step = tonumber(cfg.micro_kind_hit_step) or 1
+        cur = cur + step
+    end
+    if cur < 0 then cur = 0 end
+    local cap = tonumber(cfg.micro_kind_weight_cap) or 51
+    if cap > 0 and cur > cap then cur = cap end
+    entry.kind_weight = cur
     data.version = (data.version or 0) + 1
     data.dirty = true
-    self.log:info("micro_kind",
-        "[单招] 善良权重+1 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
-        tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    if isDamage then
+        self.log:info("micro_kind",
+            "[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s",
+            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    else
+        self.log:info("micro_kind",
+            "[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
+            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+    end
 end
 
 -- 全局兜底：当前距离池软优先

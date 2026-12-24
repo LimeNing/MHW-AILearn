@@ -163,6 +163,9 @@ Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候
 Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
+Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
+Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
+Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
 
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
