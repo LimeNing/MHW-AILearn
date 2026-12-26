@@ -50,6 +50,21 @@ struct MonsterInfo {
 std::unordered_map<void*, MonsterInfo> g_monsters;
 SafetyHookInline g_monster_ctor_hook;
 SafetyHookInline g_monster_dtor_hook;
+SafetyHookInline g_monster_launch_hook;
+long long g_monster_ctor_count = 0;
+long long g_monster_ctor_added = 0;
+long long g_monster_launch_added = 0;
+long long g_monster_dtor_count = 0;
+
+// 读怪物 id/sub（SEH 保护，避免无效指针崩溃）
+static bool ReadMonsterIntSafe(const void* addr, int& value) {
+    __try {
+        value = *reinterpret_cast<const int*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 constexpr char kCompatScript[] = R"SCRIPT(
 MHW_AILearn = MHW_AILearn or {}
@@ -225,11 +240,29 @@ int script_get_all_monsters(lua_State* L) {
     return 1;
 }
 
+// 怪物钩子诊断统计：表内数量 + 构造/构造新增/动作捕获/销毁计数
+int script_get_monster_hook_stats(lua_State* L) {
+    lua_newtable(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(g_monsters.size()));
+    lua_setfield(L, -2, "size");
+    lua_pushinteger(L, static_cast<lua_Integer>(g_monster_ctor_count));
+    lua_setfield(L, -2, "ctor");
+    lua_pushinteger(L, static_cast<lua_Integer>(g_monster_ctor_added));
+    lua_setfield(L, -2, "ctor_added");
+    lua_pushinteger(L, static_cast<lua_Integer>(g_monster_launch_added));
+    lua_setfield(L, -2, "launch_added");
+    lua_pushinteger(L, static_cast<lua_Integer>(g_monster_dtor_count));
+    lua_setfield(L, -2, "dtor");
+    return 1;
+}
+
 void install_monster_hooks() {
     g_monster_ctor_hook = safetyhook::create_inline(MH::Monster::ctor,
         reinterpret_cast<void*>(+[](void* monster, int id, int subId) {
             try {
                 const int result = g_monster_ctor_hook.call<int>(monster, id, subId);
+                ++g_monster_ctor_count;
+                if (g_monsters.find(monster) == g_monsters.end()) ++g_monster_ctor_added;
                 g_monsters[monster] = MonsterInfo{ id, subId };
                 return result;
             } catch (...) {
@@ -239,11 +272,36 @@ void install_monster_hooks() {
     g_monster_dtor_hook = safetyhook::create_inline(MH::Monster::dtor,
         reinterpret_cast<void*>(+[](void* monster) {
             try {
+                ++g_monster_dtor_count;
                 g_monsters.erase(monster);
             } catch (...) {
             }
             return g_monster_dtor_hook.call<int>(monster);
         }));
+    // 兜底：从怪物动作启动处捕获未被构造钩子覆盖的怪物（例如特殊生成/克隆路径）
+    g_monster_launch_hook = safetyhook::create_inline(MH::Monster::LaunchAction,
+        reinterpret_cast<void*>(+[](void* monster, unsigned int actionId) {
+            try {
+                if (monster != nullptr && g_monsters.find(monster) == g_monsters.end()) {
+                    int id = 0, sub = 0;
+                    const unsigned char* base = reinterpret_cast<const unsigned char*>(monster);
+                    if (ReadMonsterIntSafe(base + 0x12280, id)
+                        && ReadMonsterIntSafe(base + 0x12288, sub)
+                        && id >= 0 && id <= 99999) {
+                        g_monsters[monster] = MonsterInfo{ id, sub };
+                        ++g_monster_launch_added;
+                    }
+                }
+            } catch (...) {
+            }
+            return g_monster_launch_hook.call<bool>(monster, actionId);
+        }));
+    if (g_monster_ctor_hook) core::diag_log("怪物构造钩子已安装");
+    else core::diag_log("怪物构造钩子安装失败");
+    if (g_monster_dtor_hook) core::diag_log("怪物析构钩子已安装");
+    else core::diag_log("怪物析构钩子安装失败");
+    if (g_monster_launch_hook) core::diag_log("怪物动作兜底钩子已安装");
+    else core::diag_log("怪物动作兜底钩子安装失败");
 }
 
 int lua_global_int_get(lua_State* L) {
@@ -418,6 +476,7 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_CheckKeyIsPressed", lua_key_is_pressed);
     lua_register(L, "MHW_AILearn_XCheckKeyIsPressed", lua_xkey_is_pressed);
     lua_register(L, "MHW_AILearn_GetAllMonster", script_get_all_monsters);
+    lua_register(L, "MHW_AILearn_GetMonsterHookStats", script_get_monster_hook_stats);
     lua_register(L, "MHW_AILearn_WindowToggle", script_window_toggle);
     lua_register(L, "MHW_AILearn_ReadEmbeddedFile", script_read_embedded_file);
     lua_register(L, "MHW_AILearn_ReportError", script_report_error);

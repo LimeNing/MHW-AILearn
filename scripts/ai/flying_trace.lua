@@ -20,11 +20,15 @@ function FlyingTrace.new(core, config, log)
     self.log = log
     self.states = {}
     self.gates = {}
+    self:setConfig(config)
     return self
 end
 
 function FlyingTrace:setConfig(config)
     self.config = config
+    local v = tonumber(config and config.flying_observe_interval) or 1.0
+    if v < 0.05 then v = 0.05 end
+    self._observeEvery = v
 end
 
 function FlyingTrace:setWhitelist(whitelist)
@@ -46,8 +50,8 @@ end
 
 function FlyingTrace:record(state, mon)
     if not self.whitelist then return end
-    local y = tonumber(mon.y) or 0
-    local groundY = tonumber(state.ground_y) or y
+    local y = mon.y or 0
+    local groundY = state.ground_y or y
     local dy = y - groundY
     self.whitelist:observe(mon.mon_id or state.mon_id, mon.fsm, dy, y, groundY)
 end
@@ -66,7 +70,7 @@ function FlyingTrace:update(mon, player, now, frame)
         gate = { mon_id = mon.mon_id, active = true }
         self.gates[mon.ptr] = gate
     end
-    local y = tonumber(mon.y) or 0
+    local y = mon.y or 0
     if type(player) == "table" and (player.x or player.z) then
         local checkDist = self.core.dist2(mon, player)
         local maxDist = self.config.flying_trace_max_distance or 7000
@@ -103,8 +107,7 @@ function FlyingTrace:update(mon, player, now, frame)
         state.last_fsm = mon.fsm
         self:record(state, mon)
     end
-    local observeEvery = tonumber(self.config.flying_observe_interval) or 1.0
-    if observeEvery < 0.05 then observeEvery = 0.05 end
+    local observeEvery = self._observeEvery or 1.0
     if not state.last_sample or (now - state.last_sample) >= observeEvery then
         state.last_sample = now
         self:record(state, mon)

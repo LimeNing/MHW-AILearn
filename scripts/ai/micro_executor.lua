@@ -404,11 +404,11 @@ function Micro:trackTransition(mon, player, state, now)
     local direct = player and player.direct_p_loss
     local localLoss
     if direct ~= nil then
-        localLoss = tonumber(direct) or 0
+        localLoss = direct or 0
     else
-        localLoss = tonumber(player and player.p_loss) or 0
+        localLoss = (player and player.p_loss) or 0
     end
-    local partyLoss = tonumber(mon.party_p_loss) or 0
+    local partyLoss = mon.party_p_loss or 0
     local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
@@ -755,25 +755,27 @@ function Micro:update(mon, player, now, allowNew)
     --]]
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
-    if SkillUtil.isForbidden(self.config, mon.fsm) then return end
+    local cfg = self.config
+    if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)
-    if elapsed < (self.config.micro_min_action_time or 0.2) then return end
+    if elapsed < (cfg.micro_min_action_time or 0.2) then return end
 
-    local progress = tonumber(mon.progress) or 0
-    local frameEnd = tonumber(mon.frame_end) or 0
+    -- 快照/帧数据均为数值；避免每帧 tonumber 的 C 调用
+    local progress = mon.progress or 0
+    local frameEnd = mon.frame_end or 0
     local trigger
     if frameEnd > 0.001 then
         -- 有动作帧数据时：必须既接近尾声，又只剩很少的帧，避免长前摇被提前代理
-        local remaining = frameEnd - (tonumber(mon.frame) or 0)
+        local remaining = frameEnd - (mon.frame or 0)
         local window = math.max(
-            self.config.micro_trigger_remaining_frames or 2,
-            frameEnd * (self.config.micro_trigger_remaining_ratio or 0))
-        trigger = progress >= (self.config.micro_trigger_progress or 0.98)
+            cfg.micro_trigger_remaining_frames or 2,
+            frameEnd * (cfg.micro_trigger_remaining_ratio or 0))
+        trigger = progress >= (cfg.micro_trigger_progress or 0.98)
             and remaining <= window
     else
         -- 完全读不到动作帧时，才退回时间兜底
-        trigger = elapsed >= (self.config.micro_trigger_time or 1.5)
+        trigger = elapsed >= (cfg.micro_trigger_time or 1.5)
     end
     if not trigger then return end
 

@@ -46,21 +46,27 @@ static float Clamp01(float v) {
     return v;
 }
 
-struct MonsterPtrCache {
-    uintptr_t hpPtr;
-    uintptr_t actionPtr;
-    int fsm;
-    ULONGLONG stamp;
+struct MonsterPtrCacheEntry {
+    uintptr_t ptr = 0;
+    uintptr_t hpPtr = 0;
+    uintptr_t actionPtr = 0;
+    int fsm = 0;
+    ULONGLONG stamp = 0;
 };
 
-struct PlayerPtrCache {
-    uintptr_t hpPtr;
-    ULONGLONG stamp;
+struct PlayerPtrCacheEntry {
+    uintptr_t ptr = 0;
+    uintptr_t hpPtr = 0;
+    ULONGLONG stamp = 0;
 };
 
 // 固定游戏版本下的指针缓存：fsm 变化或超过 1 秒才重新解析指针。
-static thread_local std::unordered_map<uintptr_t, MonsterPtrCache> g_monsterPtrCache;
-static thread_local std::unordered_map<uintptr_t, PlayerPtrCache> g_playerPtrCache;
+// 热路径通常只有 1~3 只怪/1 个玩家：用固定大小槽位数组替代 unordered_map，
+// 避免每帧哈希查找、节点分配与过期清理。
+static constexpr int kMonsterPtrCacheSize = 16;
+static constexpr int kPlayerPtrCacheSize = 8;
+static thread_local MonsterPtrCacheEntry g_monsterPtrCache[kMonsterPtrCacheSize];
+static thread_local PlayerPtrCacheEntry g_playerPtrCache[kPlayerPtrCacheSize];
 
 struct MonsterSnapshot {
     uintptr_t ptr = 0;
@@ -86,68 +92,98 @@ struct PlayerSnapshot {
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
+    int fsm = 0;
+    int lmt = 0;
+    bool actionValid = false;
 };
 
-static bool ReadMonsterSnapshot(uintptr_t ptr, MonsterSnapshot& out) {
+// 连续字段合并为一次 SEH 读取（hpMax@0x60 + hp@0x64，xyz@0x160，frame@0x10C + frameEnd@0x114）
+struct HpPair { float maxHp; float hp; };
+struct Float3 { float x; float y; float z; };
+struct ActionFrame { float frame; float reserved; float frameEnd; };
+
+static bool ReadMonsterSnapshot(uintptr_t ptr, MonsterSnapshot& out, ULONGLONG now = 0) {
     if (ptr < 0x10000) return false;
 
     int fsm = 0;
     if (!Read(ptr + 0x6278, fsm)) return false;
 
-    ULONGLONG now = GetTickCount64();
+    if (now == 0) now = GetTickCount64();
     auto& cache = g_monsterPtrCache;
-    auto cached = cache.find(ptr);
-    bool cacheOk = cached != cache.end()
-        && cached->second.fsm == fsm
-        && (now - cached->second.stamp) < 1000;
+    int slot = -1;
+    for (int i = 0; i < kMonsterPtrCacheSize; ++i) {
+        if (cache[i].ptr == ptr) {
+            slot = i;
+            break;
+        }
+    }
+    const bool cacheOk = slot >= 0 && cache[slot].fsm == fsm
+        && (now - cache[slot].stamp) < 1000;
 
-    uintptr_t hpPtr = cacheOk ? cached->second.hpPtr : 0;
-    uintptr_t actionPtr = cacheOk ? cached->second.actionPtr : 0;
+    uintptr_t hpPtr = cacheOk ? cache[slot].hpPtr : 0;
+    uintptr_t actionPtr = cacheOk ? cache[slot].actionPtr : 0;
     float hp = 0.0f, hpMax = 0.0f;
     bool hpValid = false;
 
     if (hpPtr != 0) {
-        float h = 0.0f, m = 0.0f;
-        if (Read(hpPtr + 0x64, h) && Read(hpPtr + 0x60, m) && m > 0.0f) {
-            hp = h;
-            hpMax = m;
+        HpPair hpv{};
+        if (Read(hpPtr + 0x60, hpv) && hpv.maxHp > 0.0f) {
+            hp = hpv.hp;
+            hpMax = hpv.maxHp;
             hpValid = true;
         } else {
             hpPtr = 0;
         }
     }
     if (hpPtr == 0 && Read(ptr + 0x7670, hpPtr) && hpPtr != 0) {
-        float h = 0.0f, m = 0.0f;
-        if (Read(hpPtr + 0x64, h) && Read(hpPtr + 0x60, m) && m > 0.0f) {
-            hp = h;
-            hpMax = m;
+        HpPair hpv{};
+        if (Read(hpPtr + 0x60, hpv) && hpv.maxHp > 0.0f) {
+            hp = hpv.hp;
+            hpMax = hpv.maxHp;
             hpValid = true;
         }
     }
 
     float x = 0.0f, y = 0.0f, z = 0.0f;
-    Read(ptr + 0x160, x);
-    Read(ptr + 0x164, y);
-    Read(ptr + 0x168, z);
+    Float3 pos{};
+    if (Read(ptr + 0x160, pos)) {
+        x = pos.x;
+        y = pos.y;
+        z = pos.z;
+    }
 
     float frame = 0.0f, frameEnd = 0.0f;
     if (actionPtr != 0) {
-        Read(actionPtr + 0x10C, frame);
-        Read(actionPtr + 0x114, frameEnd);
+        ActionFrame af{};
+        if (Read(actionPtr + 0x10C, af)) {
+            frame = af.frame;
+            frameEnd = af.frameEnd;
+        }
         if (frameEnd <= 0.001f) actionPtr = 0;
     }
     if (actionPtr == 0 && Read(ptr + 0x468, actionPtr) && actionPtr != 0) {
-        Read(actionPtr + 0x10C, frame);
-        Read(actionPtr + 0x114, frameEnd);
-    }
-
-    cache[ptr] = { hpPtr, actionPtr, fsm, now };
-    if (cache.size() > 128) {
-        for (auto it = cache.begin(); it != cache.end();) {
-            if (now - it->second.stamp > 5000) it = cache.erase(it);
-            else ++it;
+        ActionFrame af{};
+        if (Read(actionPtr + 0x10C, af)) {
+            frame = af.frame;
+            frameEnd = af.frameEnd;
         }
     }
+
+    if (slot < 0) {
+        slot = 0;
+        ULONGLONG oldest = cache[0].stamp;
+        for (int i = 0; i < kMonsterPtrCacheSize; ++i) {
+            if (cache[i].ptr == 0) {
+                slot = i;
+                break;
+            }
+            if (cache[i].stamp < oldest) {
+                oldest = cache[i].stamp;
+                slot = i;
+            }
+        }
+    }
+    cache[slot] = MonsterPtrCacheEntry{ ptr, hpPtr, actionPtr, fsm, now };
 
     out.ptr = ptr;
     out.hpPtr = hpPtr;
@@ -164,48 +200,75 @@ static bool ReadMonsterSnapshot(uintptr_t ptr, MonsterSnapshot& out) {
     return true;
 }
 
-static bool ReadPlayerSnapshot(uintptr_t ptr, PlayerSnapshot& out) {
+static bool ReadPlayerSnapshot(uintptr_t ptr, PlayerSnapshot& out, ULONGLONG now = 0) {
     if (ptr < 0x10000) return false;
 
-    ULONGLONG now = GetTickCount64();
+    if (now == 0) now = GetTickCount64();
     auto& cache = g_playerPtrCache;
-    auto cached = cache.find(ptr);
-    uintptr_t hpPtr = (cached != cache.end() && (now - cached->second.stamp) < 5000)
-        ? cached->second.hpPtr : 0;
+    int slot = -1;
+    for (int i = 0; i < kPlayerPtrCacheSize; ++i) {
+        if (cache[i].ptr == ptr) {
+            slot = i;
+            break;
+        }
+    }
+    uintptr_t hpPtr = (slot >= 0 && (now - cache[slot].stamp) < 5000)
+        ? cache[slot].hpPtr : 0;
     float hp = 0.0f, hpMax = 0.0f;
     bool hpValid = false;
 
     if (hpPtr != 0) {
-        float h = 0.0f, m = 0.0f;
-        if (Read(hpPtr + 0x64, h) && Read(hpPtr + 0x60, m) && m > 0.0f) {
-            hp = h;
-            hpMax = m;
+        HpPair hpv{};
+        if (Read(hpPtr + 0x60, hpv) && hpv.maxHp > 0.0f) {
+            hp = hpv.hp;
+            hpMax = hpv.maxHp;
             hpValid = true;
         } else {
             hpPtr = 0;
         }
     }
     if (hpPtr == 0 && Read(ptr + 0x7630, hpPtr) && hpPtr != 0) {
-        float h = 0.0f, m = 0.0f;
-        if (Read(hpPtr + 0x64, h) && Read(hpPtr + 0x60, m) && m > 0.0f) {
-            hp = h;
-            hpMax = m;
+        HpPair hpv{};
+        if (Read(hpPtr + 0x60, hpv) && hpv.maxHp > 0.0f) {
+            hp = hpv.hp;
+            hpMax = hpv.maxHp;
             hpValid = true;
         }
     }
 
-    cache[ptr] = { hpPtr, now };
-    if (cache.size() > 64) {
-        for (auto it = cache.begin(); it != cache.end();) {
-            if (now - it->second.stamp > 10000) it = cache.erase(it);
-            else ++it;
+    if (slot < 0) {
+        slot = 0;
+        ULONGLONG oldest = cache[0].stamp;
+        for (int i = 0; i < kPlayerPtrCacheSize; ++i) {
+            if (cache[i].ptr == 0) {
+                slot = i;
+                break;
+            }
+            if (cache[i].stamp < oldest) {
+                oldest = cache[i].stamp;
+                slot = i;
+            }
         }
     }
+    cache[slot] = PlayerPtrCacheEntry{ ptr, hpPtr, now };
 
     float x = 0.0f, y = 0.0f, z = 0.0f;
-    Read(ptr + 0x160, x);
-    Read(ptr + 0x164, y);
-    Read(ptr + 0x168, z);
+    Float3 pos{};
+    if (Read(ptr + 0x160, pos)) {
+        x = pos.x;
+        y = pos.y;
+        z = pos.z;
+    }
+
+    // 玩家动作状态：fsm + lmt，供 Lua playerActionChanged 直接复用，避免每帧额外 C 调用
+    int fsm = 0;
+    const bool actionValid = Read(ptr + 0x6278, fsm);
+    int lmt = 0;
+    uintptr_t actionPtr = 0;
+    if (Read(ptr + 0x468, actionPtr) && actionPtr != 0) {
+        int lv = 0;
+        if (Read(actionPtr + 0xE9C4, lv)) lmt = lv;
+    }
 
     out.ptr = ptr;
     out.hpPtr = hpPtr;
@@ -215,6 +278,9 @@ static bool ReadPlayerSnapshot(uintptr_t ptr, PlayerSnapshot& out) {
     out.x = x;
     out.y = y;
     out.z = z;
+    out.fsm = fsm;
+    out.lmt = lmt;
+    out.actionValid = actionValid;
     return true;
 }
 
@@ -266,6 +332,12 @@ static void SetPlayerSnapshotTable(lua_State* L, int idx, const PlayerSnapshot& 
     lua_setfield(L, idx, "z");
     lua_pushinteger(L, (lua_Integer)s.hpPtr);
     lua_setfield(L, idx, "hp_ptr");
+    lua_pushinteger(L, s.fsm);
+    lua_setfield(L, idx, "fsm");
+    lua_pushinteger(L, s.lmt);
+    lua_setfield(L, idx, "lmt");
+    lua_pushboolean(L, s.actionValid);
+    lua_setfield(L, idx, "action_valid");
 }
 
 static int PushRegistryTable(lua_State* L, const char* key) {
@@ -413,8 +485,9 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
             LuaFast::Read(base + 0x50, playerPtr);
         }
     }
+    const ULONGLONG now = GetTickCount64();
     LuaFast::PlayerSnapshot playerSnap;
-    if (playerPtr != 0 && LuaFast::ReadPlayerSnapshot(playerPtr, playerSnap)) {
+    if (playerPtr != 0 && LuaFast::ReadPlayerSnapshot(playerPtr, playerSnap, now)) {
         LuaFast::SetPlayerSnapshotTable(pL, playerIdx, playerSnap);
         lua_pushvalue(pL, playerIdx);
     } else {
@@ -433,7 +506,7 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
             if (ptr < 0x10000) continue;
 
             LuaFast::MonsterSnapshot monSnap;
-            if (!LuaFast::ReadMonsterSnapshot(ptr, monSnap)) continue;
+            if (!LuaFast::ReadMonsterSnapshot(ptr, monSnap, now)) continue;
 
             lua_pushinteger(pL, (lua_Integer)ptr);
             lua_rawget(pL, monTablesIdx);

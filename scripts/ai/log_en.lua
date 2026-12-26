@@ -77,6 +77,7 @@ return {
     ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
     ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
     ["[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）"] = "[Control] Not controlling: no monsters in view (raw=%d failed=%d)",
+    ["[代理] 怪物钩子统计：表内=%d 构造=%d 构造新增=%d 动作捕获=%d 销毁=%d"] = "[Control] Monster hook stats: table=%d ctor=%d ctorAdded=%d launchCaptured=%d dtor=%d",
     ["[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）"] = "[Single] Not controlling current=%d: guard failed (%s)",
     ["[单招] 暂未代理 当前招=%d：属于过渡动作"] = "[Single] Not controlling current=%d: transition action",
     ["[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）"] = "[Single] Not controlling current=%d: no selectable next move (empty/filtered pool)",

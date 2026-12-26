@@ -731,6 +731,11 @@ end
 function Main:partyTick()
     if self.party_tick_frame == self.frame then return end
     self.party_tick_frame = self.frame
+    -- 提前刷新帧快照：partyLoss 可直接复用同帧本地玩家快照的 hp/fsm/lmt，避免重复 C 读取
+    local snaps = self.last_monsters
+    if snaps and #snaps > 0 and self.adapter.prepareFrame then
+        self.adapter:prepareFrame(snaps)
+    end
     local delta = self.adapter.partyLoss and self.adapter:partyLoss() or nil
     local directDelta = (delta ~= nil) and (self.adapter.party_direct_loss or 0) or 0
     if delta == nil then
@@ -981,16 +986,24 @@ function Main:microFrame(now, allowNew)
     if n == 0 then return end
 
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
-    local partyDmg = tonumber(partyDirect) or 0
+    local partyDmg = partyDirect or 0
     if partyMode and partyDmg > 0 then
         local victims = self.adapter.party_victims
-        local directVictims = {}
+        -- 复用临时数组，避免每次队伍掉血都分配新表
+        local directVictims = self._direct_victims
+        if not directVictims then
+            directVictims = {}
+            self._direct_victims = directVictims
+        end
+        local dc = 0
         for _, v in ipairs(victims or {}) do
-            if (tonumber(v.direct) or 0) > 0 then
-                directVictims[#directVictims + 1] = v
+            if (v.direct or 0) > 0 then
+                dc = dc + 1
+                directVictims[dc] = v
             end
         end
-        if #directVictims > 0 then victims = directVictims end
+        for i = dc + 1, #directVictims do directVictims[i] = nil end
+        if dc > 0 then victims = directVictims end
         self._pendingPartyDmg = partyDmg
         self._pendingPartyVictims = victims
     end
@@ -1123,9 +1136,21 @@ function Main:logNoMonsters(now)
     if now - (byKey.nomonster or 0) < 8 then return end
     byKey.nomonster = now
     local cs = self.adapter.last_collect_stats
+    local raw = cs and cs.raw or 0
+    local failed = cs and cs.failed or 0
     self.log:info("guard_no_monster",
         "[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）",
-        cs and cs.raw or 0, cs and cs.failed or 0)
+        raw, failed)
+    if raw == 0 and type(MHW_AILearn_GetMonsterHookStats) == "function" then
+        local st = MHW_AILearn_GetMonsterHookStats()
+        if type(st) == "table" then
+            self.log:info("guard_no_monster_hooks",
+                "[代理] 怪物钩子统计：表内=%d 构造=%d 构造新增=%d 动作捕获=%d 销毁=%d",
+                tonumber(st.size) or 0, tonumber(st.ctor) or 0,
+                tonumber(st.ctor_added) or 0, tonumber(st.launch_added) or 0,
+                tonumber(st.dtor) or 0)
+        end
+    end
 end
 
 -- 当前被观察中的怪物：优先取 sample 标记的目标怪（is_target），否则回退为最近的一只

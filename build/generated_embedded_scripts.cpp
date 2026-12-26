@@ -387,14 +387,8 @@ function Adapter:traceFrame(snaps)
 
     local player = nil
     if ff and ff.player then
-        player = self._trace_player
-        if not player then
-            player = {}
-            self._trace_player = player
-        end
-        player.x = ff.player.x or 0
-        player.y = ff.player.y or 0
-        player.z = ff.player.z or 0
+        -- 直接复用 C++ 玩家快照表（FlyingTrace 只读 x/z），避免每 3 帧复制字段
+        player = ff.player
     else
         local ptr = self.player_ptr or 0
         if ptr <= 0 then
@@ -434,23 +428,9 @@ function Adapter:traceFrame(snaps)
             local s = ff and ff.monsters and ff.monsters[ptr] or nil
             local mon = nil
             if s and s.fsm_valid == true then
-                local frame = tonumber(s.frame) or 0
-                local frameEnd = tonumber(s.frame_end) or 0
-                mon = traceMon[ptr]
-                if not mon then
-                    mon = {}
-                    traceMon[ptr] = mon
-                end
-                mon.ptr = ptr
-                mon.mon_id = snap.mon_id or ""
-                mon.fsm = s.fsm
-                mon.x = s.x or 0
-                mon.y = s.y or 0
-                mon.z = s.z or 0
-                mon.frame = frame
-                mon.frame_end = frameEnd
-                mon.progress = (frameEnd > 0.001) and self.core.clamp(frame / frameEnd, 0, 1) or 0
-                mon.dead = s.dead == true
+                -- 直接复用 C++ 怪物快照表：FlyingTrace 只需要 ptr/mon_id/fsm/坐标/dead
+                s.mon_id = snap.mon_id or ""
+                mon = s
             else
                 local fsm, fsmOk = read(ptr + 0x6278, "int")
                 if fsmOk then
@@ -716,16 +696,23 @@ end
 
 -- 执行器高频读取：只更新自己的基准，不影响 4Hz 学习采样的 last_player_hp
 -- 读取本地玩家动作状态（fsm/lmt），判断是否相对上一帧发生了变化
-function Adapter:playerActionChanged(ptr, now)
+function Adapter:playerActionChanged(ptr, now, snap)
     if type(ptr) ~= "number" or ptr <= 0 then return false end
     local fid = self.clock and self.clock.frame
     if fid ~= nil and self.player_action_frame == fid then return false end
-    local fsm = read(ptr + 0x6278, "int")
-    local lmtPtr = readPtr(ptr, 0x468)
-    local lmt = 0
-    if type(lmtPtr) == "number" and lmtPtr > 0 then
-        local lmtValue = read(lmtPtr + 0xE9C4, "int")
-        lmt = tonumber(lmtValue) or 0
+    local fsm, lmt
+    if type(snap) == "table" and snap.action_valid == true then
+        -- C++ 玩家快照已读取 fsm/lmt，直接复用，省去每帧额外的 C 调用
+        fsm = snap.fsm
+        lmt = tonumber(snap.lmt) or 0
+    else
+        fsm = read(ptr + 0x6278, "int")
+        local lmtPtr = readPtr(ptr, 0x468)
+        lmt = 0
+        if type(lmtPtr) == "number" and lmtPtr > 0 then
+            local lmtValue = read(lmtPtr + 0xE9C4, "int")
+            lmt = tonumber(lmtValue) or 0
+        end
     end
     if fid ~= nil then self.player_action_frame = fid end
     local changed = self.last_player_action_ok == true
@@ -778,7 +765,7 @@ function Adapter:readPlayerFrame()
         local now = self.clock and self.clock:now() or 0
         self.hp_ptr = snap.hp_ptr or 0
         self.player_ptr = snap.ptr or self.player_ptr
-        local actionChanged = self:playerActionChanged(self.player_ptr, now)
+        local actionChanged = self:playerActionChanged(self.player_ptr, now, snap)
         if snap.hp_valid and snap.hp_max > 0 then
             if self.exec_last_player_hp then
                 local delta = (self.exec_last_player_hp - snap.hp) / snap.hp_max
@@ -812,10 +799,13 @@ function Adapter:readPlayerFrame()
     local playerPtr = readPtr(self.player_base, 0x50)
     self.player_ptr = playerPtr
     if playerPtr > 0 then
-        actionChanged = self:playerActionChanged(playerPtr, now)
-        if fastPlayerSnapshot then
-            local snap = fastPlayerSnapshot(playerPtr)
-            if type(snap) == "table" then
+        local playerSnap = fastPlayerSnapshot and fastPlayerSnapshot(playerPtr) or nil
+        if type(playerSnap) ~= "table" then playerSnap = nil end
+        -- 先取快照，动作变化判定可直接复用快照中的 fsm/lmt
+        actionChanged = self:playerActionChanged(playerPtr, now, playerSnap)
+        if playerSnap then
+            local snap = playerSnap
+            do
                 out.x = snap.x or 0
                 out.y = snap.y or 0
                 out.z = snap.z or 0
@@ -888,6 +878,11 @@ function Adapter:partyLoss()
         slotPtrs = {}
         self.party_slot_ptrs = slotPtrs
     end
+    local hpPtrs = self.party_hp_ptrs
+    if not hpPtrs then
+        hpPtrs = {}
+        self.party_hp_ptrs = hpPtrs
+    end
     local tick = (self.party_slot_tick or 0) + 1
     self.party_slot_tick = tick
     local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
@@ -915,6 +910,13 @@ function Adapter:partyLoss()
     local now = self.clock and self.clock:now() or 0
     local hold = self.config.micro_hit_react_hold or 1.0
     local slotBase = base + PARTY_SLOT_OFFSET
+    -- 若本帧已通过 readPlayerFrame 取得快照，本地玩家可直接复用快照的 hp/fsm/lmt
+    local fid = self.clock and self.clock.frame
+    local freshSnap = self.frame_player
+    if not (freshSnap and self.fast_frame and self.fast_frame_id == fid
+        and self.fast_frame.player == freshSnap and freshSnap.valid == true) then
+        freshSnap = nil
+    end
     for i = 0, PARTY_SLOTS - 1 do
         local idx = i + 1
         local ptr = slotPtrs[idx]
@@ -924,20 +926,37 @@ function Adapter:partyLoss()
         end
         if ptr > 0 and not seen[ptr] then
             seen[ptr] = true
-            local hp_ptr = readPtr(ptr, PARTY_HP_OFFSET)
+            local hp_ptr = hpPtrs[ptr]
+            if refreshSlots or not hp_ptr or hp_ptr <= 0 then
+                hp_ptr = readPtr(ptr, PARTY_HP_OFFSET)
+                hpPtrs[ptr] = hp_ptr
+            end
             if hp_ptr > 0 then
-                local max, max_ok = read(hp_ptr + 0x60, "float")
-                local cur, cur_ok = read(hp_ptr + 0x64, "float")
+                local useSnap = freshSnap ~= nil and freshSnap.ptr == ptr
+                    and freshSnap.hp_valid == true and freshSnap.action_valid == true
+                local max, max_ok, cur, cur_ok
+                local fsm, lmt
+                if useSnap then
+                    max, max_ok = freshSnap.hp_max, true
+                    cur, cur_ok = freshSnap.hp, true
+                    fsm = freshSnap.fsm
+                    lmt = tonumber(freshSnap.lmt) or 0
+                else
+                    max, max_ok = read(hp_ptr + 0x60, "float")
+                    cur, cur_ok = read(hp_ptr + 0x64, "float")
+                end
                 if max_ok and cur_ok and max > 1 and max < 10000
                     and cur >= 0 and cur <= max * 1.2 then
                     -- 逐人动作变化：掉血同帧动作切换（或受击保持窗口内）才算直接伤害，排除 DoT
-                    local fsm = read(ptr + 0x6278, "int")
-                    if type(fsm) ~= "number" then fsm = 0 end
-                    local lmtPtr = readPtr(ptr, 0x468)
-                    local lmt = 0
-                    if lmtPtr > 0 then
-                        local lmtValue = read(lmtPtr + 0xE9C4, "int")
-                        if type(lmtValue) == "number" then lmt = lmtValue end
+                    if not useSnap then
+                        fsm = read(ptr + 0x6278, "int")
+                        if type(fsm) ~= "number" then fsm = 0 end
+                        local lmtPtr = readPtr(ptr, 0x468)
+                        lmt = 0
+                        if lmtPtr > 0 then
+                            local lmtValue = read(lmtPtr + 0xE9C4, "int")
+                            if type(lmtValue) == "number" then lmt = lmtValue end
+                        end
                     end
                     local act = prevActions[ptr]
                     local changed = act and (act.fsm ~= fsm or act.lmt ~= lmt)
@@ -1886,7 +1905,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.2"
+Core.VERSION = "6.3.4"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -2905,11 +2924,15 @@ function FlyingTrace.new(core, config, log)
     self.log = log
     self.states = {}
     self.gates = {}
+    self:setConfig(config)
     return self
 end
 
 function FlyingTrace:setConfig(config)
     self.config = config
+    local v = tonumber(config and config.flying_observe_interval) or 1.0
+    if v < 0.05 then v = 0.05 end
+    self._observeEvery = v
 end
 
 function FlyingTrace:setWhitelist(whitelist)
@@ -2931,8 +2954,8 @@ end
 
 function FlyingTrace:record(state, mon)
     if not self.whitelist then return end
-    local y = tonumber(mon.y) or 0
-    local groundY = tonumber(state.ground_y) or y
+    local y = mon.y or 0
+    local groundY = state.ground_y or y
     local dy = y - groundY
     self.whitelist:observe(mon.mon_id or state.mon_id, mon.fsm, dy, y, groundY)
 end
@@ -2951,7 +2974,7 @@ function FlyingTrace:update(mon, player, now, frame)
         gate = { mon_id = mon.mon_id, active = true }
         self.gates[mon.ptr] = gate
     end
-    local y = tonumber(mon.y) or 0
+    local y = mon.y or 0
     if type(player) == "table" and (player.x or player.z) then
         local checkDist = self.core.dist2(mon, player)
         local maxDist = self.config.flying_trace_max_distance or 7000
@@ -2988,8 +3011,7 @@ function FlyingTrace:update(mon, player, now, frame)
         state.last_fsm = mon.fsm
         self:record(state, mon)
     end
-    local observeEvery = tonumber(self.config.flying_observe_interval) or 1.0
-    if observeEvery < 0.05 then observeEvery = 0.05 end
+    local observeEvery = self._observeEvery or 1.0
     if not state.last_sample or (now - state.last_sample) >= observeEvery then
         state.last_sample = now
         self:record(state, mon)
@@ -3619,6 +3641,7 @@ return {
     ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
     ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
     ["[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）"] = "[Control] Not controlling: no monsters in view (raw=%d failed=%d)",
+    ["[代理] 怪物钩子统计：表内=%d 构造=%d 构造新增=%d 动作捕获=%d 销毁=%d"] = "[Control] Monster hook stats: table=%d ctor=%d ctorAdded=%d launchCaptured=%d dtor=%d",
     ["[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）"] = "[Single] Not controlling current=%d: guard failed (%s)",
     ["[单招] 暂未代理 当前招=%d：属于过渡动作"] = "[Single] Not controlling current=%d: transition action",
     ["[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）"] = "[Single] Not controlling current=%d: no selectable next move (empty/filtered pool)",
@@ -4587,6 +4610,11 @@ end
 function Main:partyTick()
     if self.party_tick_frame == self.frame then return end
     self.party_tick_frame = self.frame
+    -- 提前刷新帧快照：partyLoss 可直接复用同帧本地玩家快照的 hp/fsm/lmt，避免重复 C 读取
+    local snaps = self.last_monsters
+    if snaps and #snaps > 0 and self.adapter.prepareFrame then
+        self.adapter:prepareFrame(snaps)
+    end
     local delta = self.adapter.partyLoss and self.adapter:partyLoss() or nil
     local directDelta = (delta ~= nil) and (self.adapter.party_direct_loss or 0) or 0
     if delta == nil then
@@ -4837,16 +4865,24 @@ function Main:microFrame(now, allowNew)
     if n == 0 then return end
 
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
-    local partyDmg = tonumber(partyDirect) or 0
+    local partyDmg = partyDirect or 0
     if partyMode and partyDmg > 0 then
         local victims = self.adapter.party_victims
-        local directVictims = {}
+        -- 复用临时数组，避免每次队伍掉血都分配新表
+        local directVictims = self._direct_victims
+        if not directVictims then
+            directVictims = {}
+            self._direct_victims = directVictims
+        end
+        local dc = 0
         for _, v in ipairs(victims or {}) do
-            if (tonumber(v.direct) or 0) > 0 then
-                directVictims[#directVictims + 1] = v
+            if (v.direct or 0) > 0 then
+                dc = dc + 1
+                directVictims[dc] = v
             end
         end
-        if #directVictims > 0 then victims = directVictims end
+        for i = dc + 1, #directVictims do directVictims[i] = nil end
+        if dc > 0 then victims = directVictims end
         self._pendingPartyDmg = partyDmg
         self._pendingPartyVictims = victims
     end
@@ -4979,9 +5015,21 @@ function Main:logNoMonsters(now)
     if now - (byKey.nomonster or 0) < 8 then return end
     byKey.nomonster = now
     local cs = self.adapter.last_collect_stats
+    local raw = cs and cs.raw or 0
+    local failed = cs and cs.failed or 0
     self.log:info("guard_no_monster",
         "[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）",
-        cs and cs.raw or 0, cs and cs.failed or 0)
+        raw, failed)
+    if raw == 0 and type(MHW_AILearn_GetMonsterHookStats) == "function" then
+        local st = MHW_AILearn_GetMonsterHookStats()
+        if type(st) == "table" then
+            self.log:info("guard_no_monster_hooks",
+                "[代理] 怪物钩子统计：表内=%d 构造=%d 构造新增=%d 动作捕获=%d 销毁=%d",
+                tonumber(st.size) or 0, tonumber(st.ctor) or 0,
+                tonumber(st.ctor_added) or 0, tonumber(st.launch_added) or 0,
+                tonumber(st.dtor) or 0)
+        end
+    end
 end
 
 -- 当前被观察中的怪物：优先取 sample 标记的目标怪（is_target），否则回退为最近的一只
@@ -6084,11 +6132,11 @@ function Micro:trackTransition(mon, player, state, now)
     local direct = player and player.direct_p_loss
     local localLoss
     if direct ~= nil then
-        localLoss = tonumber(direct) or 0
+        localLoss = direct or 0
     else
-        localLoss = tonumber(player and player.p_loss) or 0
+        localLoss = (player and player.p_loss) or 0
     end
-    local partyLoss = tonumber(mon.party_p_loss) or 0
+    local partyLoss = mon.party_p_loss or 0
     local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
@@ -6435,25 +6483,27 @@ function Micro:update(mon, player, now, allowNew)
     --]]
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
-    if SkillUtil.isForbidden(self.config, mon.fsm) then return end
+    local cfg = self.config
+    if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)
-    if elapsed < (self.config.micro_min_action_time or 0.2) then return end
+    if elapsed < (cfg.micro_min_action_time or 0.2) then return end
 
-    local progress = tonumber(mon.progress) or 0
-    local frameEnd = tonumber(mon.frame_end) or 0
+    -- 快照/帧数据均为数值；避免每帧 tonumber 的 C 调用
+    local progress = mon.progress or 0
+    local frameEnd = mon.frame_end or 0
     local trigger
     if frameEnd > 0.001 then
         -- 有动作帧数据时：必须既接近尾声，又只剩很少的帧，避免长前摇被提前代理
-        local remaining = frameEnd - (tonumber(mon.frame) or 0)
+        local remaining = frameEnd - (mon.frame or 0)
         local window = math.max(
-            self.config.micro_trigger_remaining_frames or 2,
-            frameEnd * (self.config.micro_trigger_remaining_ratio or 0))
-        trigger = progress >= (self.config.micro_trigger_progress or 0.98)
+            cfg.micro_trigger_remaining_frames or 2,
+            frameEnd * (cfg.micro_trigger_remaining_ratio or 0))
+        trigger = progress >= (cfg.micro_trigger_progress or 0.98)
             and remaining <= window
     else
         -- 完全读不到动作帧时，才退回时间兜底
-        trigger = elapsed >= (self.config.micro_trigger_time or 1.5)
+        trigger = elapsed >= (cfg.micro_trigger_time or 1.5)
     end
     if not trigger then return end
 
