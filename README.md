@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-面向《怪物猎人：世界》（Monster Hunter: World）的**怪物行为学习与代理出招**模组（v6.6.4）。
+面向《怪物猎人：世界》（Monster Hunter: World）的**怪物行为学习与代理出招**模组（v6.6.5）。
 
 MHW-AILearn 以 Stracker's Loader 兼容插件（DLL）的形式加载到游戏进程，内置 Lua 运行时，在战斗中持续观察怪物的行为与伤害数据，学习对玩家有效的单招与连招，并在后续战斗中**代理怪物出招**，让怪物逐步适应玩家的打法。
 

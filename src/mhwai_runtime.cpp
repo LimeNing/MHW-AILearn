@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "core/diag_log.hpp"
+#include <cstdio>
+#include <utility>
 #include "core/embedded_script.hpp"
 #include "core/language.hpp"
 #include "core/memory.hpp"
@@ -57,6 +59,9 @@ long long g_monster_launch_added = 0;
 long long g_monster_dtor_count = 0;
 bool g_monster_hook_attempted = false;
 ULONGLONG g_monster_hook_last_log = 0;
+// 营地/据点静默期间暂停怪物钩子失败重试（由 Lua Main:setTownQuiet 通知）；离开静默允许立即重试。
+static bool g_town_quiet = false;
+static ULONGLONG g_monster_hook_retry_at = 0;
 
 // 非战斗 Boss/小怪/环境物白名单（Monsters(zako) 的游戏怪物 id）：
 // 这些怪物不记录进 g_monsters（GetAllMonster 不返回），Lua 侧不会加载/追踪它们；
@@ -287,10 +292,38 @@ int script_get_monster_hook_stats(lua_State* L) {
     return 1;
 }
 
+// 安全钩子创建（带失败原因记录）：target 为空或 safetyhook 创建失败时输出类型/ip，便于定位临时冲突。
+static safetyhook::InlineHook create_monster_inline_hook(void* target, void* fn, const char* name) {
+    if (target == nullptr) {
+        core::diag_log((std::string("怪物钩子目标为空：") + name).c_str());
+        return {};
+    }
+    auto created = safetyhook::InlineHook::create(target, fn);
+    if (!created) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "怪物钩子安装失败：%s（错误类型=%d ip=%p）",
+            name, static_cast<int>(created.error().type),
+            reinterpret_cast<void*>(created.error().ip));
+        core::diag_log(buf);
+        return {};
+    }
+    return std::move(*created);
+}
+
+// 营地静默开关：quiet=true 暂停钩子重试；quiet=false 清零重试计时，离开营地立即允许重试。
+int script_set_town_quiet(lua_State* L) {
+    const bool quiet = lua_toboolean(L, 1) != 0;
+    if (g_town_quiet != quiet) {
+        g_town_quiet = quiet;
+        if (!quiet) g_monster_hook_retry_at = 0;
+    }
+    return 0;
+}
+
 void install_monster_hooks() {
     // 只补装缺失的钩子：已安装成功的钩子不再重建，避免覆盖有效钩子导致全部失效
     if (!g_monster_ctor_hook) {
-        g_monster_ctor_hook = safetyhook::create_inline(MH::Monster::ctor,
+        g_monster_ctor_hook = create_monster_inline_hook(MH::Monster::ctor,
             reinterpret_cast<void*>(+[](void* monster, int id, int subId) {
                 try {
                     const int result = g_monster_ctor_hook.call<int>(monster, id, subId);
@@ -302,10 +335,10 @@ void install_monster_hooks() {
                 } catch (...) {
                     return 0;
                 }
-            }));
+            }), "ctor");
     }
     if (!g_monster_dtor_hook) {
-        g_monster_dtor_hook = safetyhook::create_inline(MH::Monster::dtor,
+        g_monster_dtor_hook = create_monster_inline_hook(MH::Monster::dtor,
             reinterpret_cast<void*>(+[](void* monster) {
                 try {
                     ++g_monster_dtor_count;
@@ -313,11 +346,11 @@ void install_monster_hooks() {
                 } catch (...) {
                 }
                 return g_monster_dtor_hook.call<int>(monster);
-            }));
+            }), "dtor");
     }
     // 兜底：从怪物动作启动处捕获未被构造钩子覆盖的怪物（例如特殊生成/克隆路径）
     if (!g_monster_launch_hook) {
-        g_monster_launch_hook = safetyhook::create_inline(MH::Monster::LaunchAction,
+        g_monster_launch_hook = create_monster_inline_hook(MH::Monster::LaunchAction,
             reinterpret_cast<void*>(+[](void* monster, unsigned int actionId) {
                 try {
                     if (monster != nullptr && g_monsters.find(monster) == g_monsters.end()) {
@@ -334,7 +367,7 @@ void install_monster_hooks() {
                 } catch (...) {
                 }
                 return g_monster_launch_hook.call<bool>(monster, actionId);
-            }));
+            }), "launch");
     }
     const bool allOk = static_cast<bool>(g_monster_ctor_hook)
         && static_cast<bool>(g_monster_dtor_hook)
@@ -547,6 +580,7 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_XCheckKeyIsPressed", lua_xkey_is_pressed);
     lua_register(L, "MHW_AILearn_GetAllMonster", script_get_all_monsters);
     lua_register(L, "MHW_AILearn_GetMonsterHookStats", script_get_monster_hook_stats);
+    lua_register(L, "MHW_AILearn_SetTownQuiet", script_set_town_quiet);
     lua_register(L, "MHW_AILearn_WindowToggle", script_window_toggle);
     lua_register(L, "MHW_AILearn_ReadEmbeddedFile", script_read_embedded_file);
     lua_register(L, "MHW_AILearn_ReportError", script_report_error);
@@ -636,11 +670,13 @@ void install_time_hook() {
                 std::unique_lock<std::recursive_mutex> lock(g_lua_mutex, std::try_to_lock);
                 if (lock.owns_lock() && g_state) {
                     // 怪物钩子曾安装失败时每秒重试（覆盖加载时序/其它 mod 冲突的临时失败）
-                    if (!g_monster_ctor_hook || !g_monster_dtor_hook || !g_monster_launch_hook) {
-                        static ULONGLONG lastMonsterHookRetry = 0;
+                    if (!g_town_quiet && (!g_monster_ctor_hook || !g_monster_dtor_hook || !g_monster_launch_hook)) {
+                        // 失败重试降频：每 10 秒一次、最多 30 次（5 分钟）；营地静默期间暂停，离开营地立即允许重试。
+                        static int monsterHookRetryCount = 0;
                         const ULONGLONG nowTick = GetTickCount64();
-                        if (nowTick - lastMonsterHookRetry >= 1000) {
-                            lastMonsterHookRetry = nowTick;
+                        if (monsterHookRetryCount < 30 && nowTick >= g_monster_hook_retry_at) {
+                            g_monster_hook_retry_at = nowTick + 10000;
+                            ++monsterHookRetryCount;
                             install_monster_hooks();
                         }
                     }

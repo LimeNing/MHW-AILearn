@@ -742,18 +742,33 @@ static int System_Fast_ReadParty(lua_State* pL) {
 
     // 队伍基址指针位于 0x14500ECA0（与 adapter.lua 的 PARTY_BASE 一致，读取该地址处的 8 字节指针）；
     // 不能用 MH::Player::PlayerBasePlot（那是玩家基址符号，会导致 24 槽读到错误内存并反复 SEH 异常卡顿）。
+    // 槽位指针缓存：每 10 次调用刷新一次（partyLoss 每 3 帧 → 约 0.5 秒），平时只读活跃槽位数据，不再每次扫 24 槽指针。
+    static uintptr_t cachedSlotPtrs[PARTY_SLOTS] = {};
+    static uintptr_t cachedBase = 0;
+    static unsigned int callTick = 0;
+    ++callTick;
     uintptr_t base = 0;
     LuaFast::Read((uintptr_t)0x14500ECA0, base);
     if (base < 0x10000) {
         lua_pushnil(pL);
         return 1;
     }
+    if (base != cachedBase || (callTick % 10) == 1) {
+        cachedBase = base;
+        for (int i = 0; i < PARTY_SLOTS; ++i) {
+            uintptr_t ptr = 0;
+            if (!LuaFast::Read(base + PARTY_SLOT_OFFSET + (uintptr_t)i * PARTY_STRIDE + PARTY_PLAYER_OFFSET, ptr)
+                || ptr < 0x10000) {
+                ptr = 0;
+            }
+            cachedSlotPtrs[i] = ptr;
+        }
+    }
     lua_newtable(pL);
     int outIndex = 1;
     for (int i = 0; i < PARTY_SLOTS; ++i) {
-        uintptr_t ptr = 0;
-        if (!LuaFast::Read(base + PARTY_SLOT_OFFSET + (uintptr_t)i * PARTY_STRIDE + PARTY_PLAYER_OFFSET, ptr)
-            || ptr < 0x10000) {
+        const uintptr_t ptr = cachedSlotPtrs[i];
+        if (ptr < 0x10000) {
             continue;
         }
         uintptr_t hpPtr = 0;

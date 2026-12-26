@@ -59,7 +59,7 @@ function Micro:burnConfig()
         threshold = tonumber(cfg.micro_burn_threshold) or 0.005,
         dotHold = tonumber(cfg.micro_burn_dot_hold) or 3.0,
         hold = tonumber(cfg.micro_burn_hold) or 10.0,
-        minDuration = tonumber(cfg.micro_burn_min_duration) or 5.0,
+        minDuration = tonumber(cfg.micro_burn_min_duration) or 8.0,
     }
     self._burnConfig = c
     return c
@@ -539,10 +539,13 @@ function Micro:trackTransition(mon, player, state, now)
     local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
-        -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
-        local df, db = self.adapter:hitDirsOf(mon, player)
-        if df then state.a_dir_front = true end
-        if db then state.a_dir_back = true end
+        -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
+        -- 前/后方向都已记录时不再重复读取四元数
+        if not (state.a_dir_front and state.a_dir_back) then
+            local df, db = self.adapter:hitDirsOf(mon, player)
+            if df then state.a_dir_front = true end
+            if db then state.a_dir_back = true end
+        end
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
             -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
@@ -562,6 +565,7 @@ function Micro:trackTransition(mon, player, state, now)
         end
     end
     -- 怪物自身掉血累计（用于判定“自身无扣血”）
+    local hitChanged = p_loss > 0 or (mon.m_loss or 0) > 0
     if mon.m_loss and mon.m_loss > 0 then
         state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
     end
@@ -569,6 +573,7 @@ function Micro:trackTransition(mon, player, state, now)
     local seq = self.adapter and self.adapter.party_loss_seq
     if seq ~= nil and seq ~= state.a_party_seq then
         state.a_party_seq = seq
+        hitChanged = true
         local victims = self.adapter.party_victims
         if type(victims) == "table" and #victims > 0 then
             local av = state.a_victims
@@ -591,9 +596,9 @@ function Micro:trackTransition(mon, player, state, now)
             end
         end
     end
-    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血
+    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血；仅伤害/受击样本变化时计算
     local guardCfg = self.config
-    if guardCfg.micro_big_move_guard ~= false and not state.big_move then
+    if hitChanged and guardCfg.micro_big_move_guard ~= false and not state.big_move then
         local minVictims = guardCfg.micro_big_move_min_victims or 4
         local need = guardCfg.micro_big_move_victim_loss or 0.5
         local count = state.a_victim_hit or 0
@@ -858,7 +863,7 @@ function Micro:trackBurn(mon, player, state, now)
             bs.cand_a, bs.cand_b = a, b
         end
     end
-    -- 只有持续伤害持续达到 micro_burn_min_duration（默认 5s）才判定为异常技能；延迟二段等短时伤害不判
+    -- 只有持续伤害持续达到 micro_burn_min_duration（默认 8s）才判定为异常技能；延迟二段等短时伤害不判
     if (now - bs.first_dot) < c.minDuration then return end
     if type(bs.cand_a) ~= "number" or type(bs.cand_b) ~= "number" then return end
     bs.active = true
@@ -873,6 +878,12 @@ end
 
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+    -- 怪物已死：清理该怪单招/异常状态并静默退出，不再每 8 秒反复打印“安全闸门未通过（monster_dead）”
+    if mon.dead == true or (mon.hp_valid == true and (tonumber(mon.hp) or 1) <= 0.01) then
+        self.states[mon.ptr] = nil
+        if self.burn_states then self.burn_states[mon.ptr] = nil end
+        return
+    end
     -- 地形高度差门：关闭时不学习不代理（含非飞行招式），丢弃该怪进行中的观察/窗口
     if self.flying_trace and self.flying_trace.altGateOpen
         and not self.flying_trace:altGateOpen(mon) then
@@ -892,9 +903,11 @@ function Micro:update(mon, player, now, allowNew)
     if state and state.busy then
         -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
         if mon.fsm == state.expected then
-            -- 命中玩家方向：只记录被命中玩家（本地/队伍受击者）的方向；前后都命中则都记
-            if (mon.party_p_loss and mon.party_p_loss > 0)
-                or (player and ((player.p_loss or 0) > 0 or (player.direct_p_loss or 0) > 0)) then
+            -- 命中玩家方向：只记录被命中玩家（本地/队伍受击者）的方向；前后都命中则都记；
+            -- 前/后方向都已记录时不再重复读取四元数
+            if ((mon.party_p_loss and mon.party_p_loss > 0)
+                or (player and ((player.p_loss or 0) > 0 or (player.direct_p_loss or 0) > 0)))
+                and not (state.hit_dir_front and state.hit_dir_back) then
                 local f, b = self.adapter:hitDirsOf(mon, player)
                 if f then state.hit_dir_front = true end
                 if b then state.hit_dir_back = true end

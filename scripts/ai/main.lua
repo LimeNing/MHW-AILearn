@@ -152,6 +152,7 @@ function Main:doBoot()
     self.party_micro_direct_acc = 0
     self.party_sample_direct_acc = 0
     self.town_silent = false -- 据点/营地 4 张地图静默门是否激活
+    self._town_quiet = false -- 已通知 C++ 暂停钩子重试的营地静默状态
 
     self.core = Core
     self.clock = Core.newClock(cfg)
@@ -597,8 +598,9 @@ end
 local function addObserveDamage(self, mon, dst, player)
     local p = tonumber(mon.party_p_loss or mon.p_loss) or 0
     local m = tonumber(mon.m_loss) or 0
-    -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
-    if p > 0 then
+    -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
+    -- 前/后方向都已记录时不再重复读取四元数
+    if p > 0 and not (dst.hit_dir_front and dst.hit_dir_back) then
         local df, db = self.adapter:hitDirsOf(mon, player)
         if df then dst.hit_dir_front = true end
         if db then dst.hit_dir_back = true end
@@ -1878,8 +1880,19 @@ function Main:reloadConfig()
 end
 
 -- 据点/营地地图静默：4 张城镇地图（config.town_maps）内除地图检测唤醒外全部功能静默
+-- 通知 C++：营地静默期间暂停怪物钩子失败重试（离开静默立即允许重试）
+function Main:setTownQuiet(quiet)
+    quiet = quiet and true or false
+    if self._town_quiet == quiet then return end
+    self._town_quiet = quiet
+    if type(MHW_AILearn_SetTownQuiet) == "function" then
+        pcall(MHW_AILearn_SetTownQuiet, quiet)
+    end
+end
+
 function Main:enterTownSilence(mapId)
     self.town_silent = true
+    self:setTownQuiet(true)
     self.learning = false
     self.learning_in_fixed = false
     self.config.micro_observe_combos = false
@@ -1918,6 +1931,7 @@ function Main:townSilentTick(now)
             local id = adapter:mapId(true) or 0
             if id > 0 and towns[id] ~= true then
                 self.town_silent = false
+                self:setTownQuiet(false)
                 return false
             end
         end

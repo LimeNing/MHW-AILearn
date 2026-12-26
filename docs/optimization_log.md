@@ -510,6 +510,19 @@
 - 版本 6.6.3 → 6.6.4；检测：全量 Lua 语法检查、离线自检 21/21、临时测试（范围技能前后/左右加成与配置值）、重新生成内嵌脚本并编译 DLL。
 - 追加修正（仍 6.6.4）：已**撤回**“方向/范围 0.05 进入选 B 权重分布”的改动（选 B 分布恢复原样，方向/范围仍只影响拦截概率）；异常标签技能保留为仅在最终出招概率上绝对 +0.03（`micro_burn_prob_bonus` 0.05→0.03，不改评分权重）。
 
+## v6.6.5（2026-12-26）
+
+### 修复怪物钩子失败重试导致卡顿（约 1 秒一抽帧）
+- 原因：游戏日志显示启动后 `怪物构造/析构/动作兜底钩子安装失败`，`install_time_hook` 在失败期间**每秒重试一次 `safetyhook::create_inline`**（日志仅 10 秒限频），直到约 70 秒后才安装成功；失败重试本身造成游戏周期性卡顿。
+- `src/mhwai_runtime.cpp`：新增 `create_monster_inline_hook(target, fn, name)`——用 `safetyhook::InlineHook::create` 的 `std::expected` 捕获失败原因（错误类型、ip）并写入 `MHW-AILearn.log`；三个怪物钩子改用它。
+- 重试降频：失败重试从每秒一次改为**每 10 秒一次、最多 30 次（5 分钟）**，成功后停止（`install_time_hook` 内计数）。
+- 其余保持：异常技能判定/只打标签、连招复读冷却 2s、方向门取消与 ±0.05/左右范围 +0.05、高伤复读 3.5s 延迟与四阶段递减。
+- 版本 6.6.4 → 6.6.5；检测：编译通过，临时符号/语法/自检 21/21 通过。
+- 追加：异常技能持续伤害判定时长 `micro_burn_min_duration` 5.0 → **8.0s**（`config.lua` 与 `micro_executor.lua` fallback/注释同步）。
+- 追加深度优化（仍 6.6.5）：C++ `System_Fast_ReadParty` 槽位指针缓存（每 10 次/基址变化刷新，平时只读活跃槽位，避免每次扫 24 槽）；`Micro:trackTransition` 大招判定仅在伤害/队伍受击样本变化时计算（空闲帧跳过）；A 段/B 窗口/采样路径在当前招已同时记录前、后方向后不再重复调用 `hitDirsOf` 读四元数。
+- 追加死怪静默（仍 6.6.5）：`Micro:update` 发现 `mon.dead` 或 `hp_valid && hp<=0.01` 时清理该怪 `states`/`burn_states` 并直接返回，不再每约 8 秒重复 `[单招] 暂未代理 ... 安全闸门未通过（monster_dead）`；面板原有 `monster_dead` 安全拦截逻辑保持（不代理死怪）。
+- 追加营地静默联动（仍 6.6.5）：`Main:enterTownSilence`/`townSilentTick` 离开营地时调用 `Main:setTownQuiet` → C++ `MHW_AILearn_SetTownQuiet` 设置 `g_town_quiet`，营地静默期间暂停怪物钩子失败重试（不刷失败日志/不尝试安装），离开营地清零重试计时立即允许重试；启动 `init_runtime` 的首次全局钩子安装不变；C++ `install_time_hook` 重试条件加 `!g_town_quiet`。
+
 ## 历史优化摘要（6.0–6.3.2，简录）
 
 - 日志热路径：复用参数/映射缓冲，去掉格式化 `pcall`，缓存 `LogText`；怪物名 `MonsterNames.localize` 在文本无 `em%d%d%d` 时直接返回。

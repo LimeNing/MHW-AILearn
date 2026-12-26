@@ -197,7 +197,7 @@ Config.micro_kind_evil_cross_weight = 0.3 -- 善良阶段给恶意标签招式�
 -- 异常/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
 -- 该权重仅记录，不参与出招评分
 Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
-Config.micro_burn_min_duration = 5.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
+Config.micro_burn_min_duration = 8.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
 Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
 Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
 Config.micro_burn_prob_bonus = 0.03   -- 玩家无持续掉血异常状态时：异常标签技能最终出招概率绝对 +0.03（不影响评分权重）

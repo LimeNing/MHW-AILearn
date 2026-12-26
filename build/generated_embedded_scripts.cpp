@@ -1756,7 +1756,7 @@ Config.micro_kind_evil_cross_weight = 0.3 -- 善良阶段给恶意标签招式�
 -- 异常/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
 -- 该权重仅记录，不参与出招评分
 Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
-Config.micro_burn_min_duration = 5.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
+Config.micro_burn_min_duration = 8.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
 Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
 Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
 Config.micro_burn_prob_bonus = 0.03   -- 玩家无持续掉血异常状态时：异常标签技能最终出招概率绝对 +0.03（不影响评分权重）
@@ -2035,7 +2035,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.6.4"
+Core.VERSION = "6.6.5"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -4250,6 +4250,7 @@ function Main:doBoot()
     self.party_micro_direct_acc = 0
     self.party_sample_direct_acc = 0
     self.town_silent = false -- 据点/营地 4 张地图静默门是否激活
+    self._town_quiet = false -- 已通知 C++ 暂停钩子重试的营地静默状态
 
     self.core = Core
     self.clock = Core.newClock(cfg)
@@ -4695,8 +4696,9 @@ end
 local function addObserveDamage(self, mon, dst, player)
     local p = tonumber(mon.party_p_loss or mon.p_loss) or 0
     local m = tonumber(mon.m_loss) or 0
-    -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
-    if p > 0 then
+    -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
+    -- 前/后方向都已记录时不再重复读取四元数
+    if p > 0 and not (dst.hit_dir_front and dst.hit_dir_back) then
         local df, db = self.adapter:hitDirsOf(mon, player)
         if df then dst.hit_dir_front = true end
         if db then dst.hit_dir_back = true end
@@ -5976,8 +5978,19 @@ function Main:reloadConfig()
 end
 
 -- 据点/营地地图静默：4 张城镇地图（config.town_maps）内除地图检测唤醒外全部功能静默
+-- 通知 C++：营地静默期间暂停怪物钩子失败重试（离开静默立即允许重试）
+function Main:setTownQuiet(quiet)
+    quiet = quiet and true or false
+    if self._town_quiet == quiet then return end
+    self._town_quiet = quiet
+    if type(MHW_AILearn_SetTownQuiet) == "function" then
+        pcall(MHW_AILearn_SetTownQuiet, quiet)
+    end
+end
+
 function Main:enterTownSilence(mapId)
     self.town_silent = true
+    self:setTownQuiet(true)
     self.learning = false
     self.learning_in_fixed = false
     self.config.micro_observe_combos = false
@@ -6016,6 +6029,7 @@ function Main:townSilentTick(now)
             local id = adapter:mapId(true) or 0
             if id > 0 and towns[id] ~= true then
                 self.town_silent = false
+                self:setTownQuiet(false)
                 return false
             end
         end
@@ -6308,7 +6322,7 @@ function Micro:burnConfig()
         threshold = tonumber(cfg.micro_burn_threshold) or 0.005,
         dotHold = tonumber(cfg.micro_burn_dot_hold) or 3.0,
         hold = tonumber(cfg.micro_burn_hold) or 10.0,
-        minDuration = tonumber(cfg.micro_burn_min_duration) or 5.0,
+        minDuration = tonumber(cfg.micro_burn_min_duration) or 8.0,
     }
     self._burnConfig = c
     return c
@@ -6788,10 +6802,13 @@ function Micro:trackTransition(mon, player, state, now)
     local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
-        -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
-        local df, db = self.adapter:hitDirsOf(mon, player)
-        if df then state.a_dir_front = true end
-        if db then state.a_dir_back = true end
+        -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
+        -- 前/后方向都已记录时不再重复读取四元数
+        if not (state.a_dir_front and state.a_dir_back) then
+            local df, db = self.adapter:hitDirsOf(mon, player)
+            if df then state.a_dir_front = true end
+            if db then state.a_dir_back = true end
+        end
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
             -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
@@ -6811,6 +6828,7 @@ function Micro:trackTransition(mon, player, state, now)
         end
     end
     -- 怪物自身掉血累计（用于判定“自身无扣血”）
+    local hitChanged = p_loss > 0 or (mon.m_loss or 0) > 0
     if mon.m_loss and mon.m_loss > 0 then
         state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
     end
@@ -6818,6 +6836,7 @@ function Micro:trackTransition(mon, player, state, now)
     local seq = self.adapter and self.adapter.party_loss_seq
     if seq ~= nil and seq ~= state.a_party_seq then
         state.a_party_seq = seq
+        hitChanged = true
         local victims = self.adapter.party_victims
         if type(victims) == "table" and #victims > 0 then
             local av = state.a_victims
@@ -6840,9 +6859,9 @@ function Micro:trackTransition(mon, player, state, now)
             end
         end
     end
-    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血
+    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血；仅伤害/受击样本变化时计算
     local guardCfg = self.config
-    if guardCfg.micro_big_move_guard ~= false and not state.big_move then
+    if hitChanged and guardCfg.micro_big_move_guard ~= false and not state.big_move then
         local minVictims = guardCfg.micro_big_move_min_victims or 4
         local need = guardCfg.micro_big_move_victim_loss or 0.5
         local count = state.a_victim_hit or 0
@@ -7107,7 +7126,7 @@ function Micro:trackBurn(mon, player, state, now)
             bs.cand_a, bs.cand_b = a, b
         end
     end
-    -- 只有持续伤害持续达到 micro_burn_min_duration（默认 5s）才判定为异常技能；延迟二段等短时伤害不判
+    -- 只有持续伤害持续达到 micro_burn_min_duration（默认 8s）才判定为异常技能；延迟二段等短时伤害不判
     if (now - bs.first_dot) < c.minDuration then return end
     if type(bs.cand_a) ~= "number" or type(bs.cand_b) ~= "number" then return end
     bs.active = true
@@ -7122,6 +7141,12 @@ end
 
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+    -- 怪物已死：清理该怪单招/异常状态并静默退出，不再每 8 秒反复打印“安全闸门未通过（monster_dead）”
+    if mon.dead == true or (mon.hp_valid == true and (tonumber(mon.hp) or 1) <= 0.01) then
+        self.states[mon.ptr] = nil
+        if self.burn_states then self.burn_states[mon.ptr] = nil end
+        return
+    end
     -- 地形高度差门：关闭时不学习不代理（含非飞行招式），丢弃该怪进行中的观察/窗口
     if self.flying_trace and self.flying_trace.altGateOpen
         and not self.flying_trace:altGateOpen(mon) then
@@ -7141,9 +7166,11 @@ function Micro:update(mon, player, now, allowNew)
     if state and state.busy then
         -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
         if mon.fsm == state.expected then
-            -- 命中玩家方向：只记录被命中玩家（本地/队伍受击者）的方向；前后都命中则都记
-            if (mon.party_p_loss and mon.party_p_loss > 0)
-                or (player and ((player.p_loss or 0) > 0 or (player.direct_p_loss or 0) > 0)) then
+            -- 命中玩家方向：只记录被命中玩家（本地/队伍受击者）的方向；前后都命中则都记；
+            -- 前/后方向都已记录时不再重复读取四元数
+            if ((mon.party_p_loss and mon.party_p_loss > 0)
+                or (player and ((player.p_loss or 0) > 0 or (player.direct_p_loss or 0) > 0)))
+                and not (state.hit_dir_front and state.hit_dir_back) then
                 local f, b = self.adapter:hitDirsOf(mon, player)
                 if f then state.hit_dir_front = true end
                 if b then state.hit_dir_back = true end
