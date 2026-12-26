@@ -1750,9 +1750,11 @@ Config.micro_exploration_min = 0.22   -- 所有阶段探索率的硬下限（含
 Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
-Config.micro_kind_weight = 1.0        -- 本阶段标签招式（善良/恶意）的出招优先加成
-Config.micro_kind_cross_weight = 0.6  -- 恶意阶段给善良标签招式的模糊加权
-Config.micro_kind_evil_cross_weight = 0.3 -- 善良阶段给恶意标签招式的模糊加权
+-- 善良/恶意对称权重（a_good/a_evil → a_kind_tag）只做招式区分标签，不加入门控/出招评分/概率权重；
+-- 不同阶段选招可直接读取 aKindTag/aKindTagged 标签使用（以下旧配置保留兼容，不再参与评分）
+Config.micro_kind_weight = 1.0
+Config.micro_kind_cross_weight = 0.6
+Config.micro_kind_evil_cross_weight = 0.3
 -- 异常/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
 -- 该权重仅记录，不参与出招评分
 Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
@@ -4230,6 +4232,8 @@ function Main:doBoot()
     -- 批量热键接口：一次 C++ 调用读取多个按键（无该接口时回退逐个 rawKeyCheck）
     self.rawKeyCheckMask = (type(MHW_AILearn_CheckKeysMask) == "function")
         and MHW_AILearn_CheckKeysMask or false
+    self.rawKeyEdgeMask = (type(MHW_AILearn_CheckKeysEdgeMask) == "function")
+        and MHW_AILearn_CheckKeysEdgeMask or false
     self.last_map = nil
     self.last_monsters = {}
     self.guard_log = {}     -- ptr..reason -> 上次打印时间
@@ -4529,8 +4533,19 @@ function Main:inLearningRange(mon, dist)
         gates = {}
         self.observe_gates = gates
     end
-    return SkillUtil.rangeGate(gates, mon.ptr, mon.mon_id, d, maxD,
-        self._obsRestoreDist or 2000)
+    -- 内联 SkillUtil.rangeGate（每帧每怪热路径）：省一层函数调用与参数类型判断
+    local gate = gates[mon.ptr]
+    if not gate or gate.mon_id ~= mon.mon_id then
+        gate = { mon_id = mon.mon_id, active = true }
+        gates[mon.ptr] = gate
+    end
+    local restoreD = self._obsRestoreDist or 2000
+    if gate.active then
+        if maxD and d > maxD then gate.active = false end
+    elseif d < restoreD then
+        gate.active = true
+    end
+    return gate.active == true
 end
 
 function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
@@ -5718,7 +5733,10 @@ function Main:hotkeys(now)
     if now - (self.last_key or 0) < 0.7 then return end
     -- 批量读取 5 个热键（一次 C++ 调用；无批量接口时回退逐个 edge）
     local eInsert, eDelete, eHome, eF5, eF12
-    if self.rawKeyCheckMask then
+    if self.rawKeyEdgeMask then
+        -- C++ 批量按下沿（一次调用替代 5 次 Lua keyEdge 方法调用）
+        eInsert, eDelete, eHome, eF5, eF12 = self.rawKeyEdgeMask(45, 46, 36, 116, 123)
+    elseif self.rawKeyCheckMask then
         local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
         eInsert = self:keyEdge(1, ins)
         eDelete = self:keyEdge(2, del)
@@ -6681,13 +6699,12 @@ function Micro:checkAGates(pool, mon_id, a_fsm, direction)
     if pool.aCappedGates then
         attackReleased, dirReleased = pool:aCappedGates(mon_id, a_fsm)
     end
-    -- 善良/恶意竞速先封顶得到标签的招式：退出门控（攻击/待机门与方向门均放行；方向模糊边界仍按方向封顶判定）
-    local kindTagged = pool.aKindTagged and pool:aKindTagged(mon_id, a_fsm) == true
-    if cfg.micro_a_weight_gate ~= false and not attackReleased and not kindTagged
+    -- 善良/恶意标签只做区分（供阶段选招使用），不作为门控/出招权重：不再因 aKindTagged 绕过门控
+    if cfg.micro_a_weight_gate ~= false and not attackReleased
         and not pool:aAllowed(mon_id, a_fsm) then
         return false, "attack", false
     end
-    if cfg.micro_a_dir_weight_gate ~= false and not dirReleased and not kindTagged
+    if cfg.micro_a_dir_weight_gate ~= false and not dirReleased
         and not pool:aDirAllowed(mon_id, a_fsm, direction) then
         return false, "direction", false
     end
@@ -7028,7 +7045,7 @@ end
 -- 善良权重（双向）：
 --   B 窗口造成直接伤害（p_acc 已过滤 DoT）-> 善良权重减少；
 --   窗口内出现玩家受击动作变化且没有直接伤害 -> 善良权重增加。
--- 善良/恶意竞速（A 招式级）：未封顶时按权重比例作为临时标签，封顶后给正式标签并退出门控。
+-- 善良/恶意竞速（A 招式级）：未封顶时按权重比例作为临时标签，封顶后给正式标签；标签只做区分（供阶段选招使用），不参与门控/出招权重。
 function Micro:recordKindHit(mon, state, now)
     if not state or not state.seen_b then return end
     local pool = self:observePool(state, mon)
@@ -7868,15 +7885,14 @@ local function pickWeighted(cfg, list, profile, context, opts)
             end
         end
         -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
-        --   kind：命中但无直接伤害（受击动作变化+无直伤）历史权重
         --   zeroRate：零掉血窗口率（总体）
         --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
         --   lowDamageRate：平均伤害越低越善良
         --   lowBurstRate：爆发窗口占比越低越善良
         --   lowMaxHitRate：单次最大伤害越低越善良
         --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
+        -- 善良/恶意对称权重只做标签区分（a_kind_tag），不加入出招评分/概率权重
         local kindBonus = 0
-        local kindTag, kindStrength = kindAffinity(item.entry)
         if orientation < 0 then
             local denom = samples + prior
             local hits = (tonumber(item.entry.hits) or 0) * df
@@ -7902,15 +7918,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 or cfg.micro_kind_low_burst_weight or 0
             local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
                 or cfg.micro_kind_low_maxhit_weight or 0
-            -- 本阶段招式优先：善良标签 +micro_kind_weight；恶意标签模糊加权 +micro_kind_evil_cross_weight
-            local tagBonus = 0
-            if kindTag == "good" then
-                tagBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
-            elseif kindTag == "evil" then
-                tagBonus = (cfg.micro_kind_evil_cross_weight or 0.3) * kindStrength
-            end
-            kindBonus = tagBonus
-                + zeroW * zeroRate
+            kindBonus = zeroW * zeroRate
                 + missW * missRate
                 + lowW * lowDamageRate
                 + lowBurstW * lowBurstRate
@@ -7965,14 +7973,8 @@ local function pickWeighted(cfg, list, profile, context, opts)
             -- 异常类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
-            -- 本阶段招式优先：恶意标签 +micro_kind_weight；善良标签模糊加权 +micro_kind_cross_weight（0.6）
-            if kindTag == "evil" then
-                kindBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
-            elseif kindTag == "good" then
-                kindBonus = (cfg.micro_kind_cross_weight or 0.6) * kindStrength
-            else
-                kindBonus = 0
-            end
+            -- 善良/恶意标签只做区分（供阶段选招使用），不加出招评分权重
+            kindBonus = 0
         end
         local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value

@@ -418,13 +418,12 @@ function Micro:checkAGates(pool, mon_id, a_fsm, direction)
     if pool.aCappedGates then
         attackReleased, dirReleased = pool:aCappedGates(mon_id, a_fsm)
     end
-    -- 善良/恶意竞速先封顶得到标签的招式：退出门控（攻击/待机门与方向门均放行；方向模糊边界仍按方向封顶判定）
-    local kindTagged = pool.aKindTagged and pool:aKindTagged(mon_id, a_fsm) == true
-    if cfg.micro_a_weight_gate ~= false and not attackReleased and not kindTagged
+    -- 善良/恶意标签只做区分（供阶段选招使用），不作为门控/出招权重：不再因 aKindTagged 绕过门控
+    if cfg.micro_a_weight_gate ~= false and not attackReleased
         and not pool:aAllowed(mon_id, a_fsm) then
         return false, "attack", false
     end
-    if cfg.micro_a_dir_weight_gate ~= false and not dirReleased and not kindTagged
+    if cfg.micro_a_dir_weight_gate ~= false and not dirReleased
         and not pool:aDirAllowed(mon_id, a_fsm, direction) then
         return false, "direction", false
     end
@@ -765,7 +764,7 @@ end
 -- 善良权重（双向）：
 --   B 窗口造成直接伤害（p_acc 已过滤 DoT）-> 善良权重减少；
 --   窗口内出现玩家受击动作变化且没有直接伤害 -> 善良权重增加。
--- 善良/恶意竞速（A 招式级）：未封顶时按权重比例作为临时标签，封顶后给正式标签并退出门控。
+-- 善良/恶意竞速（A 招式级）：未封顶时按权重比例作为临时标签，封顶后给正式标签；标签只做区分（供阶段选招使用），不参与门控/出招权重。
 function Micro:recordKindHit(mon, state, now)
     if not state or not state.seen_b then return end
     local pool = self:observePool(state, mon)

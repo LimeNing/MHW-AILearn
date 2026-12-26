@@ -522,6 +522,15 @@
 - 追加深度优化（仍 6.6.5）：C++ `System_Fast_ReadParty` 槽位指针缓存（每 10 次/基址变化刷新，平时只读活跃槽位，避免每次扫 24 槽）；`Micro:trackTransition` 大招判定仅在伤害/队伍受击样本变化时计算（空闲帧跳过）；A 段/B 窗口/采样路径在当前招已同时记录前、后方向后不再重复调用 `hitDirsOf` 读四元数。
 - 追加死怪静默（仍 6.6.5）：`Micro:update` 发现 `mon.dead` 或 `hp_valid && hp<=0.01` 时清理该怪 `states`/`burn_states` 并直接返回，不再每约 8 秒重复 `[单招] 暂未代理 ... 安全闸门未通过（monster_dead）`；面板原有 `monster_dead` 安全拦截逻辑保持（不代理死怪）。
 - 追加营地静默联动（仍 6.6.5）：`Main:enterTownSilence`/`townSilentTick` 离开营地时调用 `Main:setTownQuiet` → C++ `MHW_AILearn_SetTownQuiet` 设置 `g_town_quiet`，营地静默期间暂停怪物钩子失败重试（不刷失败日志/不尝试安装），离开营地清零重试计时立即允许重试；启动 `init_runtime` 的首次全局钩子安装不变；C++ `install_time_hook` 重试条件加 `!g_town_quiet`。
+- 追加深度优化（仍 6.6.5）：C++ 新增 `MHW_AILearn_CheckKeysEdgeMask`（一次调用返回 5 个热键按下沿，替代 Lua 5 次 `keyEdge` 方法调用），`Main:hotkeys` 优先使用；`Main:inLearningRange` 内联 `SkillUtil.rangeGate` 逻辑（每帧每怪学习范围判断省一层函数调用/参数类型判断）。
+
+## v6.6.5 并入追加（原 6.6.6 内容并入 6.6.5 发布）
+
+### 善良/恶意对称权重只做标签区分，不加出招权重
+- `scripts/ai/micro_executor.lua`：`checkAGates` 移除 `aKindTagged` 绕过攻击/待机门与方向门的逻辑（标签不再影响门控/代理）。
+- `scripts/ai/micro_pool.lua`：`pickWeighted` 移除善意/恶意阶段的标签 `tagBonus`（`micro_kind_weight`/`micro_kind_cross_weight`/`micro_kind_evil_cross_weight` 不再加入评分）；`kindBonus` 仅保留阶段内基于伤害特征的评分（零掉血/低伤/低爆发/低单次最大伤害等）；`a_kind_tag` 标签与 `a_good/a_evil` 竞速权重保留，用于区分善良/恶意招式，供不同阶段选招读取（`aKindTag`/`aKindTagged`）。
+- `scripts/ai/config.lua`：旧 kind 权重配置保留兼容，注释标明不再参与评分/门控。
+- 版本统一为 **6.6.5**（原 6.6.6 改动并入 6.6.5）；检测：全量 Lua 语法检查、离线自检 21/21、临时测试（aKindTagged 不再绕门）、重新生成内嵌脚本并编译 DLL。
 
 ## 历史优化摘要（6.0–6.3.2，简录）
 

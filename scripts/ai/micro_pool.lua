@@ -409,15 +409,14 @@ local function pickWeighted(cfg, list, profile, context, opts)
             end
         end
         -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
-        --   kind：命中但无直接伤害（受击动作变化+无直伤）历史权重
         --   zeroRate：零掉血窗口率（总体）
         --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
         --   lowDamageRate：平均伤害越低越善良
         --   lowBurstRate：爆发窗口占比越低越善良
         --   lowMaxHitRate：单次最大伤害越低越善良
         --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
+        -- 善良/恶意对称权重只做标签区分（a_kind_tag），不加入出招评分/概率权重
         local kindBonus = 0
-        local kindTag, kindStrength = kindAffinity(item.entry)
         if orientation < 0 then
             local denom = samples + prior
             local hits = (tonumber(item.entry.hits) or 0) * df
@@ -443,15 +442,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 or cfg.micro_kind_low_burst_weight or 0
             local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
                 or cfg.micro_kind_low_maxhit_weight or 0
-            -- 本阶段招式优先：善良标签 +micro_kind_weight；恶意标签模糊加权 +micro_kind_evil_cross_weight
-            local tagBonus = 0
-            if kindTag == "good" then
-                tagBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
-            elseif kindTag == "evil" then
-                tagBonus = (cfg.micro_kind_evil_cross_weight or 0.3) * kindStrength
-            end
-            kindBonus = tagBonus
-                + zeroW * zeroRate
+            kindBonus = zeroW * zeroRate
                 + missW * missRate
                 + lowW * lowDamageRate
                 + lowBurstW * lowBurstRate
@@ -506,14 +497,8 @@ local function pickWeighted(cfg, list, profile, context, opts)
             -- 异常类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
-            -- 本阶段招式优先：恶意标签 +micro_kind_weight；善良标签模糊加权 +micro_kind_cross_weight（0.6）
-            if kindTag == "evil" then
-                kindBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
-            elseif kindTag == "good" then
-                kindBonus = (cfg.micro_kind_cross_weight or 0.6) * kindStrength
-            else
-                kindBonus = 0
-            end
+            -- 善良/恶意标签只做区分（供阶段选招使用），不加出招评分权重
+            kindBonus = 0
         end
         local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value

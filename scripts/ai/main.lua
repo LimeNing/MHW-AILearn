@@ -132,6 +132,8 @@ function Main:doBoot()
     -- 批量热键接口：一次 C++ 调用读取多个按键（无该接口时回退逐个 rawKeyCheck）
     self.rawKeyCheckMask = (type(MHW_AILearn_CheckKeysMask) == "function")
         and MHW_AILearn_CheckKeysMask or false
+    self.rawKeyEdgeMask = (type(MHW_AILearn_CheckKeysEdgeMask) == "function")
+        and MHW_AILearn_CheckKeysEdgeMask or false
     self.last_map = nil
     self.last_monsters = {}
     self.guard_log = {}     -- ptr..reason -> 上次打印时间
@@ -431,8 +433,19 @@ function Main:inLearningRange(mon, dist)
         gates = {}
         self.observe_gates = gates
     end
-    return SkillUtil.rangeGate(gates, mon.ptr, mon.mon_id, d, maxD,
-        self._obsRestoreDist or 2000)
+    -- 内联 SkillUtil.rangeGate（每帧每怪热路径）：省一层函数调用与参数类型判断
+    local gate = gates[mon.ptr]
+    if not gate or gate.mon_id ~= mon.mon_id then
+        gate = { mon_id = mon.mon_id, active = true }
+        gates[mon.ptr] = gate
+    end
+    local restoreD = self._obsRestoreDist or 2000
+    if gate.active then
+        if maxD and d > maxD then gate.active = false end
+    elseif d < restoreD then
+        gate.active = true
+    end
+    return gate.active == true
 end
 
 function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
@@ -1620,7 +1633,10 @@ function Main:hotkeys(now)
     if now - (self.last_key or 0) < 0.7 then return end
     -- 批量读取 5 个热键（一次 C++ 调用；无批量接口时回退逐个 edge）
     local eInsert, eDelete, eHome, eF5, eF12
-    if self.rawKeyCheckMask then
+    if self.rawKeyEdgeMask then
+        -- C++ 批量按下沿（一次调用替代 5 次 Lua keyEdge 方法调用）
+        eInsert, eDelete, eHome, eF5, eF12 = self.rawKeyEdgeMask(45, 46, 36, 116, 123)
+    elseif self.rawKeyCheckMask then
         local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
         eInsert = self:keyEdge(1, ins)
         eDelete = self:keyEdge(2, del)

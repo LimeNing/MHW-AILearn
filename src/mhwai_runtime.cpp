@@ -500,6 +500,24 @@ int lua_keys_mask(lua_State* L) {
     return n;
 }
 
+// 热键按下沿批量：一次 C++ 调用返回 5 个键的按下沿（当前按下且上次未按下），
+// 内部维护上次状态，替代 Lua 每轮 5 次 keyEdge 方法调用。
+int lua_keys_edge_mask(lua_State* L) {
+    static unsigned int lastMask = 0;
+    const int n = lua_gettop(L);
+    unsigned int cur = 0;
+    for (int i = 1; i <= n && i <= 8; ++i) {
+        const int key = static_cast<int>(lua_tointeger(L, i));
+        if (CheckKeyPressedShared(key)) cur |= (1u << (i - 1));
+    }
+    for (int i = 1; i <= n && i <= 8; ++i) {
+        const unsigned int bit = 1u << (i - 1);
+        lua_pushboolean(L, (cur & bit) && !(lastMask & bit));
+    }
+    lastMask = cur;
+    return n;
+}
+
 int lua_xkey_is_pressed(lua_State* L) {
     const int key = static_cast<int>(lua_tointeger(L, -1));
     lua_pushboolean(L, XboxPad::KeyIdHandle(key));
@@ -577,6 +595,7 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_setGlobalVariable_int", lua_global_int_set);
     lua_register(L, "MHW_AILearn_CheckKeyIsPressed", lua_key_is_pressed);
     lua_register(L, "MHW_AILearn_CheckKeysMask", lua_keys_mask);
+    lua_register(L, "MHW_AILearn_CheckKeysEdgeMask", lua_keys_edge_mask);
     lua_register(L, "MHW_AILearn_XCheckKeyIsPressed", lua_xkey_is_pressed);
     lua_register(L, "MHW_AILearn_GetAllMonster", script_get_all_monsters);
     lua_register(L, "MHW_AILearn_GetMonsterHookStats", script_get_monster_hook_stats);
