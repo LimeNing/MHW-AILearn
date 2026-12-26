@@ -112,7 +112,7 @@ Config.micro_trigger_progress = 0.98 -- 动作进度达到该比例且接近尾�
 Config.micro_trigger_time = 1.5      -- 完全读不到动作帧时的兜底时长（秒）
 Config.micro_trigger_remaining_frames = 2 -- 剩余帧数不超过该值才允许拦截
 Config.micro_trigger_remaining_ratio = 0 -- 剩余帧占比不超过该值才允许拦截（兼容不同帧长）
-Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变化的时长（秒，避免动作值太快的招切换瞬间读不到）
+Config.micro_read_delay = 2.3         -- 接管写入 B 后延迟读取动作变化的时长（秒，≈单招代理冷却；避免动作值太快的招切换瞬间读不到）
 Config.micro_heal_hold = 2.0           -- 检测到玩家回血后保持“回血中”状态的秒数（用于优先按最近回血玩家距离池选招）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
@@ -128,12 +128,25 @@ Config.micro_a_ratio_threshold = 0.5 -- 伤害动作 / (伤害动作+待机动�
 Config.micro_a_unknown_allow = false -- 样本不足（a_damage+a_idle < micro_a_min_samples）时不允许探索代理
 Config.micro_a_damage_step = 4       -- A 直接命中一次增加的伤害动作权重（待机仍 +1，避免空招过多压占比）
 Config.micro_a_idle_step = 1         -- A 自然出招未命中一次增加的待机动作权重
-Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
-Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
-Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
+Config.micro_a_damage_cap = 51       -- A 攻击（伤害动作）权重上限（0-51）
+Config.micro_a_idle_cap = 50         -- A 待机动作权重上限（0-50）
+-- A 方向权重（仅前/后两个方向）：仿攻击/待机两个权重计数；前方 20-160°，后方 210-310°
+Config.micro_a_dir_weight_gate = true -- 方向权重门：当前玩家方向（前/后）对应方向权重占比达标才允许代理
+Config.micro_a_dir_min_samples = 5    -- 方向明确样本（前方+后方）达到该值才判定方向权重门
+Config.micro_a_dir_ratio_threshold = 0.5 -- 当前方向权重 / (前方+后方) >= 该值才允许代理
+Config.micro_a_dir_unknown_allow = false -- 方向样本不足时是否允许代理（同攻击/待机未知门）
+Config.micro_a_dir_step = 1           -- 每个 A 在玩家对应方向出招一次，对应方向权重增加量
+Config.micro_a_front_cap = 50         -- 前方权重上限（0-50）
+Config.micro_a_back_cap = 51          -- 后方权重上限（0-51）
+Config.micro_a_dir_weight_bonus = 0.15 -- 方向权重对代理概率的模糊加权强度（±）
+Config.micro_a_aoe_distance = 1000    -- 范围技能额外出招权重生效距离上限（0-1000）
+Config.micro_a_aoe_weight_bonus = 0.15 -- 玩家不在前/后方位且近距离时，范围技能出招概率加成
+Config.micro_learn_window = 2.6      -- 写入 B 后的学习窗口/超时结算（秒；须大于 micro_read_delay，给延迟读取留余量）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.6     -- B 高伤后复读初始概率（每复读一次递减）
-Config.micro_repeat_chance_step = 0.2 -- 每复读一次概率递减量（递减到 0 即停止，不再限制复读次数）
+Config.micro_repeat_chance_high = 0.30      -- 高血量阶段（benevolent/wounded）B 高伤后复读初始概率
+Config.micro_repeat_chance_step_high = 0.10 -- 高血量阶段每复读一次概率递减量
+Config.micro_repeat_chance_low = 0.45       -- 低血量阶段（low_hp/critical）B 高伤后复读初始概率
+Config.micro_repeat_chance_step_low = 0.15  -- 低血量阶段每复读一次概率递减量
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 -- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
 -- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
@@ -175,17 +188,19 @@ Config.micro_exploration_min = 0.22   -- 所有阶段探索率的硬下限（含
 Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
-Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
-Config.micro_kind_cross_weight = 0.6  -- 恶意阶段选取善良命中招式的模糊边界权重（类似距离池相邻软优先）
+Config.micro_kind_weight = 1.0        -- 本阶段标签招式（善良/恶意）的出招优先加成
+Config.micro_kind_cross_weight = 0.6  -- 恶意阶段给善良标签招式的模糊加权
+Config.micro_kind_evil_cross_weight = 0.3 -- 善良阶段给恶意标签招式的模糊加权
 -- 灼烧/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
 -- 该权重仅记录，不参与出招评分
 Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
 Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
 Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
 Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：灼烧标签技能最终出招概率绝对 +0.05（不影响评分权重）
-Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
-Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
-Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
+Config.micro_kind_good_step = 2       -- 命中但无直接伤害：善良竞速权重 +2
+Config.micro_kind_evil_step = 1       -- 造成直接伤害：恶意竞速权重 +1
+Config.micro_kind_good_cap = 51       -- 善良竞速权重封顶（先到者标记为善良招式）
+Config.micro_kind_evil_cap = 50       -- 恶意竞速权重封顶（先到者标记为恶意招式）
 -- 善良阶段“多元化善良评分”（仅 benevolent / orientation<0 生效，作为独立正向加分）
 Config.micro_kind_zero_hp_weight = 1.0    -- 零掉血窗口率（samples-hits）权重
 Config.micro_kind_low_damage_weight = 0.6 -- 低伤害率（平均伤害越低越善良）权重
@@ -219,7 +234,7 @@ Config.micro_damage_react_mult = 1.2       -- 玩家处于受击/硬直时伤害
 Config.flying_trace_max_distance = 7000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
 Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~7000 仍不学习
 Config.flying_observe_interval = 0.2       -- 白名单定时观察间隔（秒；0.2 接近旧离线整文件采样密度，不写盘）
-Config.flying_trace_every_n_frames = 3     -- 高度状态追踪每 N 帧运行一次（1=每帧；越大越省，20Hz@60fps）
+Config.flying_trace_every_n_frames = 5     -- 高度状态追踪每 N 帧运行一次（1=每帧；越大越省，12Hz@60fps）
 
 -- 飞行白名单在线推演（只统计/保存白名单，不改学习/选招）
 -- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~201) 忽略
@@ -227,10 +242,11 @@ Config.flying_whitelist_enabled = true
 Config.flying_whitelist_air_dy = 201
 Config.flying_whitelist_ground_dy = 100
 Config.flying_whitelist_air_step = 1       -- dy>=air_dy 时飞行权重 +step
-Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~201) 忽略
-Config.flying_whitelist_max_weight = 100   -- 权重封顶；weight>0 在飞行白名单/飞行技能池，降到 0 即移除
-Config.flying_whitelist_air_ratio = 0.5    -- 明确样本中飞行占比 >= 该值才进入白名单（权重+比例双条件）
-Config.flying_whitelist_min_samples = 5    -- 明确样本（air+ground）至少达到该值才进入白名单
+Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时地面权重 +step；中间 (100~201) 忽略
+Config.flying_whitelist_air_cap = 51       -- 飞行权重上限（0-51）
+Config.flying_whitelist_ground_cap = 50    -- 地面权重上限（0-50）
+Config.flying_whitelist_air_ratio = 0.5    -- 飞行权重 / (飞行权重+地面权重) >= 该值才进入白名单
+Config.flying_whitelist_min_samples = 5    -- 明确样本（飞行权重+地面权重）至少达到该值才进入白名单
 Config.flying_whitelist_print_interval = 30 -- 白名单变更加总打印间隔（秒，0 关闭）
 -- Config.flying_whitelist_dir = "data/flying_whitelist" -- 可选；默认 <data_dir>/flying_whitelist
 
@@ -242,7 +258,8 @@ Config.transition_min_action_time = 0.2    -- A 动作持续达到该时长才�
 -- 多人：连招与单招学习都统计全队伍受击（队友受击也计伤害/命中）；
 -- 关闭或读不到队伍时回退本地玩家掉血
 Config.party_hp_enabled = true
-Config.party_every_n_frames = 2      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
+Config.party_every_n_frames = 3      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
+Config.hotkey_every_n_frames = 4     -- 热键批量轮询每 N 帧一次（降频省开销；越大延迟越高）
 
 -- 阶段化档案：>70% benevolent（善意，direction=-1）；<=70% 沿用三阶段恶意：
 -- 55%~70% wounded，25%~55% low_hp，<=25% critical
@@ -305,6 +322,71 @@ Config.micro_phase_profile = {
 -- 阶段 B.2：只读寄存器探测（默认关闭，不改权重、不学习）
 -- =============================================================================
 Config.register_probe_enabled = false -- 是否启用只读寄存器探测（需要插桩 THK）
+Config.perf_log_enabled = false       -- 实机性能计时开关（默认关闭；需要测性能时再手动开启，关闭时无 PerfNow/分段开销）
+Config.perf_log_interval = 600        -- 性能计时输出间隔（帧）
+Config.flying_alt_gate_high = 1000    -- 玩家与怪物高度差(y差) > 1000：关闭该怪学习/代理门（含非飞行招式）
+Config.flying_alt_gate_low = -800     -- 高度差 < -800：关闭门
+Config.flying_alt_gate_open_low = -100 -- 解除门：高度差回到 [-100, 100]
+Config.flying_alt_gate_open_high = 100
+-- 飞行白名单学习怪物白名单（用户已审核，2026-12-26）：只有下列怪物进行飞行白名单学习/灰区判定
+Config.flying_monster_whitelist = {
+    ["em001"] = true, -- 火龙 Rathalos
+    ["em009"] = true, -- 雌火龙 Rathian
+    ["em010"] = true, -- 樱火龙 Pink Rathian
+    ["em011"] = true, -- 苍火龙 Azure Rathalos
+    ["em016"] = true, -- 钢龙 Kushala Daora
+    ["em017"] = true, -- 炎妃龙 Lunastra
+    ["em018"] = true, -- 炎王龙 Teostra
+    ["em026"] = true, -- 冥灯龙 Xeno'jiiva
+    ["em031"] = true, -- 浮空龙 Paolumu
+    ["em032"] = true, -- 风漂龙 Legiana
+    ["em039"] = true, -- 爆鳞龙 Bazelgeuse
+    ["em072"] = true, -- 浮眠龙 Nightshade Paolumu
+    ["em073"] = true, -- 霜翼风漂龙 Shrieking Legiana
+    ["em076"] = true, -- 红莲爆鳞龙 Seething Bazelgeuse
+    ["em079"] = true, -- 冰呪龙 Velkhana
+    ["em080"] = true, -- 溟波龙 Namielle
+    ["em087"] = true, -- 煌黑龙 Alatreon（in-game id 87；解包 em050_00）
+    ["em088"] = true, -- 金火龙 Gold Rathian
+    ["em089"] = true, -- 银火龙 Silver Rathalos
+    ["em090"] = true, -- 黑狼鸟 Yian Garuga
+    ["em097"] = true, -- 冥赤龙 Safi'jiiva
+    ["em099"] = true, -- 战痕黑狼鸟 Scarred Yian Garuga
+    ["em101"] = true, -- 黑龙 Fatalis
+}
+-- 非战斗 Boss/小怪/环境物白名单（Monsters(zako)）：不加载钩子数据、不参与 AI（C++ 同名单同步过滤）
+Config.non_combat_monster_whitelist = {
+    ["em002"] = true, -- 草食龙
+    ["em003"] = true, -- 贼龙
+    ["em005"] = true, -- 香菇猪
+    ["em006"] = true, -- 咬鱼
+    ["em008"] = true, -- 冠突龙♂
+    ["em040"] = true, -- 甲壳草食龙
+    ["em041"] = true, -- 精灵鹿M
+    ["em042"] = true, -- 精灵鹿F
+    ["em043"] = true, -- 巨甲虫
+    ["em044"] = true, -- 巨峰
+    ["em045"] = true, -- 行翼龙
+    ["em046"] = true, -- 冠突龙♀
+    ["em047"] = true, -- 芳翼龙
+    ["em048"] = true, -- 猫蜥龙
+    ["em049"] = true, -- 酸翼龙
+    ["em050"] = true, -- 痹贼龙
+    ["em052"] = true, -- 突击龙
+    ["em053"] = true, -- 响翼龙
+    ["em054"] = true, -- 散热器官1
+    ["em055"] = true, -- 副散热器官2
+    ["em056"] = true, -- 奇面族
+    ["em057"] = true, -- 小木桶
+    ["em058"] = true, -- 大木桶
+    ["em059"] = true, -- 木桩
+    ["em082"] = true, -- 波波
+    ["em083"] = true, -- 雪鹿
+    ["em084"] = true, -- 冰豺狼
+    ["em085"] = true, -- 冬翼龙
+    ["em086"] = true, -- 兽缠族
+    ["em098"] = true, -- 训练小车
+}
 Config.register_manifest = "data/register_manifest.lua" -- 寄存器事件清单路径
 Config.register_slots = { 14, 15, 16, 17, 18, 19 } -- 6 个物理寄存器槽位（表码3+选项2+计数器）
 

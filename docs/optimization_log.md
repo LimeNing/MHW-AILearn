@@ -234,6 +234,252 @@
 - 诚实说明：本轮为逐项削减每帧常数开销与临时分配，实际整体帧耗时预期为小幅下降，**不能声称 500 倍**；真实帧耗时仍待在游戏内用计时统计观察后再做下一轮针对性优化。
 - 备注：本地三处同步；已提交并发布 GitHub Release v6.3.11（附件 `MHW-AILearn-v6.3.11.zip`）。
 
+## v6.3.12（2026-12-26）
+
+### 行为与界面调整（4 项）
+- **F12 迭代模式提示**（`scripts/ai/main.lua`、`scripts/ai/log_en.lua`）：`fixed`（迭代出招）模式下按 F12 不再切换连招/单招，日志输出“当前模式状态：%s；迭代模式下请先按 Home 关闭代理，再进行切换模式”（含英文翻译）；原生学习模式下 F12 仍正常切换。
+- **据点/营地 4 张地图全功能静默**（`scripts/ai/main.lua`、`scripts/ai/adapter.lua`）：`config.town_maps`（301/302/305/306）内 tick 完成地图检测后直接返回，除地图检测唤醒外不执行热键、采样、单招/连招、飞行追踪、寄存器探测与任何学习/代理，也不输出日志；进入静默时仅做内存清理（关闭学习、清空延迟开关与运行缓存、重置 micro/executor/flying_trace、记录 last_map），不写盘；静默中每 6 帧强制刷新地图 ID，离开据点地图后唤醒并走原有非营地换图自动化流程；普通地图每 30 帧强制刷新一次地图以便及时检测进入据点。`Adapter:mapId(force)` 新增强制刷新参数。
+- **单招代理 0.8s → 1.2s**（`scripts/ai/config.lua`、`scripts/ai/micro_executor.lua`）：`micro_read_delay` 0.8 → 1.2 秒（接管写入 B 后延迟读取动作变化的时长，即单招代理的读取冷却），两处默认回退同步为 1.2。
+- **复读概率按血量阶段分组**（`scripts/ai/config.lua`、`scripts/ai/micro_executor.lua`）：将原 `micro_repeat_chance=0.6 / step=0.2` 替换为 `micro_repeat_chance_high=0.30 / step_high=0.10`（高血前两档 benevolent/wounded，血量 >55%）与 `micro_repeat_chance_low=0.45 / step_low=0.15`（低血后两档 low_hp/critical，血量 <=55%）；`repeatOrRelease` 按 `phaseOf(mon)` 选择基础概率与每次递减量，概率降到 0 停止复读。
+
+### 检测结果
+- Lua 语法检查 23 脚本通过；离线自检 21/21 通过；临时模拟测试通过：配置值、复读概率（高血 rc=0/1/2 → 0.30/0.20/0.10；低血 rc=0/1/2 → 0.45/0.30/0.15；rc=3 不触发）、营地静默进入/刷新/离开唤醒、F12 fixed 拦截提示与 learning 正常切换。
+- 重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步；按用户要求暂不提交 Git/Release。
+
+## v6.3.13（2026-12-26）
+
+### A 招式方向权重（前/后两个方向，仿攻击/待机权重）
+- 方向分区（`scripts/ai/adapter.lua` `directionOf`）：前方 [20,160)、后方 [210,310)；其余区间保留为左右（仅日志显示，不参与方向权重）；20° 边界加浮点容差避免误判为左侧。
+- 配置（`scripts/ai/config.lua`）：`micro_a_front_cap=51`、`micro_a_back_cap=50`（前方 0-51 / 后方 0-50，默认 0）、`micro_a_dir_step=1`、`micro_a_dir_weight_gate=true`、`micro_a_dir_min_samples=5`、`micro_a_dir_ratio_threshold=0.5`、`micro_a_dir_unknown_allow=false`、`micro_a_dir_weight_bonus=0.15`。
+- 存储与逻辑（`scripts/ai/micro_pool.lua`）：每个 A 新增 `a_front`/`a_back` 两个权重计数（仿 `a_damage`/`a_idle`）；`Pool:load` 初始化并裁剪超限值；新增 `aDirCounts`、`addADirWeight`、`aDirAllowed`、`aDirBias`；伤害数据异常重判时同步清零方向权重。
+- 累计：`Main:recordObservedState`（观察段 A→B 结算，按段内玩家方向 `s.ctx.direction`）与 `Micro:trackTransition`（fixed 模式 A 切换时按当前方向）给对应方向权重 +1；只累计前/后，左右与无方向不累计。
+- 使用（`scripts/ai/micro_executor.lua`）：`Micro:update` 与 `Micro:bridge` 在攻击/待机白名单门后增加方向权重门（当前玩家前/后方向对应权重占比达标才允许代理，样本不足按 `micro_a_dir_unknown_allow=false` 保守处理，左右/无方向放行）；`Micro:update` 的代理随机概率按 `aDirBias * micro_a_dir_weight_bonus` 做模糊出招加权（clamp 0..1）；新增跳过诊断日志与英文翻译（`scripts/ai/log_en.lua`）。
+- 说明：攻击/待机权重逻辑保持原样（未改为单值）；旧 `entry.dir_weights` 记录保留。
+- 检测：Lua 语法检查通过；离线自检 21/21；临时测试通过（配置值、方向权重默认 0/0、左右不累计、前/后上限 51/50 与重载裁剪、样本不足/方向比例门控、偏置 ±1/0、角度边界 20/160/210/310°）。重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git（按用户要求）。
+
+## v6.3.14（2026-12-26）
+
+### 51/50 成对权重概念统一（按用户确认的归属）
+- 方向权重（`scripts/ai/config.lua`、`scripts/ai/micro_pool.lua`）：改为 **后方 51 / 前方 50**（`micro_a_back_cap=51`、`micro_a_front_cap=50`）；保持既有方向权重门 + `aDirBias` 软加权（门控+软加权，现状）。
+- A 攻击/待机权重：**攻击 51 / 待机 50**（`micro_a_damage_cap=51`、`micro_a_idle_cap=50`）；不加模糊边界，白名单门原逻辑不变；步长保持（攻击 +4、待机 +1）。
+- 飞行白名单（`scripts/ai/flying_whitelist.lua`）：由“单值 0~100 权重 + air/ground 样本比例”改为成对权重 **飞行 0–51 / 地面 0–50**（`flying_whitelist_air_cap=51`、`flying_whitelist_ground_cap=50`，移除 `flying_whitelist_max_weight`）；每次空中/地面判定给对应权重 +step；门控：飞行权重>0、样本（飞行+地面权重）>=min_samples、飞行占比>=air_ratio，无模糊边界；旧存档（air/ground 计数或单值 weight）自动迁移并裁剪到 51/50；重载参数时也裁剪超限值；保存/日志/英文翻译同步更新（`air_weight`/`ground_weight`）。
+- 善良权重 `kind_weight`：保持标签用途（0–51 单值，善良阶段参考权重，恶意阶段作为模糊边界但以当前阶段代理为主），不改为 51/50 成对。
+- 过渡动作池 hits/no_hits：不改。
+
+### 代码去重（WeightPair 统一工具）
+- 新增 `scripts/ai/weight_pair.lua`：统一封装成对权重的读取、累加封顶（bump）、整表裁剪（clampAll）、比例门控（allowed）与模糊偏置（bias）。
+- `scripts/ai/micro_pool.lua`：攻击/待机与方向前/后四张权重表统一由 `PAIR_FIELD_CAPS` + `WeightPair` 初始化、裁剪、累加、门控；删除重复的 `addADamage/addAIdle/addADirWeight` 累加与 `aAllowed/aDirAllowed` 比例计算代码；`noteHitDamage` 清零四个权重改为循环。
+- `scripts/ai/flying_whitelist.lua`：飞行/地面权重迁移/裁剪/累加/比例门控改用 `WeightPair`（`get`/`clamp`/`bump`/`allowed`）。
+- `scripts/ai/micro_executor.lua`：新增 `Micro:noteADirWeight(mon, a_fsm, direction, pool)` 统一方向权重累计（替代 trackTransition/bridge 两处重复的选池+累计）；新增 `Micro:checkAGates(pool, mon_id, a_fsm, direction)` 统一攻击/待机门 + 方向门检查（替代 update/bridge 两处重复门控）；update 日志按失败门类型分别输出。
+- `build/_sync_local.py`：同步清单补充 `scripts/ai/weight_pair.lua`。
+- 检测：重构后行为不变；全量 Lua 语法检查通过；离线自检 21/21；专项回归测试通过（WeightPair 基础、配置上限、Pool 成对权重/门控/偏置、飞行白名单 51/50 上限/比例门/日志参数/旧档迁移、Micro 门控与方向累计）；重新生成内嵌脚本（27 个脚本）并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.15（2026-12-26）
+
+### 代码去重与结构优化（第 3 轮，行为不变）
+- `scripts/ai/main.lua`：`partyLossForMicro` / `partyLossForSample` 合并为公共 `Main:partyLossTake(accField, directField, resetAll)`，两个消费者保留为薄封装（采样非 tick 帧仍清零四个累计字段）；`recordObservedState` 的方向权重累计改走 `self.micro:addDirWeight(...)`。
+- `scripts/ai/micro_executor.lua`：新增 `Micro:poolForMon(mon)` 统一 `pickPool(flyingNow, distanceOf)` 选池口径（替换 trackTransition/settleTransition 两处重复及 noteADirWeight 内重复）；方向权重累计拆分为 `Micro:addDirWeight(pool, mon, a_fsm, direction)`（核心）与 `Micro:noteADirWeight(...)`（选池封装），`Main` 与 `Micro` 共用核心。
+- `scripts/ai/skill_util.lua`：`isForbidden` / `isForbiddenTHK` / `isBlockedB` 共用内部 `forbiddenIn(config, fsm, field)`，删除重复的禁招判断。
+- `scripts/ai/flying_whitelist.lua`：`airCap` / `groundCap` 共用 `_capOf(configKey, default)`。
+- `scripts/ai/micro_pool.lua`：新增 `Pool:_ensureEntry(data, mon_id, a_fsm, b_fsm, dist)` 统一条目创建/复用（observe 与 addKindWeight 共用），删除两处重复的条目初始化字面量；`addKindWeight` 权重增减改用 `WeightPair.bump`（范围 0..51 不变）。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时回归测试通过（SkillUtil 禁招、partyLossTake 两消费者各分支与清零语义、Micro 池选择/方向累计、FlyingWhitelist cap 回退、Pool _ensureEntry 复用与 addKindWeight ±/上限/下限）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.16（2026-12-26）
+
+### 权重封顶后各自独立解除对应门控与模糊边界
+- 确认攻击/待机权重已为 51/50（v6.3.14）；本次新增“封顶解除”逻辑：两组权重**各自独立**解除对应门控，不要求两组同时封顶。
+  - 攻击/待机权重：攻击 51 与待机 50 **都达到上限** → 解除攻击/待机门控（攻击/待机无模糊边界）。
+  - 方向权重：前方 50 与后方 51 **都达到上限** → 解除方向门控与方向模糊边界（此时大概率原地范围技能）。
+- `scripts/ai/weight_pair.lua`：新增 `capped(value, cap)`、`bothCapped(a, b, capA, capB)`（两侧都达到各自上限才视为该组封顶）。
+- `scripts/ai/micro_pool.lua`：新增 `Pool:aAttackCapped(mon_id, a_fsm)`（攻51+待50）与 `Pool:aDirCapped(mon_id, a_fsm)`（前50+后51）。
+- `scripts/ai/micro_executor.lua`：`Micro:checkAGates` 分别判定两组封顶并只跳过对应门控，返回 `ok, failGate, dirReleased`；`Micro:update` 仅在 `dirReleased` 为真时取消 `aDirBias * micro_a_dir_weight_bonus` 方向模糊加权；`Micro:bridge` 共用 `checkAGates` 同步生效。
+- 同版本补充去重：`Pool:aCappedGates` 一次读取两组封顶状态（配置与默认值统一取自 `PAIR_FIELD_CAPS` 索引表），`aAttackCapped`/`aDirCapped` 保留为薄封装，`Micro:checkAGates` 只读取一次封顶状态。
+- 检测：全量语法检查通过；离线自检 21/21；临时测试通过（bothCapped 两侧都满/仅一侧满、aAttackCapped 仅攻击满不解除/攻51+待50解除、aDirCapped 仅后满不解除/前50+后51解除/仅前满不解除、两组互不影响、checkAGates 各组合与配置关闭分支、aCappedGates 一次读取与薄封装一致性）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.17（2026-12-26）
+
+### 深度优化（每帧热路径 + 结构去重）
+- `scripts/ai/core.lua`：`Clock:tick` 内联时间刷新（去掉 `_refreshNow` 单独方法调用），每帧仍只计算一次时间戳。
+- `scripts/ai/main.lua`：
+  - `hotConfig()` 在 `doBoot`/`reloadConfig` 末尾预构建，`tick` 直接读 `self._hot`，省每帧一次方法调用。
+  - `townSilentTick` 非刷新帧直接读缓存 `adapter.map_id`，不再每帧调用 `adapter:mapId()`（每 30 帧仍强制刷新；静默中每 6 帧强制刷新不变）。
+  - 新增 `Main:readFrameMonsters(snaps, needProgress, dst)`：统一 `microFrame`/`executorFrame` 的怪物读取循环并同时选出最近存活 target，删除两处重复循环与第二次 target 遍历，复用数组截断逻辑保持不变。
+- 同版本前序去重：`Pool:aCappedGates` 一次读取两组封顶状态（配置与默认值统一取自 `PAIR_FIELD_CAPS` 索引表，`aAttackCapped`/`aDirCapped` 为薄封装，`Micro:checkAGates` 只读取一次）；`WeightPair.bothCapped`；此前各轮 `WeightPair`、`checkAGates`、`noteADirWeight`、`partyLossTake`、`poolForMon`、`forbiddenIn`、`_ensureEntry` 等统一工具保持生效。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时回归测试通过（`Clock:tick` 返回值/单调/now 缓存；`readFrameMonsters` 透传进度参数、跳过空 mon_id/nil、数组截断、最近存活 target、全 dead 回退 dst[1]、n=0；`townSilentTick` 非刷新帧不调 mapId、30 帧强制刷新并进入静默、静默中非 6 帧不读地图；`aCappedGates` 双满/单组满与 `checkAGates` 独立解除）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.18（2026-12-26）
+
+### 范围技能加权 + 善良/恶意竞速标签
+- **范围技能**：方向权重前方 50/后方 51 都封顶（解除前后门）的招式视为范围技能。`scripts/ai/micro_executor.lua` 新增 `Micro:rangeSkillBonus(mon, context, dirReleased)`：玩家不在前/后方位（左右或未知方向）且距离 ≤ `micro_a_aoe_distance`（默认 1000）时，代理概率额外 + `micro_a_aoe_weight_bonus`（默认 0.15），补足左右方位代理空缺；前后方向正常可代理、不额外加成。配置新增 `micro_a_aoe_distance=1000`、`micro_a_aoe_weight_bonus=0.15`。
+- **善良/恶意竞速（A 招式级）**：`data.a_good`（善良权重，命中但无直接伤害 +2/次，上限 51）、`data.a_evil`（恶意权重，造成直接伤害 +1/次，上限 50）；先封顶者决定该 A 的正式标签 `a_kind_tag`（`good` 善良招式 / `evil` 恶意招式），同步到该 A 下所有 A→B 条目（`kind_tag`/`kind_good`/`kind_evil`），新建条目自动继承；标签获得后不再累加，并退出门控（攻击/待机门与方向门均放行；方向模糊边界仍按方向封顶判定）。配置替换：`micro_kind_hit_step`/`micro_kind_damage_step`/`micro_kind_weight_cap` → `micro_kind_good_step=2`/`micro_kind_evil_step=1`/`micro_kind_good_cap=51`/`micro_kind_evil_cap=50`；`DECAY_FIELDS` 移除 `kind_weight`（竞速权重不衰减）。
+- **未封顶临时标签**：尚未获得正式标签时，按当前 `kind_good`/`kind_evil` 权重比例（高者倾向、强度 = 高者/(两者之和)）作为临时标签参与阶段评分；封顶后强度固定为 1。仍按 51/50 的竞速权重正常区分善良/恶意招式，临时标签不解除门控。
+- **阶段选招**：善良阶段优先善良标签（+`micro_kind_weight`=1.0），恶意标签模糊加权 +`micro_kind_evil_cross_weight`=0.3；恶意阶段优先恶意标签（+1.0），善良标签模糊加权 +`micro_kind_cross_weight`=0.6；临时标签按上述强度缩放。评分中移除旧连续 kind 项与 `micro_damage_kind_penalty` 的 kind 惩罚，善良阶段 missRate 与零伤率同口径。
+- **日志**：善良/恶意权重累加与竞速封顶日志（含当前权重与标签），`log_en.lua` 同步英文映射。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（配置、善良先到 51 标 good、恶意先到 50 标 evil、标签同步/新条目继承/标签后不再累加、临时标签权重与不解除门控、标签退出门控、标签+方向双封顶 dirReleased、范围加成各方位与 0/1000/1001 边界、阶段选招分布 goodInGood=0.718 evilInEvil=0.613 goodTempInGood=0.666 evilTempInEvil=0.642）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.19（2026-12-26）
+
+### 深度优化（避免无效写盘 + 热重载裁剪 + 队伍读取）
+- `scripts/ai/micro_pool.lua`：
+  - `Pool:addKindWeight` 竞速锁定（已有正式标签）后直接短路返回：不再累加、同步条目、标记 `dirty`/`version`、打印日志，避免标签招式后续每次命中/伤害事件产生无效写盘与遍历。
+  - 新增 `KIND_CAP_FIELDS`（`a_good` 上限 `micro_kind_good_cap=51`、`a_evil` 上限 `micro_kind_evil_cap=50`）与统一 `clampWeightFields(pool, data, specs)`；`Pool:load` 与 `Pool:setConfig` 共用，删除 load 中重复循环。
+  - 增强配置热重载 F9：`Pool:setConfig` 按新上限重新裁剪已缓存数据的成对权重与善良/恶意竞速权重（有变化则置 `dirty`），无需重建缓存。
+- `scripts/ai/adapter.lua`：
+  - 新增 `Adapter:_partyBase(tick)`：队伍基址每 30 次调用刷新一次（与槽位刷新同节拍），无效时仍每次重读以尽快发现队伍；`Adapter:partyLoss` 复用 tick 计算（去除重复自增），每帧省去 `readPtr64(PARTY_BASE)` 的 2 次内存读。
+  - 修正过时注释（“每 2 帧调用” → 复用临时表）。
+- `scripts/ai/micro_executor.lua`：更新竞速权重函数注释。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（竞速锁定后 `version`/`dirty` 不变、权重不变、日志不增；竞速进行中仍标 `dirty`；`setConfig` 裁剪 `a_damage` 51→10、`a_good` 20→10 且 `dirty`；新加载数据同样按新上限裁剪；`_partyBase` 缓存命中返回缓存、无内存接口安全降级）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.20（2026-12-26）
+
+### 全代码优化第一阶段（C++ 快照热路径 + 距离下沉）
+- `engine/src/lua/lua_fast.h`：
+  - `System_Fast_GetFrameSnapshot` 的快照缓存改为 lightuserdata 键 + 数组下标访问（`PushRegistryPointerTable` / `GetArrayTable`，`rawgeti/rawseti`），替代每帧 5 次注册表/子表字符串查找；`data.player` 与 `data.monsters` 字段保持原接口不变。
+  - `MonsterSnapshot` / `MonsterSnapshotWritten` 新增 `distance`：`GetFrameSnapshot` 内按同帧玩家坐标用 `std::sqrt` 计算 2D 距离并增量写入怪快照表（`distance` 字段仅在变化时写）；Lua 每帧每怪的 `math.sqrt` 与坐标差计算下沉到 C++。
+  - 新增 `PerfNow`（`QueryPerformanceCounter` 秒级高精度计时）并注册，为实机每帧/分段性能采样提供计时支点。
+- `scripts/ai/adapter.lua`：`readMonsterFrame` 快照路径直接使用 `mon.distance`（C++ 已算），仅当缺失/为 0 时回退 Lua 计算；`px/pz` 取用移到回退与慢路径（每帧每怪省去 `fast_frame_px/pz` 读取与 `math.sqrt`）；慢路径逻辑不变。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时距离测试通过（C++ distance 直用；distance=0 时回退 Lua 计算）；重新生成内嵌脚本并编译 DLL 成功。
+- 说明：500 倍目标需继续把每帧 Lua 状态机链路（`Micro:update`/`trackTransition` 等）整体下沉 C++ 或事件驱动，并在游戏内用 `PerfNow` 建立实测基线（当前无实机每帧耗时基线，不宣称倍数）。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.21（2026-12-26）
+
+### 全代码优化第二阶段（热键批量 C++ + 实机性能计时）
+- `src/mhwai_runtime.cpp`：
+  - 抽取共享热键读取 `CheckKeyPressedShared(key)`（`GetKeyState` + 前台窗口 30ms 缓存）。
+  - 新增 `lua_keys_mask` 并注册 `MHW_AILearn_CheckKeysMask`：一次 C++ 调用读取多个 VK，按参数顺序返回多个布尔；`Main:hotkeys` 每 2 帧由 5 次跨语言调用降为 1 次（平均每帧 2.5 → 0.5 次）。
+- `scripts/ai/main.lua`：
+  - 新增 `rawKeyCheckMask` 探测与 `Main:keyEdge` 批量上沿检测；`hotkeys` 批量读取，缺少批量接口时回退逐个 `edge`。
+  - `Main:tick` 拆为 `tickInner` + 可选计时包装；新增 `Main:perfRecord(dt)`：开启时累计每帧耗时，每 `perf_log_interval` 帧输出 `[性能]` 平均/峰值（µs）；`_perfEnabled` 由 `perf_log_enabled` + `PerfNow` 决定，默认关闭（关闭时不调用 `PerfNow`）。
+  - `doBoot` / `reloadConfig` 更新计时开关与间隔。
+- `scripts/ai/config.lua`：新增 `perf_log_enabled=false`、`perf_log_interval=600`。
+- `scripts/ai/log_en.lua`：新增 `[性能]` 英文映射。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（`keyEdge` 上沿/槽位独立；`perfRecord` 平均/峰值/日志参数/周期重置）；重新生成内嵌脚本并编译 DLL 成功。
+- 说明：性能统计默认关闭；需要实机基线时在 config 设 `perf_log_enabled=true`，日志会输出每帧平均/峰值 µs，作为后续每帧 Lua 状态机 C++ 化的量化对比依据。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.22（2026-12-26）
+
+### 实机性能基线：默认开启每帧计时
+- `scripts/ai/config.lua`：`perf_log_enabled` 默认由 `false` 改为 `true`；`Main:tick` 每帧计时，每 `perf_log_interval`（600 帧，约 10 秒@60fps）在日志输出一条 `[性能] 每帧平均 xx µs | 峰值 xx µs | 样本 600 帧`。
+- 如需关闭：把 `perf_log_enabled` 改回 `false`（关闭时不调用 `PerfNow`，仅多一层 `tickInner` 调用）。
+- 备注：本地三处同步；游戏若正在运行，需退出游戏覆盖新 DLL 后重启才生效。暂不提交 Git。
+
+## v6.3.23（2026-12-26）
+
+### 地形高度差门 + 飞行白名单怪物白名单门控
+- **高度差门**（按怪、滞回，指标 = `mon.y - player.y`）：
+  - `scripts/ai/flying_trace.lua`：新增 `FlyingTrace:updateAltGate(mon, player)` 与 `FlyingTrace:altGateOpen(mon)`；`update` 开头（先于距离门）更新高度差门。高度差 `> 1000` 或 `< -800` 关闭；关闭后仅当高度差回到 `[-100, 100]` 才解除；门状态切换在日志打印 `[飞行门] ...`。配置：`flying_alt_gate_high=1000`、`low=-800`、`open_low=-100`、`open_high=100`。
+  - 门关闭时：`FlyingTrace:record` 不写飞行白名单学习；`Main:isFlyingMonster` 直接返回 false（不判飞行）；`Micro:update` 入口清该怪观察/窗口并返回（不学习不代理，含非飞行招式）；`Micro:bridge` 返回 nil；`Main:sample` 跳过该怪学习（`miner:observe`/`observeCombos`）并丢弃未结算观察段；`Main:executorFrame` 调用 `executor:abort(mon.ptr, "altitude_gate", now)` 不再代理；`log_text.lua` 新增 `altitude_gate` 中英文原因。
+- **飞行白名单怪物白名单门控**：
+  - `scripts/ai/flying_whitelist.lua`：新增 `FlyingWhitelist:isMonsterAllowed(mon_id)`（支持完整 `mon_id` 如 `em001_00` 或种类前缀 `em001`）；`observe`/`isWhitelisted`/`getWhitelist`/`tick` 均加门控，不在列表的怪物不再学习飞行白名单、灰区不判定。
+  - `scripts/ai/config.lua`：新增 `flying_monster_whitelist = {}`（待用户审核飞行怪物名单后填入；当前为空 → 飞行白名单学习暂停，飞行判定仅按 dy 阈值）。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（高度差门各阈值/滞回/记录门控/未知怪默认开门；怪物白名单前缀与完整匹配、空表不学习；`Micro:update`/`Micro:bridge`/`Main:isFlyingMonster` 门控）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.24（2026-12-26）
+
+### 飞行怪物白名单写入（用户审核）
+- `scripts/ai/config.lua`：`flying_monster_whitelist` 按用户审核结果写入 23 项（mon_id 种类前缀 emNNN）：
+  - 火龙 em001、雌火龙 em009、樱火龙 em010、苍火龙 em011、钢龙 em016、炎妃龙 em017、炎王龙 em018、冥灯龙 em026、浮空龙 em031、风漂龙 em032、爆鳞龙 em039、煌黑龙 em050（用户提供 em050_00）、浮眠龙 em072、霜翼风漂龙 em073、红莲爆鳞龙 em076、冰呪龙 em079、溟波龙 em080、金火龙 em088、银火龙 em089、黑狼鸟 em090、冥赤龙 em097、战痕黑狼鸟 em099、黑龙 em101。
+  - 按用户审核移除（不列入）：毒妖鸟 em024、水妖鸟 em069、迅龙 em062、飞雷龙 em030、痹毒龙 em071、冰牙龙 em063、霜刃冰牙龙 em042（Em0042_5）——空中吐弹/简单飞扑类不列入飞行白名单。
+- 效果：仅白名单内怪物进行飞行白名单学习与灰区判定；其余怪物不学习飞行白名单。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（白名单 23 项计数、允许项/移除项、`em050_00` 允许、`observe` 对非白名单怪不学习）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.25（2026-12-26）
+
+### 煌黑龙/霜刃冰牙龙怪物 ID 修正与中文映射补齐
+- 回顾结论：项目日志 `mon_id = em{in-game id}_{sub}`（`adapter:monsterId` 读 `ptr+0x12280` / `0x12288`），与解包 EM 编号不同（见 `MHW-MonsterAI-Leviathon/README.md`：解包 `em100_00` 的 gameID 为 0=蛮颚龙）；poedb 怪物表确认：解包 `em050_00` = 煌黑龙但 in-game id = **87**；解包 `em042_05` = 霜刃冰牙龙但 in-game id = **100**；不存在“em 编号减 4”的固定规则。
+- 项目怪物表缺号 `em087`、`em100`（两个中文映射未校准）：
+  - `scripts/ai/monster_names.lua`：新增 `[87] = {"煌黑龙","Alatreon","em050_00"}`、`[100] = {"霜刃冰牙龙","Frostfang Barioth","em042_05"}`。
+  - `scripts/data/monster_id_map.csv`：新增 `em087,87,57,煌黑龙,Alatreon,em050_00,Monsters(boss)` 与 `em100,100,64,霜刃冰牙龙,Frostfang Barioth,em042_05,Monsters(boss)`。
+- 飞行怪物白名单修正：煌黑龙由 `em050` 改为 **`em087`**（in-game id 87）；霜刃冰牙龙 `em100` 按用户审核不列入飞行白名单；白名单仍 23 项。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（`em087_00`→煌黑龙/Alatreon、`em100_05`→霜刃冰牙龙/Frostfang Barioth、em042/em050 原映射不变；白名单 23 项、em087 允许、em050/em100 不允许且不学习）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.26（2026-12-26）
+
+### 性能计时修复（PerfNow 未注册 / 性能日志被打印开关拦截）
+- 原因：`PerfNow` 只注册在 `lua_fast.h` 的 `RegisterLuaFast`，运行时 `mhwai_runtime.cpp` 的注册列表未包含 → Lua 端 `type(PerfNow) ~= "function"`，`_perfEnabled = false`，游戏日志无 `[性能]` 行；且 `[性能]` 原用 `log:info`，受 `print_enabled` / `log_level` / 限流影响。
+- 修复：
+  - `src/mhwai_runtime.cpp`：注册 `PerfNow`（`lua_register(L, "PerfNow", System_Fast_PerfNow)`）。
+  - `scripts/ai/core.lua`：新增 `Log:perf(fmt, ...)`：不受 `print_enabled` / `log_level` / 限流影响，始终写入日志（保持中英双语映射）。
+  - `scripts/ai/main.lua`：新增 `Main:applyPerfConfig(cfg)`（启动/热重载共用），设置 `_perfEnabled` / `_perfInterval` 并用 `log:perf` 打印 `[性能] 每帧计时已启用，每 N 帧输出一次` 或 `[性能] 每帧计时未启用（PerfNow 不可用）`；`perfRecord` 改用 `log:perf`。
+  - `scripts/ai/log_en.lua`：新增两条性能诊断英文映射。
+- 日志检查：`nativePC/plugins/MHW-AILearn.log` 18:28 的启动段无 `[性能]` 行（对应未注册问题）；日志 14:36 的 `adapter:677 slotBase` 异常属于更早版本，当前 `partyLoss` 中 `local slotBase = base + PARTY_SLOT_OFFSET` 完整，v6.3.21+ 无该错误。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（`Log:perf` 绕过 print_enabled/log_level/限流并输出英文 `[Perf]`；`applyPerfConfig` 在无 `PerfNow` 时禁用并输出诊断）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.27（2026-12-26）
+
+### 非战斗 Boss 不加载钩子白名单 + 飞行门日志静默
+- 性能实测（用户截图，v6.3.26）：低负载平均 59.69 µs / 峰值 1050.40 µs；高负载平均 156.15 / 165.01 / 165.74 µs，峰值 857.20 / 1003.80 / 899.50 µs（各 600 帧样本）。
+- `scripts/ai/flying_trace.lua`：`updateAltGate` 删除门状态切换日志打印（门逻辑与状态更新保留）；移除不再使用的 `LogText` require。
+- **非战斗 Boss 白名单**（`Monsters(zako)` 30 项，不加载钩子数据、不参与 AI）：
+  - `src/mhwai_runtime.cpp`：新增 `IsNonCombatMonsterId(id)`；怪物构造钩子与动作兜底钩子对白名单 id 不写入 `g_monsters`（`GetAllMonster` 不返回 → Lua 不收集/追踪，飞行追踪/采样/代理/日志均不再处理）；钩子仍为函数级，回调内立即跳过。
+  - `scripts/ai/config.lua`：新增 `non_combat_monster_whitelist`（30 项 em 前缀）。
+  - `scripts/ai/adapter.lua`：新增 `Adapter:isNonCombatMonster(mon_id)`；`collect` 过滤白名单怪（C++ 过滤的 Lua 兜底）。
+  - 名单：em002/003/005/006/008、em040–em059 中的小怪/环境物、em082–em086、em098。
+- 下一步（按实测基线）：定位低负载约 60 µs 固定地板与约 1 ms 峰值来源（分段计时/GC/日志/采样/选招），继续把每帧 Lua 状态机（`Micro:update`/`trackTransition` 等）C++ 化。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（白名单 30 项与 30 个 id；`isNonCombatMonster` 行翼龙/草食龙/痹贼龙 true，火龙/煌黑/霜刃 false；飞行门状态切换不写日志）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.28（2026-12-26）
+
+### [性能] 日志落盘 + 每帧分段计时
+- 原因：`[性能]` 走 `Core.logBilingual` → `MHW_AILearn_LogBilingual` 仅显示在 F6 面板，不写 `MHW-AILearn.log`（文件里只有 `diag_log` 的启动/错误），导致离线读不到性能数值。
+- `src/mhwai_runtime.cpp`：新增 `script_diag_log` 并注册 `MHW_AILearn_DiagLog`（写 `core::diag_log`，文件日志）。
+- `scripts/ai/core.lua`：`Log:perf` 在输出面板的同时通过 `MHW_AILearn_DiagLog` 落盘（仅 `[性能]` 行写文件，低频，避免高频写盘）。
+- `scripts/ai/main.lua`：新增 `Main:perfSegment(name, tSeg)`；`tickInner` 分段计时：`town` / `hotkeys` / `trace` / `party` / `micro` / `probe` / `sample` / `stale`；`perfRecord` 每 600 帧在总行后追加 `[性能] 分段平均 µs：town=.. hotkeys=.. ...`，并把 `_perfSeg` 重置。
+- `scripts/ai/log_en.lua`：新增 `[性能] 分段平均 µs：%s` 英文映射。
+- 已知实测基线（截图，v6.3.26）：低负载平均 59.69 µs / 峰值 1050.40 µs；高负载平均 156.15 / 165.01 / 165.74 µs，峰值 857.20 / 1003.80 / 899.50 µs。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（`Log:perf` 落盘且面板输出；`perfSegment` 累计与返回；`perfRecord` 分段输出 `town=500.00` 与重置）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git；下次实机测试后 `.log` 中会出现 `[性能]` 与分段行，可直接读取分析。
+
+## v6.3.29（2026-12-26）
+
+### 方向权重按被命中玩家方向 + 性能优化（并默认关闭性能检测）
+- **方向权重（只记录被命中玩家方向；同一招前后都命中则都加）**：
+  - `scripts/ai/adapter.lua`：新增 `Adapter:hitDirsOf(mon, player)`：队伍受击者（`party_victims` 中 `direct>0`）按各自坐标相对怪物方向记录 front/back；无队伍样本时回退本地受伤玩家（`p_loss/direct_p_loss>0`）；left/right/未知不计；同一招前后都命中则 front、back 都为 true。
+  - `scripts/ai/micro_executor.lua`：`Micro:update` 的 B 窗口命中帧记录 `hit_dir_front/back`；`repeatOrRelease` 将命中方向写入 A（前/后各一次）并清空；新增 `flushTransitionDirs(mon, a_fsm, state)`（A 段结束写入，未命中不加）；`trackTransition` 移除“新 A 按当前玩家方向无条件累计”，改为段内命中记录 + fsm 切换 flush；`bridge` 移除无条件方向累计，改为对 A 段 flush；`startWindow` 重置 `hit_dir_*`。
+  - `scripts/ai/main.lua`：采样路径 `addObserveDamage(..., player)` 记录 `hit_dir_*`；`recordObservedState` 只在命中方向存在时写方向权重（前/后各一次），不再用 `s.ctx.direction`；`observeCombos` 换段时清空 `hit_dir_*`。
+- **性能优化（基于 v6.3.28 实测分段）**：
+  - 实测（`MHW-AILearn.log`）：高负载平均 51–69 µs，分段 micro≈18–26、party≈9–13、trace≈7–10、hotkeys≈5–9、town≈5 µs；低负载 10–12 µs；峰值偶发约 1 ms。
+  - `scripts/ai/config.lua`：`perf_log_enabled` 默认改为 **false**（按用户要求优化后关闭性能检测，关闭时无 PerfNow/分段/性能日志开销）；`hotkey_every_n_frames=4`（热键轮询 2→4 帧）；`party_every_n_frames=3`（2→3）；`flying_trace_every_n_frames=5`（3→5）。
+  - `scripts/ai/main.lua`：`hotConfig` 增加 `hotkeyEvery`；hotkeys 按 `hot.hotkeyEvery` 轮询并去掉硬编码 2 帧检查；据点/营地检测改为每 30 帧（静默中每 6 帧）才调用 `townSilentTick`，其余帧仅判断 `town_silent`（省每帧方法调用）；`local hot` 提前。
+  - `scripts/ai/adapter.lua`：`readPlayerFrame` 三处掉血/回血处理条件化（`delta>0` 才调 `applyDirectPlayerLoss`，`delta<0` 才调 `noteLocalHeal`）。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时测试通过（perf 默认关闭与频率；`hitDirsOf` 前后/本地/未受伤/左右；`flushTransitionDirs`；`recordObservedState` 方向写入）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.3.30（2026-12-26）
+
+### C++ 批量队伍读取（party 热路径下沉）
+- 实测基线（v6.3.28 日志）：高负载 51–69 µs（分段 micro≈18–26、party≈9–13、trace≈7–10、hotkeys≈5–9、town≈5 µs），低负载 10–12 µs，偶发峰值约 1 ms。
+- `engine/src/lua/lua_fast.h`：新增 `System_Fast_ReadParty`：一次 SEH 读取 24 槽位中有效 ptr 的 `hp_ptr/hp/hp_max/hp_valid/fsm/lmt/x/z`，返回 Lua 数组；注册为 `ReadParty`。
+- `src/mhwai_runtime.cpp`：注册 `MHW_AILearn_ReadParty`。
+- `scripts/ai/adapter.lua`：`HAS.party` + `fastParty`；`Adapter:partyLoss` 的逐项 `read`/`readPtr`/槽位指针缓存/`freshSnap` 替换为一次批量调用，保留增量伤害、直接伤害/DoT 判定、回血、victims、seq 等全部逻辑；无 C++ 接口时返回 nil 回退本地玩家。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；`partyLoss` 无接口回退本地测试通过；C++ 编译成功。
+- 备注：本地三处同步，暂不提交 Git。
+
+## v6.6.1（2026-12-26）
+
+### 单招代理读取延迟 2.3s（配套超时结算 2.6s）
+- `scripts/ai/config.lua`：`micro_read_delay` 1.2 → **2.3**（写入 B 后延迟读取动作变化的时长，作用于该怪本次 A→B 单招代理窗口）；`micro_learn_window` 2.0 → **2.6**（超时结算；须大于 `micro_read_delay`，否则 2.0s 超时会先于 2.3s 的读取判定触发结算）。
+- `scripts/ai/micro_executor.lua`：`startWindow` 与复读写入处 fallback 同步改为 `or 2.3` / `or 2.6`。
+- 版本号：`core.lua`、`CMakeLists.txt`、`README.md`、`README.en.md` 统一为 **6.6.1**；本轮开始同步/提交 Git。
+- 检测：全量 Lua 语法检查通过；离线自检 21/21；临时配置测试通过（read_delay=2.3、learn_window=2.6）；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：已同步本地三处并提交推送 GitHub。
+- 后续修复（仍 6.6.1）：`System_Fast_ReadParty` 原误用 `MH::Player::PlayerBasePlot`（玩家基址符号）当队伍基址，导致 24 槽读错误内存、SEH 反复异常 → 游戏卡到约 1 秒一帧；已改为 `LuaFast::Read((uintptr_t)0x14500ECA0, base)`（与 `adapter.lua` 的 `PARTY_BASE` 一致）。
+
 ## 历史优化摘要（6.0–6.3.2，简录）
 
 - 日志热路径：复用参数/映射缓冲，去掉格式化 `pcall`，缓存 `LogText`；怪物名 `MonsterNames.localize` 在文本无 `em%d%d%d` 时直接返回。

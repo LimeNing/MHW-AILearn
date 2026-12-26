@@ -50,6 +50,7 @@ function Main:initMicro(cfg)
     self.micro.isLearningRangeFn = function(mon) return self:inLearningRange(mon) end
     if self.transition_pool then self.micro.transition_pool = self.transition_pool end
     if self.flying_whitelist then self.micro.flying_whitelist = self.flying_whitelist end
+    self.micro.flying_trace = self.flying_trace
     self.executor.microBridge = function(mon, player, a_fsm, now)
         if not self.micro then return nil end
         return self.micro:bridge(mon, player, a_fsm, now)
@@ -128,6 +129,9 @@ function Main:doBoot()
     -- 热键轮询直接走 C 接口，避免每帧经过 adapter->keypad->pcall 的多次 Lua 调用。
     self.rawKeyCheck = (type(MHW_AILearn_CheckKeyIsPressed) == "function")
         and MHW_AILearn_CheckKeyIsPressed or false
+    -- 批量热键接口：一次 C++ 调用读取多个按键（无该接口时回退逐个 rawKeyCheck）
+    self.rawKeyCheckMask = (type(MHW_AILearn_CheckKeysMask) == "function")
+        and MHW_AILearn_CheckKeysMask or false
     self.last_map = nil
     self.last_monsters = {}
     self.guard_log = {}     -- ptr..reason -> 上次打印时间
@@ -147,6 +151,7 @@ function Main:doBoot()
     self.party_sample_acc = 0
     self.party_micro_direct_acc = 0
     self.party_sample_direct_acc = 0
+    self.town_silent = false -- 据点/营地 4 张地图静默门是否激活
 
     self.core = Core
     self.clock = Core.newClock(cfg)
@@ -237,6 +242,9 @@ function Main:doBoot()
     elseif self.micro then
         self.log:info("boot", "连招模式：每步约 1/10 概率使用单招 当前招-接续招 桥梁")
     end
+    -- 预构建每帧调度派生配置，热路径直接读 self._hot
+    self:hotConfig()
+    self:applyPerfConfig(cfg)
 end
 
 -- -----------------------------------------------------------------------------
@@ -547,6 +555,11 @@ function Main:recordObservedState(mon, s)
     end
     local damageError = false
     if segA and segB and segA ~= segB then
+        -- 方向权重：只按被命中玩家方向写入 A（前/后各一次；未命中不加）
+        if self.micro and (s.hit_dir_front or s.hit_dir_back) then
+            if s.hit_dir_front then self.micro:addDirWeight(pool, mon, segA, "front") end
+            if s.hit_dir_back then self.micro:addDirWeight(pool, mon, segA, "back") end
+        end
         if (s.p or 0) > 0 then
             -- 同一 A→B 连续命中伤害波动过大视为数据错误：
             -- 该招式重新视为过渡动作，本次脏样本不写入学习/观察池
@@ -581,9 +594,15 @@ function Main:recordObservedState(mon, s)
     return wrote
 end
 
-local function addObserveDamage(self, mon, dst)
+local function addObserveDamage(self, mon, dst, player)
     local p = tonumber(mon.party_p_loss or mon.p_loss) or 0
     local m = tonumber(mon.m_loss) or 0
+    -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
+    if p > 0 then
+        local df, db = self.adapter:hitDirsOf(mon, player)
+        if df then dst.hit_dir_front = true end
+        if db then dst.hit_dir_back = true end
+    end
     -- 有伤害时按受击队友距离更新本段距离，避免用本地玩家距离污染距离池
     if p > 0 and dst.ctx then
         if mon.party_distances and #mon.party_distances > 0 then
@@ -654,12 +673,12 @@ function Main:observeCombos(mon, player, now)
     end
 
     if mon.fsm == s.cur then
-        addObserveDamage(self, mon, s)
+        addObserveDamage(self, mon, s, player)
         return
     end
 
     -- 动作切换：结算上一段 A->B
-    addObserveDamage(self, mon, s)
+    addObserveDamage(self, mon, s, player)
     local a, b = s.prev, s.cur
     local written = ms and ms.b == b
     local ended_duration = now - (s.cur_since or now)
@@ -672,6 +691,8 @@ function Main:observeCombos(mon, player, now)
     s.cur_since = now
     s.prev_duration = ended_duration
     s.p, s.m, s.hit = 0, 0, false
+    s.hit_dir_front = nil
+    s.hit_dir_back = nil
     s.party_distances = nil
     s.ctx = self.micro:contextOf(mon, player, now)
     if s.ctx then s.ctx.distance = self.micro:distanceOf(mon.party_distance or mon.distance) end
@@ -682,8 +703,19 @@ end
 -- -----------------------------------------------------------------------------
 
 -- 飞行状态判定：dy < ground_dy 必为地面；dy >= air_dy 必为飞行；100~201 灰区查询飞行白名单
+-- 地形高度差门（玩家与怪物 y 差，按怪滞回）：关闭时该怪不学习不代理（含非飞行招式）
+function Main:flyingAltGateOpen(mon)
+    local trace = self.flying_trace
+    if trace and trace.altGateOpen then
+        return trace:altGateOpen(mon)
+    end
+    return true
+end
+
 function Main:isFlyingMonster(mon)
     if type(mon) ~= "table" then return false end
+    -- 高度差门关闭：不判定飞行（不学习不代理）
+    if not self:flyingAltGateOpen(mon) then return false end
     local cfg = self.config
     local airDy = cfg.flying_whitelist_air_dy or 201
     local groundDy = cfg.flying_whitelist_ground_dy or 100
@@ -769,14 +801,21 @@ function Main:partyTick()
 end
 
 -- 单招消费者：取自上次单招读取以来的全队掉血（读不到队伍返回 nil）
-function Main:partyLossForMicro()
+-- 多人队伍掉血消费（单招/采样共用）：tick 帧内取累计值并清零；否则直接读队伍
+function Main:partyLossTake(accField, directField, resetAll)
     if self.party_tick_frame == self.frame then
         if not self.party_ok then return nil, 0 end
-        local v = self.party_micro_acc or 0
-        local dv = self.party_micro_direct_acc or 0
-        self.party_micro_acc = 0
-        self.party_micro_direct_acc = 0
+        local v = self[accField] or 0
+        local dv = self[directField] or 0
+        self[accField] = 0
+        self[directField] = 0
         return v, dv
+    end
+    if resetAll then
+        self.party_micro_acc = 0
+        self.party_sample_acc = 0
+        self.party_micro_direct_acc = 0
+        self.party_sample_direct_acc = 0
     end
     if self.adapter.partyLoss then
         local v = self.adapter:partyLoss()
@@ -786,26 +825,14 @@ function Main:partyLossForMicro()
     return nil, 0
 end
 
+-- 单招消费者：取自上次单招读取以来的全队掉血（读不到队伍返回 nil）
+function Main:partyLossForMicro()
+    return self:partyLossTake("party_micro_acc", "party_micro_direct_acc", false)
+end
+
 -- 采样消费者：取自上次采样以来的全队掉血（读不到队伍返回 nil）
 function Main:partyLossForSample()
-    if self.party_tick_frame == self.frame then
-        if not self.party_ok then return nil, 0 end
-        local v = self.party_sample_acc or 0
-        local dv = self.party_sample_direct_acc or 0
-        self.party_sample_acc = 0
-        self.party_sample_direct_acc = 0
-        return v, dv
-    end
-    self.party_micro_acc = 0
-    self.party_sample_acc = 0
-    self.party_micro_direct_acc = 0
-    self.party_sample_direct_acc = 0
-    if self.adapter.partyLoss then
-        local v = self.adapter:partyLoss()
-        local dv = (v ~= nil) and (self.adapter.party_direct_loss or 0) or 0
-        return v, dv
-    end
-    return nil, 0
+    return self:partyLossTake("party_sample_acc", "party_sample_direct_acc", true)
 end
 
 function Main:sample(now)
@@ -894,9 +921,15 @@ function Main:sample(now)
 
     for _, mon in ipairs(frame.monsters) do
         self.alive[mon.ptr] = true
+        local altOpen = self:flyingAltGateOpen(mon)
+        if not altOpen then
+            -- 高低差门关闭：该怪不学习（含非飞行招式），丢弃未结算观察段
+            if self.observe_states[mon.ptr] then self.observe_states[mon.ptr] = nil end
+            if self.miner and self.miner.discard then self.miner:discard(mon.ptr) end
+        end
         local observeDist = mon.party_distance or mon.distance
         local inObserveRange = self:inLearningRange(mon, observeDist)
-        if not inObserveRange then
+        if altOpen and not inObserveRange then
             -- 超出普通观察范围（7000）：先把当前未结算段结算进内存记录，
             -- 随后 saveAll 写盘，再清除临时观察状态（写盘优先于清除）
             local pending = false
@@ -918,7 +951,7 @@ function Main:sample(now)
             end
         end
         if self.mode == "learning" then
-            if self.learning and inObserveRange then
+            if self.learning and inObserveRange and altOpen then
                 self.miner:observe(mon, now)
                 self:observeCombos(mon, player, now)
             end
@@ -926,7 +959,7 @@ function Main:sample(now)
             if not (self.micro and self.micro.enabled) then
                 -- 连招路径（回滚用）：预热策略、刷新快照
                 self:getPolicy(mon.mon_id)
-                if self.learning_in_fixed and inObserveRange then
+                if self.learning_in_fixed and inObserveRange and altOpen then
                     local st = self.executor.states[mon.ptr]
                     local serial = st and (st.repeat_serial or 0) or 0
                     local seen = self.repeat_seen[mon.ptr] or 0
@@ -943,7 +976,7 @@ function Main:sample(now)
                     self:observeCombos(mon, player, now)
                 end
             elseif self.micro and self.micro.enabled then
-                if inObserveRange and self.config.micro_observe_combos and not self.micro.paused then
+                if inObserveRange and altOpen and self.config.micro_observe_combos and not self.micro.paused then
                     -- 单招学习模式下同时学习连招与单招 A->B
                     if self.miner then self.miner:observe(mon, now) end
                     self:observeCombos(mon, player, now)
@@ -965,6 +998,23 @@ function Main:sample(now)
 end
 
 -- 每帧单招学习：只读当前动作/血量，A 接近尾声时查安全池并单步替换
+-- 读取本帧怪物视图到复用数组 dst（截断尾部），同时选出最近的非死亡怪作为 target
+function Main:readFrameMonsters(snaps, needProgress, dst)
+    local n, target = 0, nil
+    for _, snap in ipairs(snaps) do
+        local mon = self.adapter:readMonsterFrame(snap.ptr, snap, needProgress)
+        if mon and mon.mon_id ~= "" then
+            n = n + 1
+            dst[n] = mon
+            if not mon.dead and (not target or mon.distance < target.distance) then
+                target = mon
+            end
+        end
+    end
+    for i = n + 1, #dst do dst[i] = nil end
+    return n, target or dst[1]
+end
+
 function Main:microFrame(now, allowNew)
     if self.mode ~= "fixed" or not self.micro then return end
     local snaps = self.last_monsters
@@ -990,15 +1040,7 @@ function Main:microFrame(now, allowNew)
         player.p_loss = player.direct_p_loss or 0
     end
     local monsters = self._micro_monsters
-    local n = 0
-    for _, snap in ipairs(snaps) do
-        local mon = self.adapter:readMonsterFrame(snap.ptr, snap, allowNew)
-        if mon and mon.mon_id ~= "" then
-            n = n + 1
-            monsters[n] = mon
-        end
-    end
-    for i = n + 1, #monsters do monsters[i] = nil end
+    local n, target = self:readFrameMonsters(snaps, allowNew, monsters)
     if n == 0 then return end
 
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
@@ -1024,14 +1066,6 @@ function Main:microFrame(now, allowNew)
         self._pendingPartyVictims = victims
     end
 
-    local target
-    for _, mon in ipairs(monsters) do
-        if not mon.dead and (not target or mon.distance < target.distance) then
-            target = mon
-        end
-    end
-    target = target or monsters[1]
-
     if partyMode and partyDmg > 0 then
         self:applyPartyDamageTarget(target, partyDmg, self._pendingPartyVictims)
     end
@@ -1056,26 +1090,10 @@ function Main:executorFrame(now)
     if self.adapter.prepareFrame then self.adapter:prepareFrame(snaps) end
     local player = self.adapter:readPlayerFrame()
     local monsters = self._exec_monsters
-    local n = 0
-
-    for _, snap in ipairs(snaps) do
-        local mon = self.adapter:readMonsterFrame(snap.ptr, snap, false)
-        if mon and mon.mon_id ~= "" then
-            n = n + 1
-            monsters[n] = mon
-        end
-    end
-    for i = n + 1, #monsters do monsters[i] = nil end
+    local n, target = self:readFrameMonsters(snaps, false, monsters)
     if n == 0 then return end
 
     -- 玩家掉血只归因给最近的非死亡怪
-    local target
-    for _, mon in ipairs(monsters) do
-        if not mon.dead and (not target or mon.distance < target.distance) then
-            target = mon
-        end
-    end
-    target = target or monsters[1]
     if target then
         target.is_target = true
         target.p_loss = player.p_loss
@@ -1083,21 +1101,26 @@ function Main:executorFrame(now)
     end
 
     for _, mon in ipairs(monsters) do
-        local ok, reason = self.adapter:canIntervene(mon, player)
-        if not ok then
-            -- 血量偶发读不到时保持现状，等下一帧，不打断正在进行的代理
-            local transient = (reason == "monster_dead" and mon.hp_valid == false)
-                or (reason == "player_unreadable" and player.hp_valid == false)
-            if not transient then
-                self:logGuard(mon, reason, now)
-                self.executor:abort(mon.ptr, reason, now)
-            end
+        if not self:flyingAltGateOpen(mon) then
+            -- 高低差门关闭：不代理（含非飞行招式），中止进行中的窗口
+            self.executor:abort(mon.ptr, "altitude_gate", now)
         else
-            local policy = self:getPolicy(mon.mon_id)
-            if not policy or #policy.combos == 0 then
-                self:logNoPolicy(mon, now)
+            local ok, reason = self.adapter:canIntervene(mon, player)
+            if not ok then
+                -- 血量偶发读不到时保持现状，等下一帧，不打断正在进行的代理
+                local transient = (reason == "monster_dead" and mon.hp_valid == false)
+                    or (reason == "player_unreadable" and player.hp_valid == false)
+                if not transient then
+                    self:logGuard(mon, reason, now)
+                    self.executor:abort(mon.ptr, reason, now)
+                end
             else
-                self.executor:update(mon, player, policy, now)
+                local policy = self:getPolicy(mon.mon_id)
+                if not policy or #policy.combos == 0 then
+                    self:logNoPolicy(mon, now)
+                else
+                    self.executor:update(mon, player, policy, now)
+                end
             end
         end
     end
@@ -1444,6 +1467,19 @@ function Main:edge(vk)
     return true
 end
 
+-- 批量热键上沿检测（按槽位编号保存上一次按键状态）
+function Main:keyEdge(name, down)
+    local ks = self._keyEdgeState
+    if not ks then
+        ks = {}
+        self._keyEdgeState = ks
+    end
+    local was = ks[name] == true
+    down = down == true
+    ks[name] = down
+    return down and not was
+end
+
 -- 当前学习/代理模式名称（单招或连招），用于热键日志
 function Main:learningModeName()
     return (self.micro and self.micro.enabled) and "单招" or "连招"
@@ -1581,9 +1617,24 @@ end
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
-    if (self.frame % 2) ~= 0 then return end -- 30Hz 轮询足够，减少每帧 C 接口调用
+    -- 批量读取 5 个热键（一次 C++ 调用；无批量接口时回退逐个 edge）
+    local eInsert, eDelete, eHome, eF5, eF12
+    if self.rawKeyCheckMask then
+        local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
+        eInsert = self:keyEdge(1, ins)
+        eDelete = self:keyEdge(2, del)
+        eHome = self:keyEdge(3, home)
+        eF5 = self:keyEdge(4, f5)
+        eF12 = self:keyEdge(5, f12)
+    else
+        eInsert = self:edge(45)
+        eDelete = self:edge(46)
+        eHome = self:edge(36)
+        eF5 = self:edge(116)
+        eF12 = self:edge(123)
+    end
 
-    if self:edge(45) then          -- Insert
+    if eInsert then          -- Insert
         self.last_key = now
         self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
@@ -1591,7 +1642,7 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(46) then          -- Delete
+    if eDelete then          -- Delete
         self.last_key = now
         self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
@@ -1599,7 +1650,7 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(36) then          -- Home
+    if eHome then          -- Home
         self.last_key = now
         self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
@@ -1613,7 +1664,7 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(116) then         -- F5：自动代理学习热开关
+    if eF5 then         -- F5：自动代理学习热开关
         self.last_key = now
         self.auto_proxy_learning = not self.auto_proxy_learning
         if self.auto_proxy_learning then
@@ -1626,8 +1677,14 @@ function Main:hotkeys(now)
         return
     end
 
-    if self:edge(123) then         -- F12：连招模式 / 独立单招模式 切换
+    if eF12 then         -- F12：连招模式 / 独立单招模式 切换
         self.last_key = now
+        if self.mode == "fixed" then
+            self.log:info("hotkey",
+                "当前模式状态：%s；迭代模式下请先按 Home 关闭代理，再进行切换模式",
+                LogText.modeName(self:modeStateKey()))
+            return
+        end
         if not self.micro then
             self.log:info("hotkey", "单招模块未加载，无法切换模式")
             return
@@ -1817,6 +1874,69 @@ function Main:reloadConfig()
 
     for _, d in pairs(self.data) do d.policy = nil end
     self.log:info("reload", "配置已重载（模式保持 %s）", LogText.modeName(self:modeStateKey()))
+    self:hotConfig()
+    self:applyPerfConfig(cfg)
+end
+
+-- 据点/营地地图静默：4 张城镇地图（config.town_maps）内除地图检测唤醒外全部功能静默
+function Main:enterTownSilence(mapId)
+    self.town_silent = true
+    self.learning = false
+    self.learning_in_fixed = false
+    self.config.micro_observe_combos = false
+    self.pendingInsertAt = nil
+    self.pendingDeleteAt = nil
+    if self.micro then self.micro:reset() end
+    if self.executor then self.executor:reset() end
+    if self.flying_trace then self.flying_trace:resetAll() end
+    self.last_monsters = {}
+    self.alive = {}
+    self.guard_log = {}
+    self.policy_logged = {}
+    self.observe_states = {}
+    self.observe_gates = {}
+    self.micro_seed_cache = {}
+    self.repeat_seen = {}
+    self.last_status = 0
+    self.last_map = mapId
+    self.party_tick_frame = nil
+    self.party_ok = false
+    self.party_micro_acc = 0
+    self.party_sample_acc = 0
+    self.party_micro_direct_acc = 0
+    self.party_sample_direct_acc = 0
+end
+
+-- 返回 true 表示本帧处于据点静默（调用方直接跳过所有其它逻辑）
+function Main:townSilentTick(now)
+    local adapter = self.adapter
+    if not adapter or not adapter.mapId then return false end
+    local towns = self.config.town_maps
+    if not towns then return false end
+    if self.town_silent then
+        -- 静默中只保留地图检测唤醒：每 6 帧强制刷新一次地图 ID
+        if (self.frame % 6) == 0 then
+            local id = adapter:mapId(true) or 0
+            if id > 0 and towns[id] ~= true then
+                self.town_silent = false
+                return false
+            end
+        end
+        return true
+    end
+    if not adapter.ready then return false end
+    -- 每 30 帧（约 0.5s）强制刷新一次地图，及时发现进入据点；其余帧直接用缓存地图 ID
+    local id
+    if (self.frame % 30) == 0 then
+        id = adapter:mapId(true) or 0
+    else
+        id = adapter.map_id or 0
+    end
+    if id > 0 and towns[id] == true then
+        self:enterTownSilence(id)
+        return true
+    end
+    return false
 end
 
 -- 每帧调度用到的派生配置（配置只在启动/热重载时变化，缓存避免每帧 math.max/tonumber）
@@ -1826,7 +1946,8 @@ function Main:hotConfig()
     local cfg = self.config
     h = {
         traceEvery = math.max(1, tonumber(cfg.flying_trace_every_n_frames) or 3),
-        partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 2),
+        partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 3),
+        hotkeyEvery = math.max(1, tonumber(cfg.hotkey_every_n_frames) or 4),
         microEvery = math.max(1, cfg.micro_every_n_frames or 1),
         execEvery = math.max(1, cfg.executor_every_n_frames or 1),
         sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
@@ -1836,9 +1957,79 @@ function Main:hotConfig()
     return h
 end
 
+-- 应用性能计时配置（启动/热重载共用）
+function Main:applyPerfConfig(cfg)
+    self._perfEnabled = cfg.perf_log_enabled == true and type(PerfNow) == "function"
+    self._perfInterval = math.max(60, tonumber(cfg.perf_log_interval) or 600)
+    self._perfSeg = self._perfEnabled and {} or nil
+    if cfg.perf_log_enabled then
+        if self._perfEnabled then
+            self.log:perf("[性能] 每帧计时已启用，每 %d 帧输出一次", self._perfInterval)
+        else
+            self.log:perf("[性能] 每帧计时未启用（PerfNow 不可用）")
+        end
+    end
+end
+
+-- 性能分段累计：传入段起点，返回当前时间供下一段使用（未启用时 tSeg 为 nil 直接返回）
+function Main:perfSegment(name, tSeg)
+    if not tSeg then return nil end
+    local now = PerfNow()
+    local p = self._perfSeg
+    if not p then
+        p = {}
+        self._perfSeg = p
+    end
+    p[name] = (p[name] or 0) + (now - tSeg)
+    return now
+end
+
+-- 整帧性能采样：累计每帧耗时，每 _perfInterval 帧输出平均/峰值（仅 perf_log_enabled 时启用）
+function Main:perfRecord(dt)
+    local n = (self._perfFrames or 0) + 1
+    self._perfFrames = n
+    self._perfTotal = (self._perfTotal or 0) + dt
+    if dt > (self._perfMax or 0) then self._perfMax = dt end
+    local interval = self._perfInterval or 600
+    if n >= interval then
+        local avgUs = (self._perfTotal or 0) / n * 1e6
+        local maxUs = (self._perfMax or 0) * 1e6
+        self.log:perf("[性能] 每帧平均 %.2f µs | 峰值 %.2f µs | 样本 %d 帧", avgUs, maxUs, n)
+        local seg = self._perfSeg
+        if seg then
+            local parts = {}
+            for _, name in ipairs({ "town", "hotkeys", "trace", "party", "micro", "probe", "sample", "stale" }) do
+                local v = seg[name]
+                if v and v > 0 then
+                    parts[#parts + 1] = string.format("%s=%.2f", name, v / n * 1e6)
+                end
+            end
+            if #parts > 0 then
+                self.log:perf("[性能] 分段平均 µs：%s", table.concat(parts, " "))
+            end
+            self._perfSeg = {}
+        end
+        self._perfFrames = 0
+        self._perfTotal = 0
+        self._perfMax = 0
+    end
+end
+
+-- 每帧入口：可选性能计时（默认关闭；开启时统计整帧平均/峰值耗时）
 function Main:tick()
+    if not self._perfEnabled then return self:tickInner() end
+    local t0 = PerfNow()
+    local ok, err = pcall(self.tickInner, self)
+    local dt = PerfNow() - t0
+    if not ok then error(err) end
+    self:perfRecord(dt)
+end
+
+function Main:tickInner()
     if not self.ready then return end
 
+    local perf = self._perfEnabled
+    local tSeg = perf and PerfNow() or nil
     self.frame = self.frame + 1
     local now = self.clock:tick()
 
@@ -1848,9 +2039,24 @@ function Main:tick()
         pcall(function() self.adapter:init() end)
     end
 
-    if (self.frame % 2) == 0 then
+    local hot = self._hot or self:hotConfig()
+    -- 据点/营地 4 张地图：仅每 30 帧检查进入（townSilentTick 内部强制刷新地图），静默中每 6 帧检查离开
+    if (self.frame % 30) == 0 or (self.town_silent and (self.frame % 6) == 0) then
+        if self:townSilentTick(now) then
+            if perf then self:perfSegment("town", tSeg) end
+            return
+        end
+    end
+    if self.town_silent then
+        if perf then self:perfSegment("town", tSeg) end
+        return
+    end
+    if perf then tSeg = self:perfSegment("town", tSeg) end
+
+    if (self.frame % hot.hotkeyEvery) == 0 then
         self:hotkeys(now)
     end
+    if perf then tSeg = self:perfSegment("hotkeys", tSeg) end
 
     -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
     if self.pendingInsertAt and now >= self.pendingInsertAt then
@@ -1883,7 +2089,6 @@ function Main:tick()
     if self.mode == "off" then return end
 
     local cfg = self.config
-    local hot = self:hotConfig()
 
     -- 飞行高度状态追踪降频运行（仅内存；白名单统计/飞行判定依赖）
     local traceActive = self.learning or self.mode == "fixed" or self.learning_in_fixed
@@ -1895,6 +2100,7 @@ function Main:tick()
         and (self.frame % 30) == 0 then
         self.flying_whitelist:tick(now, self:observedMonsters())
     end
+    if perf then tSeg = self:perfSegment("trace", tSeg) end
 
     -- 固化代理每帧执行；单招独立拦截开启时走 micro，否则走连招 + 桥梁窗口
     if self.mode == "fixed" then
@@ -1907,6 +2113,7 @@ function Main:tick()
                 self.party_tick_frame = self.frame
             end
         end
+        if perf then tSeg = self:perfSegment("party", tSeg) end
         if self.micro and self.micro.enabled then
             if (self.frame % hot.microEvery) == 0 then
                 self:microFrame(now, true)
@@ -1919,11 +2126,13 @@ function Main:tick()
                 self:microFrame(now, false)
             end
         end
+        if perf then tSeg = self:perfSegment("micro", tSeg) end
     end
 
     if self.probe then
         self.probe:tick(self.last_monsters, now)
     end
+    if perf then tSeg = self:perfSegment("probe", tSeg) end
 
     local every = hot.sampleEvery
     if self.mode == "fixed" and self.learning_in_fixed then
@@ -1934,7 +2143,9 @@ function Main:tick()
     end
 
     self:sample(now)
+    if perf then tSeg = self:perfSegment("sample", tSeg) end
     self:stale(now)
+    if perf then tSeg = self:perfSegment("stale", tSeg) end
 end
 
 return Main

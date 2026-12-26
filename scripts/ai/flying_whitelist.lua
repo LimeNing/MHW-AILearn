@@ -3,13 +3,14 @@
 -- 飞行白名单在线推演（权重 + 比例双条件版）
 --
 -- 标签口径（来自飞行追踪的 dy = y - ground_y）：
---   dy >= flying_whitelist_air_dy    (默认 201) -> 权重 +air_step
---   dy <  flying_whitelist_ground_dy (默认 100) -> 权重 -ground_step
+--   dy >= flying_whitelist_air_dy    (默认 201) -> 飞行权重 +air_step
+--   dy <  flying_whitelist_ground_dy (默认 100) -> 地面权重 +ground_step
 --   两者之间 (100~201)                          -> 忽略
--- 权重范围 [0, max_weight(默认100)]；
+-- 成对权重（仿攻击/待机）：飞行权重 0-51（上限 micro/flying_whitelist_air_cap）、
+-- 地面权重 0-50（上限 flying_whitelist_ground_cap）；无模糊边界；
 -- 进入条件（三项同时满足）：
---   weight > 0、明确样本 air+ground >= min_samples(5)、air/(air+ground) >= air_ratio(0.5)；
--- 移除条件：weight 降到 0，或明确样本足够后飞行占比跌破 air_ratio（避免权重刷满 100 后长期不移除）。
+--   飞行权重 > 0、明确样本（飞行权重+地面权重）>= min_samples(5)、飞行权重/总权重 >= air_ratio(0.5)；
+-- 移除条件：飞行占比跌破 air_ratio，或样本不足（过渡动作一律排除）。
 -- 白名单随实机数据实时变化；变更按间隔汇总打印，并保存到：
 --   <data_dir>/flying_whitelist/<mon_id>.lua
 -- =============================================================================
@@ -18,6 +19,7 @@ local FlyingWhitelist = {}
 FlyingWhitelist.__index = FlyingWhitelist
 FlyingWhitelist.SCHEMA = 1
 local LogText = require("ai.log_text")
+local WeightPair = require("ai.weight_pair")
 
 local ensureDir
 ensureDir = function(path)
@@ -65,6 +67,17 @@ function FlyingWhitelist:setConfig(config)
     end
 end
 
+-- 飞行白名单学习仅对怪物白名单内的怪物启用（审核后的飞行怪物列表）；
+-- 支持完整 mon_id（em001_00）或种类前缀（em001）匹配；不在列表的怪物不学习、灰区不判定
+function FlyingWhitelist:isMonsterAllowed(mon_id)
+    local wl = self.config and self.config.flying_monster_whitelist
+    if type(wl) ~= "table" then return false end
+    if type(mon_id) ~= "string" or mon_id == "" then return false end
+    if wl[mon_id] == true then return true end
+    local kind = mon_id:match("^(em%d+)_") or mon_id
+    return wl[kind] == true
+end
+
 -- 过渡动作池中的招式不计入飞行白名单（过渡/待机招式既不入样也不可作为飞行判定依据）
 function FlyingWhitelist:isTransition(mon_id, fsm)
     local tp = self.transition_pool
@@ -76,10 +89,18 @@ function FlyingWhitelist:path(mon_id)
     return self.dir .. "/" .. safe .. ".lua"
 end
 
-function FlyingWhitelist:maxWeight()
-    local v = tonumber(self.config.flying_whitelist_max_weight)
-    if not v or v <= 0 then v = 100 end
+function FlyingWhitelist:_capOf(configKey, default)
+    local v = tonumber(self.config[configKey])
+    if not v or v <= 0 then v = default end
     return v
+end
+
+function FlyingWhitelist:airCap()
+    return self:_capOf("flying_whitelist_air_cap", 51)
+end
+
+function FlyingWhitelist:groundCap()
+    return self:_capOf("flying_whitelist_ground_cap", 50)
 end
 
 function FlyingWhitelist:stateOf(mon_id)
@@ -94,37 +115,28 @@ function FlyingWhitelist:stateOf(mon_id)
         last_report = os.time(),
         reported_once = false,
     }
-    local savedWL = {}
-    if type(data) == "table" and type(data.whitelist) == "table" then
-        for _, f in ipairs(data.whitelist) do
-            local n = tonumber(f)
-            if n then savedWL[n] = true end
-        end
-    end
     if type(data) == "table" and type(data.fsms) == "table" then
-        local maxW = self:maxWeight()
+        local airCap = self:airCap()
+        local groundCap = self:groundCap()
         for fsm, rec in pairs(data.fsms) do
             local f = tonumber(fsm)
             if f and type(rec) == "table" then
-                local air = tonumber(rec.air) or 0
-                local ground = tonumber(rec.ground) or 0
-                local weight
-                if type(rec.weight) == "number" then
-                    weight = rec.weight
-                else
-                    -- 兼容旧版只记 air/ground 的文件：原白名单成员按净差迁移
-                    if savedWL[f] then
-                        weight = math.max(1, air - ground)
-                    else
-                        weight = 0
+                -- 新存档：air_weight/ground_weight；旧存档：air/ground 样本计数或单值 weight
+                local airW = tonumber(rec.air_weight)
+                local groundW = tonumber(rec.ground_weight)
+                if airW == nil or groundW == nil then
+                    airW = tonumber(rec.air) or 0
+                    groundW = tonumber(rec.ground) or 0
+                    if airW == 0 and groundW == 0 and type(rec.weight) == "number" then
+                        if rec.weight >= 0 then airW = rec.weight else groundW = -rec.weight end
                     end
                 end
-                if weight < 0 then weight = 0 elseif weight > maxW then weight = maxW end
+                airW = WeightPair.clamp(airW, airCap)
+                groundW = WeightPair.clamp(groundW, groundCap)
                 st.fsms[f] = {
-                    weight = weight,
-                    air = air,
-                    ground = ground,
-                    in_whitelist = weight > 0,
+                    air_weight = airW,
+                    ground_weight = groundW,
+                    in_whitelist = false,
                 }
             end
         end
@@ -136,16 +148,17 @@ end
 
 function FlyingWhitelist:recomputeFsm(st, fsm, rec, silent)
     local cfg = self.config
-    local weight = tonumber(rec.weight) or 0
-    local air = tonumber(rec.air) or 0
-    local ground = tonumber(rec.ground) or 0
-    local definite = air + ground
-    local ratio = definite > 0 and (air / definite) or 0
-    local minSamples = tonumber(cfg.flying_whitelist_min_samples) or 5
+    local airW = WeightPair.clamp(WeightPair.get(rec, "air_weight"), self:airCap())
+    local groundW = WeightPair.clamp(WeightPair.get(rec, "ground_weight"), self:groundCap())
+    rec.air_weight = airW
+    rec.ground_weight = groundW
+    local definite = airW + groundW
+    local ratio = definite > 0 and (airW / definite) or 0
     local ratioTh = tonumber(cfg.flying_whitelist_air_ratio) or 0.5
-    -- 权重+比例双条件：weight>0（归零移除）且明确样本>=min_samples 且飞行占比>=air_ratio；
-    -- 过渡动作一律排除
-    local inList = weight > 0 and definite >= minSamples and ratio >= ratioTh
+    -- 成对权重（飞行上限51/地面上限50）+比例门：飞行权重>0、样本>=min_samples、飞行占比>=air_ratio；
+    -- 无模糊边界；过渡动作一律排除
+    local inList = airW > 0 and WeightPair.allowed(airW, groundW, ratioTh,
+        tonumber(cfg.flying_whitelist_min_samples) or 5, false)
         and not self:isTransition(st.mon_id, fsm)
     local prev = rec.in_whitelist == true
     if inList ~= prev then
@@ -155,9 +168,8 @@ function FlyingWhitelist:recomputeFsm(st, fsm, rec, silent)
             st.changes[#st.changes + 1] = {
                 fsm = fsm,
                 added = inList,
-                weight = weight,
-                air = air,
-                ground = ground,
+                air_weight = airW,
+                ground_weight = groundW,
                 ratio = ratio,
             }
         end
@@ -177,6 +189,7 @@ function FlyingWhitelist:observe(mon_id, fsm, dy, y, groundY)
     local cfg = self.config
     if cfg.flying_whitelist_enabled == false then return end
     if type(mon_id) ~= "string" or mon_id == "" then return end
+    if not self:isMonsterAllowed(mon_id) then return end
     if type(fsm) ~= "number" or type(dy) ~= "number" then return end
     if self:isTransition(mon_id, fsm) then return end
     local airDy = cfg.flying_whitelist_air_dy or 201
@@ -192,35 +205,27 @@ function FlyingWhitelist:observe(mon_id, fsm, dy, y, groundY)
     st.last_fsm = fsm
     local rec = st.fsms[fsm]
     if not rec then
-        rec = { weight = 0, air = 0, ground = 0, in_whitelist = false }
+        rec = { air_weight = 0, ground_weight = 0, in_whitelist = false }
         st.fsms[fsm] = rec
     end
-    local maxW = self:maxWeight()
     if isAir then
-        rec.air = (rec.air or 0) + 1
-        local step = tonumber(cfg.flying_whitelist_air_step) or 1
-        local w = (tonumber(rec.weight) or 0) + step
-        if w > maxW then w = maxW end
-        rec.weight = w
+        WeightPair.bump(rec, "air_weight", tonumber(cfg.flying_whitelist_air_step) or 1, self:airCap())
     else
-        rec.ground = (rec.ground or 0) + 1
-        local step = tonumber(cfg.flying_whitelist_ground_step) or 1
-        local w = (tonumber(rec.weight) or 0) - step
-        if w < 0 then w = 0 end
-        rec.weight = w
+        WeightPair.bump(rec, "ground_weight", tonumber(cfg.flying_whitelist_ground_step) or 1, self:groundCap())
     end
     st.dirty = true
     local changed = self:recomputeFsm(st, fsm, rec, false)
     if changed ~= nil and self.log then
         self.log:info("flying_wl_" .. tostring(mon_id) .. "_" .. tostring(fsm) .. (changed and "_add" or "_remove"),
-            "[飞行白名单] %s 招式=%d %s | 高度=%s 地面高度=%s 高度差=%s | 权重=%.0f 飞行样本=%d 地面样本=%d",
+            "[飞行白名单] %s 招式=%d %s | 高度=%s 地面高度=%s 高度差=%s | 飞行权重=%d 地面权重=%d",
             mon_id, fsm, LogText.word("加入", "join"),
             fmtHeight(y), fmtHeight(groundY), fmtHeight(dy),
-            tonumber(rec.weight) or 0, tonumber(rec.air) or 0, tonumber(rec.ground) or 0)
+            WeightPair.get(rec, "air_weight"), WeightPair.get(rec, "ground_weight"))
     end
 end
 
 function FlyingWhitelist:getWhitelist(mon_id)
+    if not self:isMonsterAllowed(mon_id) then return {} end
     local st = self.cache[mon_id]
     if not st then return {} end
     local list = {}
@@ -234,6 +239,7 @@ function FlyingWhitelist:getWhitelist(mon_id)
 end
 
 function FlyingWhitelist:isWhitelisted(mon_id, fsm)
+    if not self:isMonsterAllowed(mon_id) then return false end
     local st = self.cache[mon_id]
     local rec = st and st.fsms[fsm]
     if rec == nil or rec.in_whitelist ~= true then return false end
@@ -243,7 +249,7 @@ end
 function FlyingWhitelist:getWeight(mon_id, fsm)
     local st = self.cache[mon_id]
     local rec = st and st.fsms[fsm]
-    return rec and (tonumber(rec.weight) or 0) or 0
+    return rec and (tonumber(rec.air_weight) or 0) or 0
 end
 
 function FlyingWhitelist:stats(mon_id)
@@ -252,9 +258,9 @@ function FlyingWhitelist:stats(mon_id)
     if not st then return out end
     for _, rec in pairs(st.fsms) do
         out.fsms = out.fsms + 1
-        out.air = out.air + (rec.air or 0)
-        out.ground = out.ground + (rec.ground or 0)
-        out.weight_sum = out.weight_sum + (rec.weight or 0)
+        out.air = out.air + WeightPair.get(rec, "air_weight")
+        out.ground = out.ground + WeightPair.get(rec, "ground_weight")
+        out.weight_sum = out.weight_sum + WeightPair.get(rec, "air_weight") + WeightPair.get(rec, "ground_weight")
         if rec.in_whitelist then out.whitelist = out.whitelist + 1 end
     end
     return out
@@ -269,6 +275,7 @@ function FlyingWhitelist:tick(now, mons)
     if interval <= 0 then return end
     for _, mon in ipairs(mons or {}) do
         local mon_id = mon.mon_id
+        if not (mon_id and self:isMonsterAllowed(mon_id)) then mon_id = nil end
         local st = mon_id and self.cache[mon_id]
         if st and (now - (st.last_report or 0)) >= interval then
             st.last_report = now
@@ -313,7 +320,8 @@ function FlyingWhitelist:save(mon_id, reason)
         ground_dy = cfg.flying_whitelist_ground_dy or 100,
         air_step = cfg.flying_whitelist_air_step or 1,
         ground_step = cfg.flying_whitelist_ground_step or 1,
-        max_weight = self:maxWeight(),
+        air_cap = self:airCap(),
+        ground_cap = self:groundCap(),
         air_ratio = cfg.flying_whitelist_air_ratio or 0.5,
         min_samples = cfg.flying_whitelist_min_samples or 5,
         fsms = {},
@@ -321,9 +329,8 @@ function FlyingWhitelist:save(mon_id, reason)
     }
     for fsm, rec in pairs(st.fsms) do
         out.fsms[fsm] = {
-            weight = rec.weight or 0,
-            air = rec.air or 0,
-            ground = rec.ground or 0,
+            air_weight = rec.air_weight or 0,
+            ground_weight = rec.ground_weight or 0,
         }
     end
     local header = string.format("-- MHW Flying Whitelist | %s | %s",

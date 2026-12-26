@@ -113,6 +113,11 @@ function Micro:pickPool(flying, context)
     return self.pool
 end
 
+-- 按怪物当前飞行/距离选池，统一 distanceOf 口径（各调用点不再重复拼参）
+function Micro:poolForMon(mon)
+    return self:pickPool(self:flyingNow(mon), self:distanceOf(mon and mon.distance))
+end
+
 -- 飞行状态下学习窗口写入飞行技能池；飞行且 3600_plus 时跳过记录
 function Micro:observePool(state, mon)
     if state.flying and self.flying_pool then
@@ -303,6 +308,11 @@ end
 -- 连招推进中的桥梁：A 从安全池选 B，写 B 并开启学习窗口；返回 B 供连招执行器等待
 function Micro:bridge(mon, player, a_fsm, now)
     if type(mon) ~= "table" or type(a_fsm) ~= "number" then return nil end
+    -- 地形高度差门：关闭时不代理
+    if self.flying_trace and self.flying_trace.altGateOpen
+        and not self.flying_trace:altGateOpen(mon) then
+        return nil
+    end
     -- 底层优先级最高：ForbiddenFSM / ForbiddenTHK 状态不代理（先于过渡动作池判断）
     if SkillUtil.isForbidden(self.config, a_fsm) then return nil end
     -- 底层优先级最高：A 为 ForbiddenTHK 状态时，桥梁也不代理（先于过渡动作池判断）
@@ -346,10 +356,8 @@ function Micro:bridge(mon, player, a_fsm, now)
     self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     -- A 权重门（初始权重允许有限探索，权重归零后暂停兜底/种子代理）
-    if self.config.micro_a_weight_gate ~= false
-        and not pool:aAllowed(mon.mon_id, a_fsm) then
-        return nil
-    end
+    local allowA = self:checkAGates(pool, mon.mon_id, a_fsm, context.direction)
+    if not allowA then return nil end
     local phase, profile = self:phaseOf(mon)
     local b = self:chooseB(mon, a_fsm, flying, profile, context, pool)
     if not b then return nil end
@@ -358,6 +366,7 @@ function Micro:bridge(mon, player, a_fsm, now)
     if curState and curState.last_fsm == a_fsm then
         -- 被代理时也把 A 的过渡状态结算（仅在持续够久且无直接伤害时 markNoHit；不计待机比例）
         self:settleTransition(mon, a_fsm, curState, now, true)
+        self:flushTransitionDirs(mon, a_fsm, curState)
     end
 
     local state = self:startWindow(mon, player, now, a_fsm, b, true, flying)
@@ -369,6 +378,67 @@ function Micro:bridge(mon, player, a_fsm, now)
         SkillUtil.comboId(mon.mon_id, a_fsm, b), a_fsm, b, LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?")
     return b
+end
+
+-- 方向权重累计核心：向指定池的该 A 加一次方向权重（pool 为空则不累计）
+function Micro:addDirWeight(pool, mon, a_fsm, direction)
+    if not pool or type(mon) ~= "table" or not direction then return end
+    if pool.addADirWeight then
+        pool:addADirWeight(mon.mon_id, a_fsm, direction)
+    end
+end
+
+-- 方向权重累计：未指定池时按飞行/距离选池
+function Micro:noteADirWeight(mon, a_fsm, direction, pool)
+    if type(mon) ~= "table" or not direction then return end
+    pool = pool or self:poolForMon(mon)
+    self:addDirWeight(pool, mon, a_fsm, direction)
+end
+
+-- 把当前 A 段累计的“被命中玩家方向”写入方向权重（前/后各一次；未命中不加）
+function Micro:flushTransitionDirs(mon, a_fsm, state)
+    if type(state) ~= "table" then return end
+    if not state.a_dir_front and not state.a_dir_back then return end
+    local pool = self:poolForMon(mon)
+    if state.a_dir_front then self:addDirWeight(pool, mon, a_fsm, "front") end
+    if state.a_dir_back then self:addDirWeight(pool, mon, a_fsm, "back") end
+    state.a_dir_front = nil
+    state.a_dir_back = nil
+end
+
+-- A 门控统一检查：攻击/待机门 + 方向门，两组各自独立解除：
+--   攻击/待机权重都封顶（攻51+待50）→ 只取消攻击/待机门；
+--   方向权重都封顶（前50+后51）→ 只取消方向门，并返回 dirReleased=true 供调用方取消方向模糊边界。
+-- 返回 ok, failGate, dirReleased（failGate 为 "attack" 或 "direction"）
+function Micro:checkAGates(pool, mon_id, a_fsm, direction)
+    if not pool or type(a_fsm) ~= "number" then return true, nil, false end
+    local cfg = self.config
+    local attackReleased, dirReleased = false, false
+    if pool.aCappedGates then
+        attackReleased, dirReleased = pool:aCappedGates(mon_id, a_fsm)
+    end
+    -- 善良/恶意竞速先封顶得到标签的招式：退出门控（攻击/待机门与方向门均放行；方向模糊边界仍按方向封顶判定）
+    local kindTagged = pool.aKindTagged and pool:aKindTagged(mon_id, a_fsm) == true
+    if cfg.micro_a_weight_gate ~= false and not attackReleased and not kindTagged
+        and not pool:aAllowed(mon_id, a_fsm) then
+        return false, "attack", false
+    end
+    if cfg.micro_a_dir_weight_gate ~= false and not dirReleased and not kindTagged
+        and not pool:aDirAllowed(mon_id, a_fsm, direction) then
+        return false, "direction", false
+    end
+    return true, nil, dirReleased == true
+end
+
+-- 范围技能（方向权重前/后都封顶）额外出招权重：
+-- 玩家不在前/后方位（左右或未知方向）且距离 <= micro_a_aoe_distance 时生效，补足左右方位代理空缺。
+function Micro:rangeSkillBonus(mon, context, dirReleased)
+    if not dirReleased then return 0 end
+    local direction = context and context.direction
+    if direction == "front" or direction == "back" then return 0 end
+    local dist = tonumber(mon and mon.distance) or 0
+    if dist > (tonumber(self.config.micro_a_aoe_distance) or 1000) then return 0 end
+    return tonumber(self.config.micro_a_aoe_weight_bonus) or 0.15
 end
 
 function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
@@ -383,12 +453,14 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
     state.b = b_fsm
     state.is_bridge = is_bridge and true or false
     state.start = now
-    state.read_after = now + (self.config.micro_read_delay or 0.8)
-    state.learn_until = now + (self.config.micro_learn_window or 2.0)
+    state.read_after = now + (self.config.micro_read_delay or 2.3)
+    state.learn_until = now + (self.config.micro_learn_window or 2.6)
     state.p_acc = 0
     state.m_acc = 0
     state.repeat_count = 0
     state.seen_b = false
+    state.hit_dir_front = nil
+    state.hit_dir_back = nil
     state.skip_fsm = nil
     state.last_fsm = mon.fsm
     state.a_since = now
@@ -427,9 +499,12 @@ function Micro:trackTransition(mon, player, state, now)
         local prev = state.last_fsm
         if type(prev) == "number" and prev ~= mon.fsm then
             self:settleTransition(mon, prev, state, now)
+            self:flushTransitionDirs(mon, prev, state)
         end
         state.last_fsm = mon.fsm
         state.a_since = now
+        state.a_dir_front = nil
+        state.a_dir_back = nil
         state.skip_fsm = nil
         state.a_p_acc = 0
         state.a_hit = false
@@ -463,6 +538,10 @@ function Micro:trackTransition(mon, player, state, now)
     local p_loss = math.max(localLoss, partyLoss)
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
+        -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）
+        local df, db = self.adapter:hitDirsOf(mon, player)
+        if df then state.a_dir_front = true end
+        if db then state.a_dir_back = true end
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
             -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
@@ -472,7 +551,7 @@ function Micro:trackTransition(mon, player, state, now)
                     self.transition_pool:markHit(mon.mon_id, mon.fsm)
                 end
                 -- A 直接命中：伤害动作样本 +1（类似飞行白名单 air）
-                local wpool = self:pickPool(self:flyingNow(mon), self:distanceOf(mon.distance))
+                local wpool = self:poolForMon(mon)
                 if wpool and wpool.addADamage then
                     wpool:addADamage(mon.mon_id, mon.fsm)
                 end
@@ -538,7 +617,7 @@ function Micro:settleTransition(mon, a_fsm, state, now, takeover)
     end
     -- A 自然出招无直接伤害：待机动作样本 +1；被代理截断的 A 不计待机（避免误伤真实攻击）
     if not takeover then
-        local wpool = self:pickPool(self:flyingNow(mon), self:distanceOf(mon.distance))
+        local wpool = self:poolForMon(mon)
         if wpool and wpool.addAIdle then
             wpool:addAIdle(mon.mon_id, a_fsm)
         end
@@ -551,6 +630,15 @@ function Micro:repeatOrRelease(state, mon, now)
     local p = self.core.clamp(state.p_acc or 0, 0, 1)
     local m = self.core.clamp(state.m_acc or 0, 0, 1)
     local hitThreshold = cfg.micro_hit_threshold or 0.02
+
+    -- 命中玩家方向写入 A 的方向权重（只记被命中玩家方向；前后都命中则都加，每方向一次）
+    if state.hit_dir_front or state.hit_dir_back then
+        local dirPool = self:poolForMon(mon)
+        if state.hit_dir_front then self:addDirWeight(dirPool, mon, state.a, "front") end
+        if state.hit_dir_back then self:addDirWeight(dirPool, mon, state.a, "back") end
+        state.hit_dir_front = nil
+        state.hit_dir_back = nil
+    end
 
     local observePool = self:observePool(state, mon)
     -- 伤害一致性校验：同一 A→B 连续命中伤害波动过大视为数据错误，
@@ -587,10 +675,22 @@ function Micro:repeatOrRelease(state, mon, now)
         self:recordKindHit(mon, state, now)
     end
 
-    -- 高伤复读概率递减：初始 0.6，每复读一次 -0.2；移除次数上限，概率降到 0 即停止
+    -- 高伤复读概率递减（按血量阶段分两组）：
+    --   前两档（benevolent/wounded，血量 >55%）：基础 0.30，每复读一次 -0.10；
+    --   后两档（low_hp/critical，血量 <=55%）：基础 0.45，每复读一次 -0.15；
+    -- 移除次数上限，概率降到 0 即停止
     local repeatCount = state.repeat_count or 0
-    local repeatChance = (tonumber(cfg.micro_repeat_chance) or 0.6)
-        - repeatCount * (tonumber(cfg.micro_repeat_chance_step) or 0.2)
+    local phaseName = self:phaseOf(mon)
+    local lowHp = (phaseName == "low_hp" or phaseName == "critical")
+    local baseChance, stepChance
+    if lowHp then
+        baseChance = tonumber(cfg.micro_repeat_chance_low) or 0.45
+        stepChance = tonumber(cfg.micro_repeat_chance_step_low) or 0.15
+    else
+        baseChance = tonumber(cfg.micro_repeat_chance_high) or 0.30
+        stepChance = tonumber(cfg.micro_repeat_chance_step_high) or 0.10
+    end
+    local repeatChance = baseChance - repeatCount * stepChance
     if repeatChance < 0 then repeatChance = 0 end
     -- 高伤复读必须命中（B 已实际执行且本次伤害达到命中阈值），异常数据不触发
     if not damageError
@@ -604,8 +704,8 @@ function Micro:repeatOrRelease(state, mon, now)
         self:setBusy(state, true)
         state.expected = state.b
         state.start = now
-        state.read_after = now + (cfg.micro_read_delay or 0.8)
-        state.learn_until = now + (cfg.micro_learn_window or 2.0)
+        state.read_after = now + (cfg.micro_read_delay or 2.3)
+        state.learn_until = now + (cfg.micro_learn_window or 2.6)
         state.p_acc = 0
         state.m_acc = 0
         state.party_acc = 0
@@ -641,7 +741,7 @@ end
 -- 善良权重（双向）：
 --   B 窗口造成直接伤害（p_acc 已过滤 DoT）-> 善良权重减少；
 --   窗口内出现玩家受击动作变化且没有直接伤害 -> 善良权重增加。
--- 权重写入 A->B 的 B，供善良阶段（benevolent）代理选招使用。
+-- 善良/恶意竞速（A 招式级）：未封顶时按权重比例作为临时标签，封顶后给正式标签并退出门控。
 function Micro:recordKindHit(mon, state, now)
     if not state or not state.seen_b then return end
     local pool = self:observePool(state, mon)
@@ -748,6 +848,13 @@ end
 
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+    -- 地形高度差门：关闭时不学习不代理（含非飞行招式），丢弃该怪进行中的观察/窗口
+    if self.flying_trace and self.flying_trace.altGateOpen
+        and not self.flying_trace:altGateOpen(mon) then
+        self.states[mon.ptr] = nil
+        if self.burn_states then self.burn_states[mon.ptr] = nil end
+        return
+    end
 
     local state = self.states[mon.ptr]
     -- 灼烧/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
@@ -760,6 +867,13 @@ function Micro:update(mon, player, now, allowNew)
     if state and state.busy then
         -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
         if mon.fsm == state.expected then
+            -- 命中玩家方向：只记录被命中玩家（本地/队伍受击者）的方向；前后都命中则都记
+            if (mon.party_p_loss and mon.party_p_loss > 0)
+                or (player and ((player.p_loss or 0) > 0 or (player.direct_p_loss or 0) > 0)) then
+                local f, b = self.adapter:hitDirsOf(mon, player)
+                if f then state.hit_dir_front = true end
+                if b then state.hit_dir_back = true end
+            end
             if mon.is_target and player and player.p_loss and player.p_loss > 0 then
                 state.p_acc = (state.p_acc or 0) + player.p_loss
             end
@@ -925,17 +1039,38 @@ function Micro:update(mon, player, now, allowNew)
     local context = self:contextOf(mon, player, now)
     self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
-    if self.config.micro_a_weight_gate ~= false
-        and not pool:aAllowed(mon.mon_id, mon.fsm) then
+    local allowA, failGate, dirReleased = self:checkAGates(pool, mon.mon_id, mon.fsm, context.direction)
+    if not allowA then
         state.skip_fsm = mon.fsm
-        local dmg, idle = pool:aACounts(mon.mon_id, mon.fsm)
-        self.log:info("micro_a_weight_zero_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
-            "[单招] 跳过 当前招=%d：当前招攻击占比不足（攻击=%d 待机=%d），暂停代理探索",
-            mon.fsm, dmg, idle)
+        if failGate == "direction" then
+            local frontW, backW = pool:aDirCounts(mon.mon_id, mon.fsm)
+            self.log:info("micro_a_dir_weight_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
+                "[单招] 跳过 当前招=%d：%s方向权重不足（前方=%d 后方=%d），暂停代理探索",
+                mon.fsm, LogText.directionName(context.direction), frontW, backW)
+        else
+            local dmg, idle = pool:aACounts(mon.mon_id, mon.fsm)
+            self.log:info("micro_a_weight_zero_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
+                "[单招] 跳过 当前招=%d：当前招攻击占比不足（攻击=%d 待机=%d），暂停代理探索",
+                mon.fsm, dmg, idle)
+        end
         return
     end
 
     local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
+    -- 方向权重模糊出招：当前玩家方向对应的方向权重越高越倾向代理，反向权重越高越抑制
+    -- 方向权重前/后都封顶后取消方向模糊边界（dirReleased）
+    local dirBias = 0
+    if not dirReleased then
+        dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
+    end
+    if dirBias ~= 0 then
+        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.15), 0, 1)
+    end
+    -- 范围技能：玩家在左右/未知方位且近距离时额外增加出招权重（前后方向正常可代理，不额外加成）
+    local aoeBonus = self:rangeSkillBonus(mon, context, dirReleased)
+    if aoeBonus > 0 then
+        chance = self.core.clamp(chance + aoeBonus, 0, 1)
+    end
     if math.random() > chance then
         state.skip_fsm = mon.fsm
         self.chains[mon.ptr] = 0

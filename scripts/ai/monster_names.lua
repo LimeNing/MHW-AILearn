@@ -91,6 +91,7 @@ MonsterNames.names = {
     [84] = { "冰豺狼", "[s] Wulg", "ems063_00" }, -- 0x54 Monsters(zako)
     [85] = { "冬翼龙", "[s] Cortos", "ems064_00" }, -- 0x55 Monsters(zako)
     [86] = { "兽缠族", "[s] Boaboa", "ems061_01" }, -- 0x56 Monsters(zako)
+    [87] = { "煌黑龙", "Alatreon", "em050_00" }, -- 0x57 Monsters(boss)
     [88] = { "金火龙", "Gold Rathian", "em001_02" }, -- 0x58 Monsters(boss)
     [89] = { "银火龙", "Silver Rathalos", "em002_02" }, -- 0x59 Monsters(boss)
     [90] = { "黑狼鸟", "Yian Garuga", "em018_00" }, -- 0x5A Monsters(boss)
@@ -103,6 +104,7 @@ MonsterNames.names = {
     [97] = { "冥赤龙", "Safi'jiiva", "em104_00" }, -- 0x61 Monsters(boss)
     [98] = { "训练小车", "[s]Training Cart", "ems062_03" }, -- 0x62 Monsters(zako)
     [99] = { "战痕黑狼鸟", "Scarred Yian Garuga", "em018_05" }, -- 0x63 Monsters(boss)
+    [100] = { "霜刃冰牙龙", "Frostfang Barioth", "em042_05" }, -- 0x64 Monsters(boss)
     -- 手动补充（Excel 只收录到 0x63）：黑龙游戏怪物 ID=101(0x65)，THK 思维表/解包目录为 em013_00 / em013_55
     [101] = { "黑龙", "Fatalis", "em013_00/em013_55" },
 }

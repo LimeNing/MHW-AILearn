@@ -11,6 +11,7 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <cmath>
 #include <unordered_map>
 #include <vector>
 #include <lua.hpp>
@@ -74,6 +75,7 @@ struct MonsterSnapshotWritten {
     float frame = 0.0f;
     float frameEnd = 0.0f;
     float progress = 0.0f;
+    float distance = 0.0f;
     bool valid = false;
     ULONGLONG stamp = 0;
 };
@@ -119,6 +121,7 @@ struct MonsterSnapshot {
     float z = 0.0f;
     float frame = 0.0f;
     float frameEnd = 0.0f;
+    float distance = 0.0f;
 };
 
 struct PlayerSnapshot {
@@ -434,6 +437,8 @@ static void SetMonsterSnapshotTableIncremental(lua_State* L, int idx, const Mons
         lua_setfield(L, idx, "frame_end");
         lua_pushnumber(L, (lua_Number)progress);
         lua_setfield(L, idx, "progress");
+        lua_pushnumber(L, (lua_Number)s.distance);
+        lua_setfield(L, idx, "distance");
         // 记录本次全量写入值
         if (slot < 0) {
             slot = 0;
@@ -445,7 +450,7 @@ static void SetMonsterSnapshotTableIncremental(lua_State* L, int idx, const Mons
         }
         cache[slot] = MonsterSnapshotWritten{
             s.ptr, s.fsm, s.hp, s.hpMax, s.hpValid, dead,
-            s.x, s.y, s.z, s.frame, s.frameEnd, progress, true, now
+            s.x, s.y, s.z, s.frame, s.frameEnd, progress, s.distance, true, now
         };
         return;
     }
@@ -461,6 +466,7 @@ static void SetMonsterSnapshotTableIncremental(lua_State* L, int idx, const Mons
     if (s.frame != c.frame) { lua_pushnumber(L, (lua_Number)s.frame); lua_setfield(L, idx, "frame"); c.frame = s.frame; }
     if (s.frameEnd != c.frameEnd) { lua_pushnumber(L, (lua_Number)s.frameEnd); lua_setfield(L, idx, "frame_end"); c.frameEnd = s.frameEnd; }
     if (progress != c.progress) { lua_pushnumber(L, (lua_Number)progress); lua_setfield(L, idx, "progress"); c.progress = progress; }
+    if (s.distance != c.distance) { lua_pushnumber(L, (lua_Number)s.distance); lua_setfield(L, idx, "distance"); c.distance = s.distance; }
     c.stamp = now;
 }
 
@@ -505,6 +511,32 @@ static int PushChildTable(lua_State* L, int parentIdx, const char* key) {
         lua_newtable(L);
         lua_pushvalue(L, -1);
         lua_setfield(L, parentIdx, key);
+    }
+    return lua_gettop(L);
+}
+
+// 以 lightuserdata 为键取 registry 表（避免每帧字符串哈希查找）
+static int PushRegistryPointerTable(lua_State* L, void* key) {
+    lua_pushlightuserdata(L, key);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushlightuserdata(L, key);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+    return lua_gettop(L);
+}
+
+// 取/建数组子表（整数下标 rawgeti/rawseti，避免字符串查找）
+static int GetArrayTable(lua_State* L, int parentIdx, int index) {
+    lua_rawgeti(L, parentIdx, index);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, parentIdx, index);
     }
     return lua_gettop(L);
 }
@@ -619,11 +651,13 @@ static int System_Fast_GetPlayerSnapshot(lua_State* pL) {
 static int System_Fast_GetFrameSnapshot(lua_State* pL) {
     // 复用快照表：避免每帧为玩家/怪物/外层数组创建大量 Lua 表造成 GC 压力。
     // 脚本侧只在当前帧读取快照字段并复制成自己的表，不跨帧持有这些缓存表。
-    const int cacheIdx = LuaFast::PushRegistryTable(pL, "MHW-AILearn.FrameSnapCache");
-    const int dataIdx = LuaFast::PushChildTable(pL, cacheIdx, "data");
-    const int monstersIdx = LuaFast::PushChildTable(pL, dataIdx, "monsters");
-    const int playerIdx = LuaFast::PushChildTable(pL, cacheIdx, "player");
-    const int monTablesIdx = LuaFast::PushChildTable(pL, cacheIdx, "monster_tables");
+    // 缓存子表通过 lightuserdata 键 + 整数下标访问（避免每帧多次字符串查表）
+    static char kFrameSnapCacheKey;
+    const int cacheIdx = LuaFast::PushRegistryPointerTable(pL, &kFrameSnapCacheKey);
+    const int dataIdx = LuaFast::GetArrayTable(pL, cacheIdx, 1);
+    const int monstersIdx = LuaFast::GetArrayTable(pL, dataIdx, 2);
+    const int playerIdx = LuaFast::GetArrayTable(pL, dataIdx, 3);
+    const int monTablesIdx = LuaFast::GetArrayTable(pL, dataIdx, 4);
 
     uintptr_t playerPtr = 0;
     if (MH::Player::PlayerBasePlot != nullptr) {
@@ -634,13 +668,20 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
     }
     const ULONGLONG now = GetTickCount64();
     LuaFast::PlayerSnapshot playerSnap;
+    bool hasPlayerPos = false;
+    float playerX = 0.0f, playerZ = 0.0f;
     if (playerPtr != 0 && LuaFast::ReadPlayerSnapshot(playerPtr, playerSnap, now)) {
         LuaFast::SetPlayerSnapshotTableIncremental(pL, playerIdx, playerSnap);
         lua_pushvalue(pL, playerIdx);
+        hasPlayerPos = true;
+        playerX = playerSnap.x;
+        playerZ = playerSnap.z;
     } else {
         lua_pushnil(pL);
     }
     lua_setfield(pL, dataIdx, "player");
+    lua_pushvalue(pL, monstersIdx);
+    lua_setfield(pL, dataIdx, "monsters");
 
     const int oldCount = (int)lua_rawlen(pL, monstersIdx);
     int outIndex = 1;
@@ -654,6 +695,14 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
 
             LuaFast::MonsterSnapshot monSnap;
             if (!LuaFast::ReadMonsterSnapshot(ptr, monSnap, now)) continue;
+            // C++ 侧直接按同帧玩家坐标计算 2D 距离（Lua 侧不再每帧每怪 math.sqrt）
+            if (hasPlayerPos) {
+                const float dx = monSnap.x - playerX;
+                const float dz = monSnap.z - playerZ;
+                monSnap.distance = std::sqrt(dx * dx + dz * dz);
+            } else {
+                monSnap.distance = 0.0f;
+            }
 
             lua_pushinteger(pL, (lua_Integer)ptr);
             lua_rawget(pL, monTablesIdx);
@@ -677,6 +726,75 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
         lua_rawseti(pL, monstersIdx, i);
     }
     lua_pushvalue(pL, dataIdx);
+    return 1;
+}
+
+// 高精度性能计时（秒）：供 Lua 侧可选性能统计（每帧耗时/分段耗时）
+// 批量读取队伍槽位（一次 C++ 调用，替代 Lua 每槽多次 read/readPtr）：
+// 返回数组 { {slot, ptr, hp_ptr, hp, hp_max, hp_valid, fsm, lmt, x, z}, ... }；
+// 仅返回 ptr 有效的槽位；hp_valid=false 表示读取失败或数值非法。
+static int System_Fast_ReadParty(lua_State* pL) {
+    constexpr uintptr_t PARTY_SLOT_OFFSET = 0x50;
+    constexpr uintptr_t PARTY_STRIDE = 0x740;
+    constexpr int PARTY_SLOTS = 0x18;
+    constexpr uintptr_t PARTY_PLAYER_OFFSET = 0x8;
+    constexpr uintptr_t PARTY_HP_OFFSET = 0x7630;
+
+    // 队伍基址指针位于 0x14500ECA0（与 adapter.lua 的 PARTY_BASE 一致，读取该地址处的 8 字节指针）；
+    // 不能用 MH::Player::PlayerBasePlot（那是玩家基址符号，会导致 24 槽读到错误内存并反复 SEH 异常卡顿）。
+    uintptr_t base = 0;
+    LuaFast::Read((uintptr_t)0x14500ECA0, base);
+    if (base < 0x10000) {
+        lua_pushnil(pL);
+        return 1;
+    }
+    lua_newtable(pL);
+    int outIndex = 1;
+    for (int i = 0; i < PARTY_SLOTS; ++i) {
+        uintptr_t ptr = 0;
+        if (!LuaFast::Read(base + PARTY_SLOT_OFFSET + (uintptr_t)i * PARTY_STRIDE + PARTY_PLAYER_OFFSET, ptr)
+            || ptr < 0x10000) {
+            continue;
+        }
+        uintptr_t hpPtr = 0;
+        LuaFast::Read(ptr + PARTY_HP_OFFSET, hpPtr);
+        LuaFast::HpPair hpPair{0.0f, 0.0f};
+        bool hpValid = false;
+        if (hpPtr >= 0x10000 && LuaFast::Read(hpPtr + 0x60, hpPair)) {
+            hpValid = hpPair.maxHp > 1.0f && hpPair.maxHp < 10000.0f
+                && hpPair.hp >= 0.0f && hpPair.hp <= hpPair.maxHp * 1.2f;
+        }
+        int fsm = 0;
+        LuaFast::Read(ptr + 0x6278, fsm);
+        uintptr_t lmtPtr = 0;
+        LuaFast::Read(ptr + 0x468, lmtPtr);
+        int lmt = 0;
+        if (lmtPtr >= 0x10000) LuaFast::Read(lmtPtr + 0xE9C4, lmt);
+        LuaFast::Float3 pos{0.0f, 0.0f, 0.0f};
+        LuaFast::Read(ptr + 0x160, pos);
+
+        lua_newtable(pL);
+        lua_pushinteger(pL, i); lua_setfield(pL, -2, "slot");
+        lua_pushinteger(pL, (lua_Integer)ptr); lua_setfield(pL, -2, "ptr");
+        lua_pushinteger(pL, (lua_Integer)hpPtr); lua_setfield(pL, -2, "hp_ptr");
+        lua_pushnumber(pL, (lua_Number)hpPair.hp); lua_setfield(pL, -2, "hp");
+        lua_pushnumber(pL, (lua_Number)hpPair.maxHp); lua_setfield(pL, -2, "hp_max");
+        lua_pushboolean(pL, hpValid ? 1 : 0); lua_setfield(pL, -2, "hp_valid");
+        lua_pushinteger(pL, fsm); lua_setfield(pL, -2, "fsm");
+        lua_pushinteger(pL, lmt); lua_setfield(pL, -2, "lmt");
+        lua_pushnumber(pL, (lua_Number)pos.x); lua_setfield(pL, -2, "x");
+        lua_pushnumber(pL, (lua_Number)pos.z); lua_setfield(pL, -2, "z");
+        lua_rawseti(pL, -2, outIndex++);
+    }
+    return 1;
+}
+
+static int System_Fast_PerfNow(lua_State* pL) {
+    static LARGE_INTEGER freq = {};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    lua_pushnumber(pL, (lua_Number)now.QuadPart / (lua_Number)freq.QuadPart);
     return 1;
 }
 
@@ -719,4 +837,6 @@ static void RegisterLuaFast(lua_State* L) {
     lua_register(L, "GetPlayerSnapshot", System_Fast_GetPlayerSnapshot);
     lua_register(L, "GetFrameSnapshot", System_Fast_GetFrameSnapshot);
     lua_register(L, "SetMonsterFsm", System_Fast_SetMonsterFsm);
+    lua_register(L, "ReadParty", System_Fast_ReadParty);
+    lua_register(L, "PerfNow", System_Fast_PerfNow);
 }

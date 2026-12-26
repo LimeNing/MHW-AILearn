@@ -20,6 +20,37 @@
 
 local LogText = require("ai.log_text")
 local SkillUtil = require("ai.skill_util")
+local WeightPair = require("ai.weight_pair")
+
+-- A 成对权重表：攻击/待机、前/后方向（统一由 WeightPair 初始化/裁剪/累加）
+local PAIR_FIELD_CAPS = {
+    { field = "a_damage", config = "micro_a_damage_cap", default = 51 },
+    { field = "a_idle", config = "micro_a_idle_cap", default = 50 },
+    { field = "a_front", config = "micro_a_front_cap", default = 50 },
+    { field = "a_back", config = "micro_a_back_cap", default = 51 },
+}
+local PAIR_SPEC_BY_FIELD = {}
+for _, spec in ipairs(PAIR_FIELD_CAPS) do
+    PAIR_SPEC_BY_FIELD[spec.field] = spec
+end
+
+-- 善良/恶意竞速权重（A 招式级）：同样做超限裁剪；标签由 addKindWeight 竞赛产生
+local KIND_CAP_FIELDS = {
+    { field = "a_good", config = "micro_kind_good_cap", default = 51 },
+    { field = "a_evil", config = "micro_kind_evil_cap", default = 50 },
+}
+
+-- 按当前配置初始化并裁剪权重表，返回是否有变化（加载与配置热重载共用）
+local function clampWeightFields(pool, data, specs)
+    local changed = false
+    for _, spec in ipairs(specs) do
+        WeightPair.ensure(data, spec.field)
+        if WeightPair.clampAll(data[spec.field], tonumber(pool.config[spec.config]) or spec.default) then
+            changed = true
+        end
+    end
+    return changed
+end
 
 local Pool = {}
 Pool.__index = Pool
@@ -152,6 +183,16 @@ function Pool:setConfig(config)
     self._damage_windows = {}
     -- DoT 首次招式待归属记录（仅内存）
     self._pending_burn = {}
+    -- 配置热重载后按新上限重新裁剪已缓存数据的成对/竞速权重（不重建缓存）
+    if type(self.cache) == "table" then
+        for _, data in pairs(self.cache) do
+            if type(data) == "table" then
+                local changed = clampWeightFields(self, data, PAIR_FIELD_CAPS)
+                if clampWeightFields(self, data, KIND_CAP_FIELDS) then changed = true end
+                if changed then data.dirty = true end
+            end
+        end
+    end
 end
 
 function Pool:path(mon_id)
@@ -176,29 +217,12 @@ function Pool:load(mon_id)
     -- 旧距离池键迁移到新分段（1800_2600→1800_2800、2600_3600→2800_4000、3600_plus→4000_plus）
     if migrateLegacyDistances(data) then data.dirty = true end
     if migrateEntryIds(data, mon_id) then data.dirty = true end
-    data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
-    data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
-    -- 攻击/待机权重上限裁剪（历史存档超限值也收回到上限）
-    local dmgCap = tonumber(self.config.micro_a_damage_cap) or 52
-    local idleCap = tonumber(self.config.micro_a_idle_cap) or 51
-    if dmgCap > 0 then
-        for key, value in pairs(data.a_damage) do
-            local n = tonumber(value) or 0
-            if n > dmgCap then
-                data.a_damage[key] = dmgCap
-                data.dirty = true
-            end
-        end
-    end
-    if idleCap > 0 then
-        for key, value in pairs(data.a_idle) do
-            local n = tonumber(value) or 0
-            if n > idleCap then
-                data.a_idle[key] = idleCap
-                data.dirty = true
-            end
-        end
-    end
+    data.a_good = type(data.a_good) == "table" and data.a_good or {}
+    data.a_evil = type(data.a_evil) == "table" and data.a_evil or {}
+    data.a_kind_tag = type(data.a_kind_tag) == "table" and data.a_kind_tag or {}
+    -- A 成对权重与善良/恶意竞速权重：统一初始化并裁剪超限历史值
+    if clampWeightFields(self, data, PAIR_FIELD_CAPS) then data.dirty = true end
+    if clampWeightFields(self, data, KIND_CAP_FIELDS) then data.dirty = true end
     -- [隔离：空伤害池] 不再初始化/合并 no_damage；旧文件中的该字段原样保留
     -- if type(data.no_damage) ~= "table" then data.no_damage = {} end
     self.cache[mon_id] = data
@@ -239,7 +263,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight", "burn_weight",
+    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "burn_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -330,6 +354,18 @@ local function clamp(v, lo, hi)
     return v
 end
 
+-- 阶段招式归属：已封顶用正式标签（强度 1）；未封顶按当前善良/恶意竞速权重比例做临时标签
+local function kindAffinity(entry)
+    local tag = entry.kind_tag
+    if tag == "good" or tag == "evil" then return tag, 1 end
+    local g = tonumber(entry.kind_good) or 0
+    local e = tonumber(entry.kind_evil) or 0
+    if g <= 0 and e <= 0 then return nil, 0 end
+    if g == e then return nil, 0 end
+    if g > e then return "good", g / (g + e) end
+    return "evil", e / (g + e)
+end
+
 -- pickWeighted 复用缓冲表，避免每次选招都新建 values/weights 表
 local scratchValues, scratchWeights = {}, {}
 
@@ -381,15 +417,16 @@ local function pickWeighted(cfg, list, profile, context, opts)
         --   lowMaxHitRate：单次最大伤害越低越善良
         --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
         local kindBonus = 0
+        local kindTag, kindStrength = kindAffinity(item.entry)
         if orientation < 0 then
             local denom = samples + prior
             local hits = (tonumber(item.entry.hits) or 0) * df
-            local kind = (tonumber(item.entry.kind_weight) or 0) * df
             local bursts = (tonumber(item.entry.bursts) or 0) * df
             local maxHit = (tonumber(item.entry.max_hit) or 0) * df
             local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
             local zeroRate = math.max(0, samples - hits) / denom
-            local missRate = math.max(0, samples - hits - kind) / denom
+            -- 命中无伤的连续权重已改为善良/恶意竞速标签，missRate 与零伤率同口径
+            local missRate = zeroRate
             local ref = tonumber(cfg.micro_kind_damage_ref) or 0.15
             local lowDamageRate = ref > 0 and (1 - math.min(1, damage / ref)) or 0
             local burstRate = samples > 0 and (bursts / samples) or 0
@@ -406,7 +443,14 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 or cfg.micro_kind_low_burst_weight or 0
             local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
                 or cfg.micro_kind_low_maxhit_weight or 0
-            kindBonus = (cfg.micro_kind_weight or 0) * (kind / denom)
+            -- 本阶段招式优先：善良标签 +micro_kind_weight；恶意标签模糊加权 +micro_kind_evil_cross_weight
+            local tagBonus = 0
+            if kindTag == "good" then
+                tagBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
+            elseif kindTag == "evil" then
+                tagBonus = (cfg.micro_kind_evil_cross_weight or 0.3) * kindStrength
+            end
+            kindBonus = tagBonus
                 + zeroW * zeroRate
                 + missW * missRate
                 + lowW * lowDamageRate
@@ -434,7 +478,6 @@ local function pickWeighted(cfg, list, profile, context, opts)
             local heavy = (tonumber(item.entry.heavy_hits) or 0) * df
             local maxHit = (tonumber(item.entry.max_hit) or 0) * df
             local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
-            local kind = (tonumber(item.entry.kind_weight) or 0) * df
             local zeroRate = math.max(0, samples - hits) / denom
             local hitRate = hits / denom
             local burstRate = samples > 0 and (bursts / samples) or 0
@@ -449,7 +492,6 @@ local function pickWeighted(cfg, list, profile, context, opts)
                 + (cfg.micro_damage_maxhit_weight or 0.5) * maxRatio
                 + (cfg.micro_damage_hitrate_weight or 0.4) * hitRate
                 - (cfg.micro_damage_zero_penalty or 0.8) * zeroRate
-                - (cfg.micro_damage_kind_penalty or 0.6) * (kind / denom)
             local mult = 1
             local hpRatio = context and tonumber(context.player_hp_ratio)
             if hpRatio and hpRatio <= (cfg.micro_damage_low_hp_threshold or 0.5) then
@@ -464,7 +506,14 @@ local function pickWeighted(cfg, list, profile, context, opts)
             -- 灼烧类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
-            kindBonus = (cfg.micro_kind_cross_weight or 0.6) * math.min(1, kind / denom)
+            -- 本阶段招式优先：恶意标签 +micro_kind_weight；善良标签模糊加权 +micro_kind_cross_weight（0.6）
+            if kindTag == "evil" then
+                kindBonus = (cfg.micro_kind_weight or 1.0) * kindStrength
+            elseif kindTag == "good" then
+                kindBonus = (cfg.micro_kind_cross_weight or 0.6) * kindStrength
+            else
+                kindBonus = 0
+            end
         end
         local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value
@@ -818,69 +867,136 @@ function Pool:hasA(mon_id, a_fsm)
     return type(row) == "table" and next(row) ~= nil
 end
 
--- A 白名单（伤害动作 vs 待机动作，类似飞行白名单的 air/ground + min_samples + ratio）
-function Pool:aACounts(mon_id, a_fsm)
+-- A 成对权重读写（攻击/待机、前/后方向共用同一实现）
+function Pool:_pairCounts(mon_id, a_fsm, fieldA, fieldB)
     if type(a_fsm) ~= "number" then return 0, 0 end
     local data = self:load(mon_id)
     local key = tostring(a_fsm)
-    local dmg = tonumber(data.a_damage and data.a_damage[key]) or 0
-    local idle = tonumber(data.a_idle and data.a_idle[key]) or 0
-    return dmg, idle
+    return WeightPair.get(data[fieldA], key), WeightPair.get(data[fieldB], key)
+end
+
+function Pool:_addPairWeight(mon_id, a_fsm, field, step, cap)
+    if type(a_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    WeightPair.bump(WeightPair.ensure(data, field), tostring(a_fsm), step, cap)
+    data.dirty = true
+end
+
+-- A 白名单（伤害动作 vs 待机动作，类似飞行白名单的 air/ground + min_samples + ratio）
+function Pool:aACounts(mon_id, a_fsm)
+    return self:_pairCounts(mon_id, a_fsm, "a_damage", "a_idle")
 end
 
 function Pool:addADamage(mon_id, a_fsm)
-    if type(a_fsm) ~= "number" then return end
-    local data = self:load(mon_id)
-    local key = tostring(a_fsm)
-    if type(data.a_damage) ~= "table" then data.a_damage = {} end
     local step = tonumber(self.config.micro_a_damage_step) or 4
     if step <= 0 then step = 4 end
-    local cap = tonumber(self.config.micro_a_damage_cap) or 52
-    local value = (tonumber(data.a_damage[key]) or 0) + step
-    if cap > 0 and value > cap then value = cap end
-    data.a_damage[key] = value
-    data.dirty = true
+    self:_addPairWeight(mon_id, a_fsm, "a_damage", step,
+        tonumber(self.config.micro_a_damage_cap) or 51)
 end
 
 function Pool:addAIdle(mon_id, a_fsm)
-    if type(a_fsm) ~= "number" then return end
-    local data = self:load(mon_id)
-    local key = tostring(a_fsm)
-    if type(data.a_idle) ~= "table" then data.a_idle = {} end
     local step = tonumber(self.config.micro_a_idle_step) or 1
     if step <= 0 then step = 1 end
-    local cap = tonumber(self.config.micro_a_idle_cap) or 51
-    local value = (tonumber(data.a_idle[key]) or 0) + step
-    if cap > 0 and value > cap then value = cap end
-    data.a_idle[key] = value
-    data.dirty = true
+    self:_addPairWeight(mon_id, a_fsm, "a_idle", step,
+        tonumber(self.config.micro_a_idle_cap) or 50)
 end
 
 function Pool:aAllowed(mon_id, a_fsm)
     if self.config.micro_a_weight_gate == false then return true end
     local dmg, idle = self:aACounts(mon_id, a_fsm)
-    local definite = dmg + idle
-    local minS = tonumber(self.config.micro_a_min_samples) or 5
-    if definite < minS then
-        return self.config.micro_a_unknown_allow ~= false
-    end
-    return (dmg / definite) >= (tonumber(self.config.micro_a_ratio_threshold) or 0.5)
+    return WeightPair.allowed(dmg, idle,
+        tonumber(self.config.micro_a_ratio_threshold) or 0.5,
+        tonumber(self.config.micro_a_min_samples) or 5,
+        self.config.micro_a_unknown_allow ~= false)
 end
 
--- 善良权重（双向，类似 A 的伤害/待机权重）：
---   reason="hit"    命中但无直接伤害（已过滤 DoT）-> +micro_kind_hit_step
---   reason="damage" 造成直接伤害                    -> -micro_kind_damage_step
--- 结果限制在 [0, micro_kind_weight_cap]；A->B 的 B 权重，供善良阶段代理选招使用。
-function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
-    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+-- A 方向权重（仅前/后两个方向，仿攻击/待机两个权重计数）：
+--   玩家在怪物前方(20-160°)出招一次 -> 前方权重 +step（上限 micro_a_front_cap=50）
+--   玩家在怪物后方(210-310°)出招一次 -> 后方权重 +step（上限 micro_a_back_cap=51）
+--   其余方向/无方向不累计。
+-- 使用：aDirAllowed 作为方向门；aDirBias 提供 -1..1 的模糊出招权重。
+function Pool:aDirCounts(mon_id, a_fsm)
+    return self:_pairCounts(mon_id, a_fsm, "a_front", "a_back")
+end
+
+function Pool:addADirWeight(mon_id, a_fsm, direction)
+    if direction ~= "front" and direction ~= "back" then return end
+    local step = tonumber(self.config.micro_a_dir_step) or 1
+    if step <= 0 then step = 1 end
+    if direction == "front" then
+        self:_addPairWeight(mon_id, a_fsm, "a_front", step,
+            tonumber(self.config.micro_a_front_cap) or 50)
+    else
+        self:_addPairWeight(mon_id, a_fsm, "a_back", step,
+            tonumber(self.config.micro_a_back_cap) or 51)
+    end
+end
+
+function Pool:aDirAllowed(mon_id, a_fsm, direction)
+    if self.config.micro_a_dir_weight_gate == false then return true end
+    if direction ~= "front" and direction ~= "back" then return true end
+    local front, back = self:aDirCounts(mon_id, a_fsm)
+    local match = direction == "front" and front or back
+    local other = direction == "front" and back or front
+    return WeightPair.allowed(match, other,
+        tonumber(self.config.micro_a_dir_ratio_threshold) or 0.5,
+        tonumber(self.config.micro_a_dir_min_samples) or 5,
+        self.config.micro_a_dir_unknown_allow == true)
+end
+
+-- 模糊出招权重：当前玩家方向的方向倾向 -1..1（正=偏向当前方向，负=偏向另一方向，0=无方向/无样本）
+function Pool:aDirBias(mon_id, a_fsm, direction)
+    if direction ~= "front" and direction ~= "back" then return 0 end
+    local front, back = self:aDirCounts(mon_id, a_fsm)
+    return WeightPair.bias(direction == "front" and front or back,
+        direction == "front" and back or front)
+end
+
+-- 两组权重封顶状态一次读取（配置与默认值统一取自 PAIR_FIELD_CAPS）：
+--   attackCapped：攻击与待机都达到各自上限（51/50）→ 取消攻击/待机门控；
+--   dirCapped   ：前方与后方都达到各自上限（50/51）→ 取消方向门控与方向模糊边界（原地范围技能）。
+function Pool:aCappedGates(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return false, false end
     local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    local cfg = self.config
+    local function pairCapped(fieldA, fieldB)
+        local a, b = PAIR_SPEC_BY_FIELD[fieldA], PAIR_SPEC_BY_FIELD[fieldB]
+        return WeightPair.bothCapped(
+            WeightPair.get(data[fieldA], key), WeightPair.get(data[fieldB], key),
+            tonumber(cfg[a.config]) or a.default, tonumber(cfg[b.config]) or b.default)
+    end
+    return pairCapped("a_damage", "a_idle"), pairCapped("a_front", "a_back")
+end
+
+function Pool:aAttackCapped(mon_id, a_fsm)
+    return (self:aCappedGates(mon_id, a_fsm)) == true
+end
+
+function Pool:aDirCapped(mon_id, a_fsm)
+    local _, dirCapped = self:aCappedGates(mon_id, a_fsm)
+    return dirCapped == true
+end
+
+-- A 级善良/恶意标签：竞速先封顶的条目把标签写入 data.a_kind_tag[A]，标签招式退出门控
+function Pool:aKindTag(mon_id, a_fsm)
+    if type(a_fsm) ~= "number" then return nil end
+    local data = self:load(mon_id)
+    return data.a_kind_tag and data.a_kind_tag[tostring(a_fsm)] or nil
+end
+
+function Pool:aKindTagged(mon_id, a_fsm)
+    return self:aKindTag(mon_id, a_fsm) ~= nil
+end
+
+-- 统一入口：确保 entries[A][dist][B] 条目存在并返回（新条目带固定连招段 ID）
+function Pool:_ensureEntry(data, mon_id, a_fsm, b_fsm, dist)
     local key = tostring(a_fsm)
     local row = data.entries[key]
     if type(row) ~= "table" then
         row = {}
         data.entries[key] = row
     end
-    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
     local pool = row[dist]
     if type(pool) ~= "table" then
         pool = {}
@@ -893,41 +1009,92 @@ function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
             monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
             -- 连招段唯一 ID，学习创建时固定并持久化
             id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
+            -- A 级竞速标签（若该 A 已封顶则新条目直接继承）
+            kind_tag = data.a_kind_tag and data.a_kind_tag[tostring(a_fsm)] or nil,
+            kind_good = WeightPair.get(data.a_good, tostring(a_fsm)),
+            kind_evil = WeightPair.get(data.a_evil, tostring(a_fsm)),
         }
         pool[b_fsm] = entry
     end
-    local now = os.time()
-    local halfLife = self.config.micro_sample_half_life or 0
-    if entry.samples then
-        local f = decayFactor(entry, now, halfLife)
-        if f < 1 then decayEntry(entry, f) end
+    return entry
+end
+
+-- 把 A 级竞速状态同步到该 A 下的所有 A->B 条目（选招评分读取正式标签或未封顶时的临时权重）
+function Pool:_syncKindState(data, a_fsm, tag, goodW, evilW)
+    local row = data.entries and data.entries[tostring(a_fsm)]
+    if type(row) ~= "table" then return end
+    for _, pool in pairs(row) do
+        if type(pool) == "table" then
+            for _, entry in pairs(pool) do
+                if type(entry) == "table" then
+                    entry.kind_tag = tag
+                    entry.kind_good = goodW
+                    entry.kind_evil = evilW
+                end
+            end
+        end
     end
-    entry.updated = now
+end
+
+function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local key = tostring(a_fsm)
+    -- 竞速已结束（已有正式标签）：不再累加、不再同步条目、不标记写盘（避免无效脏数据与硬盘写入）
+    if data.a_kind_tag[key] then return end
+    -- 确保 A->B 条目存在（固定连招段 ID 与样本结构保持原逻辑）
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    self:_ensureEntry(data, mon_id, a_fsm, b_fsm, dist)
     local cfg = self.config
-    local cur = tonumber(entry.kind_weight) or 0
-    local step, isDamage
-    if reason == "damage" then
-        step = tonumber(cfg.micro_kind_damage_step) or 1
-        isDamage = true
-        cur = cur - step
-    else
-        step = tonumber(cfg.micro_kind_hit_step) or 1
-        cur = cur + step
+    local isDamage = reason == "damage"
+    -- 善良/恶意竞速（A 招式级）：
+    --   reason="hit"    命中但无直接伤害 -> 善良竞速权重 +micro_kind_good_step（默认 2）
+    --   reason="damage" 造成直接伤害     -> 恶意竞速权重 +micro_kind_evil_step（默认 1）
+    -- 先封顶者（善良 51 / 恶意 50）决定该 A 的标签（"good"/"evil"），写入 a_kind_tag[A]
+    -- 并同步到该 A 下所有 A->B 条目；标签后该招退出门控，不再累加。
+    local tag = data.a_kind_tag[key]
+    if tag == nil then
+        local step = tonumber(isDamage and cfg.micro_kind_evil_step or cfg.micro_kind_good_step)
+        if not step or step <= 0 then step = isDamage and 1 or 2 end
+        local goodCap = tonumber(cfg.micro_kind_good_cap) or 51
+        local evilCap = tonumber(cfg.micro_kind_evil_cap) or 50
+        if isDamage then
+            WeightPair.bump(data.a_evil, key, step, evilCap)
+        else
+            WeightPair.bump(data.a_good, key, step, goodCap)
+        end
+        local goodW = WeightPair.get(data.a_good, key)
+        local evilW = WeightPair.get(data.a_evil, key)
+        if goodW >= goodCap then
+            tag = "good"
+        elseif evilW >= evilCap then
+            tag = "evil"
+        end
+        if tag then
+            data.a_kind_tag[key] = tag
+        end
     end
-    if cur < 0 then cur = 0 end
-    local cap = tonumber(cfg.micro_kind_weight_cap) or 51
-    if cap > 0 and cur > cap then cur = cap end
-    entry.kind_weight = cur
+    -- 同步该 A 的正式标签 / 临时竞速权重到全部 A->B 条目（未封顶时按权重比例作为临时标签依据）
+    self:_syncKindState(data, a_fsm, tag,
+        WeightPair.get(data.a_good, key), WeightPair.get(data.a_evil, key))
     data.version = (data.version or 0) + 1
     data.dirty = true
-    if isDamage then
+    if tag then
+        self.log:info("micro_kind_tag_" .. tostring(mon_id) .. "_" .. key .. "_" .. tag,
+            "[单招] 竞速封顶：%s 当前招=%s→接续招=%s（善良=%d 恶意=%d）→ 标记为%s招式，退出门控",
+            tostring(mon_id), tostring(a_fsm), tostring(b_fsm),
+            WeightPair.get(data.a_good, key), WeightPair.get(data.a_evil, key),
+            LogText.word(tag == "good" and "善良" or "恶意", tag == "good" and "good" or "evil"))
+    elseif isDamage then
         self.log:info("micro_kind",
-            "[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s",
-            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+            "[单招] 恶意权重+%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s（恶意=%d）",
+            tonumber(cfg.micro_kind_evil_step) or 1, tostring(a_fsm), tostring(b_fsm),
+            context and context.distance or "?", WeightPair.get(data.a_evil, key))
     else
         self.log:info("micro_kind",
-            "[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s",
-            step, tostring(a_fsm), tostring(b_fsm), context and context.distance or "?")
+            "[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s（善良=%d）",
+            tonumber(cfg.micro_kind_good_step) or 2, tostring(a_fsm), tostring(b_fsm),
+            context and context.distance or "?", WeightPair.get(data.a_good, key))
     end
 end
 
@@ -1051,13 +1218,12 @@ function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
     local data = self:load(mon_id)
     local aKey = tostring(a_fsm)
     local changed = false
-    if data.a_damage and (tonumber(data.a_damage[aKey]) or 0) > 0 then
-        data.a_damage[aKey] = 0
-        changed = true
-    end
-    if data.a_idle and (tonumber(data.a_idle[aKey]) or 0) > 0 then
-        data.a_idle[aKey] = 0
-        changed = true
+    for _, spec in ipairs(PAIR_FIELD_CAPS) do
+        local map = data[spec.field]
+        if type(map) == "table" and WeightPair.get(map, aKey) > 0 then
+            map[aKey] = 0
+            changed = true
+        end
     end
     if changed then data.dirty = true end
 
@@ -1157,13 +1323,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     local entry = pool[b_fsm]
     if type(entry) ~= "table" then
         if hit <= 0 then return nil end
-        entry = {
-            samples = 0, hits = 0, player_loss = 0,
-            monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
-            -- 连招段唯一 ID，学习创建时固定并持久化
-            id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
-        }
-        pool[b_fsm] = entry
+        entry = self:_ensureEntry(data, mon_id, a_fsm, b_fsm, dist)
     end
 
     -- 认领之前待归属的 DoT 首次招式（若有）：写入当前条目

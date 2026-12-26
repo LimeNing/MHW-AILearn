@@ -58,6 +58,22 @@ long long g_monster_dtor_count = 0;
 bool g_monster_hook_attempted = false;
 ULONGLONG g_monster_hook_last_log = 0;
 
+// 非战斗 Boss/小怪/环境物白名单（Monsters(zako) 的游戏怪物 id）：
+// 这些怪物不记录进 g_monsters（GetAllMonster 不返回），Lua 侧不会加载/追踪它们；
+// 钩子仍为函数级，但回调内立即跳过。
+static bool IsNonCombatMonsterId(int id) {
+    switch (id) {
+        case 2: case 3: case 5: case 6: case 8:
+        case 40: case 41: case 42: case 43: case 44: case 45: case 46: case 47:
+        case 48: case 49: case 50: case 52: case 53: case 54: case 55: case 56:
+        case 57: case 58: case 59:
+        case 82: case 83: case 84: case 85: case 86: case 98:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // 读怪物 id/sub（SEH 保护，避免无效指针崩溃）
 static bool ReadMonsterIntSafe(const void* addr, int& value) {
     __try {
@@ -128,6 +144,13 @@ void log_script_error(const char* where, const std::string& error) {
     g_last_error = zh;
     log_line_bilingual(ui::LogLevel::Error, zh, en);
     core::diag_log(zh.c_str());
+}
+
+// 写入文件诊断日志（不经过 UI 面板）：供低频关键日志（如 [性能]）落盘，便于离线读取
+int script_diag_log(lua_State* L) {
+    const char* s = lua_tostring(L, 1);
+    if (s != nullptr && *s != '\0') core::diag_log(s);
+    return 0;
 }
 
 int script_print(lua_State* L) {
@@ -272,6 +295,7 @@ void install_monster_hooks() {
                 try {
                     const int result = g_monster_ctor_hook.call<int>(monster, id, subId);
                     ++g_monster_ctor_count;
+                    if (IsNonCombatMonsterId(id)) return result; // 非战斗白名单：不记录/不加载
                     if (g_monsters.find(monster) == g_monsters.end()) ++g_monster_ctor_added;
                     g_monsters[monster] = MonsterInfo{ id, subId };
                     return result;
@@ -301,7 +325,8 @@ void install_monster_hooks() {
                         const unsigned char* base = reinterpret_cast<const unsigned char*>(monster);
                         if (ReadMonsterIntSafe(base + 0x12280, id)
                             && ReadMonsterIntSafe(base + 0x12288, sub)
-                            && id >= 0 && id <= 99999) {
+                            && id >= 0 && id <= 99999
+                            && !IsNonCombatMonsterId(id)) {
                             g_monsters[monster] = MonsterInfo{ id, sub };
                             ++g_monster_launch_added;
                         }
@@ -413,23 +438,33 @@ int lua_memory_set_data(lua_State* L) {
     return 1;
 }
 
+// 热键读取共享逻辑：按下时再校验前台窗口，并缓存 30ms（同一帧多个热键只查一次窗口）
+static bool CheckKeyPressedShared(int key) {
+    if (GetKeyState(key) >= 0) return false;
+    thread_local ULONGLONG lastWindowCheck = 0;
+    thread_local bool windowFocused = false;
+    const ULONGLONG now = GetTickCount64();
+    if (lastWindowCheck == 0 || now - lastWindowCheck >= 30) {
+        lastWindowCheck = now;
+        windowFocused = Keyboard::CheckWindows();
+    }
+    return windowFocused;
+}
+
 int lua_key_is_pressed(lua_State* L) {
     const int key = static_cast<int>(lua_tointeger(L, -1));
-    bool ret = GetKeyState(key) < 0;
-    if (ret) {
-        // 仅在按键真正按下时才校验前台窗口，并缓存 30ms：
-        // 同一帧内 6 个热键轮询只做一次 GetForegroundWindow/GetWindowThreadProcessId
-        thread_local ULONGLONG lastWindowCheck = 0;
-        thread_local bool windowFocused = false;
-        const ULONGLONG now = GetTickCount64();
-        if (lastWindowCheck == 0 || now - lastWindowCheck >= 30) {
-            lastWindowCheck = now;
-            windowFocused = Keyboard::CheckWindows();
-        }
-        ret = windowFocused;
-    }
-    lua_pushboolean(L, ret);
+    lua_pushboolean(L, CheckKeyPressedShared(key));
     return 1;
+}
+
+// 批量热键：一次 C++ 调用读取多个 VK，按参数顺序返回多个布尔（省每帧多次跨语言调用）
+int lua_keys_mask(lua_State* L) {
+    const int n = lua_gettop(L);
+    for (int i = 1; i <= n; ++i) {
+        const int key = static_cast<int>(lua_tointeger(L, i));
+        lua_pushboolean(L, CheckKeyPressedShared(key));
+    }
+    return n;
 }
 
 int lua_xkey_is_pressed(lua_State* L) {
@@ -502,10 +537,13 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_GetMonsterSnapshot", System_Fast_GetMonsterSnapshot);
     lua_register(L, "MHW_AILearn_GetPlayerSnapshot", System_Fast_GetPlayerSnapshot);
     lua_register(L, "MHW_AILearn_GetFrameSnapshot", System_Fast_GetFrameSnapshot);
+    lua_register(L, "MHW_AILearn_ReadParty", System_Fast_ReadParty);
+    lua_register(L, "PerfNow", System_Fast_PerfNow);
     lua_register(L, "MHW_AILearn_SetMonsterFsm", System_Fast_SetMonsterFsm);
     lua_register(L, "MHW_AILearn_GlobalVariable_int", lua_global_int_get);
     lua_register(L, "MHW_AILearn_setGlobalVariable_int", lua_global_int_set);
     lua_register(L, "MHW_AILearn_CheckKeyIsPressed", lua_key_is_pressed);
+    lua_register(L, "MHW_AILearn_CheckKeysMask", lua_keys_mask);
     lua_register(L, "MHW_AILearn_XCheckKeyIsPressed", lua_xkey_is_pressed);
     lua_register(L, "MHW_AILearn_GetAllMonster", script_get_all_monsters);
     lua_register(L, "MHW_AILearn_GetMonsterHookStats", script_get_monster_hook_stats);
@@ -515,6 +553,7 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_EnsureDir", script_ensure_dir);
     lua_register(L, "MHW_AILearn_GetLanguage", lua_get_language);
     lua_register(L, "MHW_AILearn_LogBilingual", script_log_bilingual);
+    lua_register(L, "MHW_AILearn_DiagLog", script_diag_log);
 }
 
 bool run_loaded_chunk(lua_State* L, int load_err, const char* where) {

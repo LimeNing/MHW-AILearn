@@ -46,10 +46,53 @@ end
 function FlyingTrace:resetAll()
     self.states = {}
     self.gates = {}
+    self.alt_gates = {}
+end
+
+-- 地形高度差门（玩家与怪物 y 差，按怪滞回）：
+--   diff > high(1000) 或 diff < low(-800) -> 关闭（不学习不代理，含非飞行招式）
+--   关闭后仅当 diff 回到 [open_low(-100), open_high(100)] 才解除
+function FlyingTrace:updateAltGate(mon, player)
+    local playerY = type(player) == "table" and tonumber(player.y) or nil
+    if playerY == nil then return end
+    local ptr = mon.ptr
+    local diff = (tonumber(mon.y) or 0) - playerY
+    local gates = self.alt_gates
+    if not gates then
+        gates = {}
+        self.alt_gates = gates
+    end
+    local monId = mon.mon_id or ""
+    local gate = gates[ptr]
+    if not gate or gate.mon_id ~= monId then
+        gate = { mon_id = monId, open = true }
+        gates[ptr] = gate
+    end
+    local cfg = self.config
+    local high = tonumber(cfg.flying_alt_gate_high) or 1000
+    local low = tonumber(cfg.flying_alt_gate_low) or -800
+    local openLow = tonumber(cfg.flying_alt_gate_open_low) or -100
+    local openHigh = tonumber(cfg.flying_alt_gate_open_high) or 100
+    if gate.open then
+        if diff > high or diff < low then gate.open = false end
+    elseif diff >= openLow and diff <= openHigh then
+        gate.open = true
+    end
+    gate.diff = diff
+end
+
+function FlyingTrace:altGateOpen(mon)
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return true end
+    local gates = self.alt_gates
+    local gate = gates and gates[mon.ptr]
+    if not gate then return true end
+    if mon.mon_id and gate.mon_id ~= mon.mon_id then return true end
+    return gate.open ~= false
 end
 
 function FlyingTrace:record(state, mon)
     if not self.whitelist then return end
+    if not self:altGateOpen(mon) then return end
     local y = mon.y or 0
     local groundY = state.ground_y or y
     local dy = y - groundY
@@ -63,6 +106,9 @@ function FlyingTrace:update(mon, player, now, frame)
         self.states[mon.ptr] = nil
         return
     end
+
+    -- 高低差门始终更新（先于距离门），供学习/代理门控与飞行判定使用
+    self:updateAltGate(mon, player)
 
     -- 观察距离门：> max_distance(7000) 关闭；关闭后必须 < restore_distance(2000) 才恢复
     local gate = self.gates[mon.ptr]

@@ -5,7 +5,7 @@
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.11"
+Core.VERSION = "6.6.1"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -140,9 +140,10 @@ function Clock:reset()
     self._now = self.base
 end
 
--- 每帧只计算一次时间戳：tick 时刷新缓存并返回，帧内所有 now() 直接读缓存
-function Clock:_refreshNow()
-    local frame = self.frame
+-- 每帧只计算一次时间戳：tick 内联刷新缓存并返回，帧内所有 now() 直接读缓存
+function Clock:tick()
+    local frame = self.frame + 1
+    self.frame = frame
     local wallFrame = self._wall_frame
     -- os.time() 每秒才变化：每 30 帧最多校准一次，避免每帧/每次日志都做 C 调用
     if wallFrame == nil or (frame - wallFrame) >= 30 then
@@ -159,11 +160,6 @@ function Clock:_refreshNow()
     self.last_return = t
     self._now = t
     return t
-end
-
-function Clock:tick()
-    self.frame = self.frame + 1
-    return self:_refreshNow()
 end
 
 function Clock:now()
@@ -280,6 +276,21 @@ function Log:error(key, fmt, ...) self:emit(1, key, fmt, ...) end
 
 function Log:event(key, fmt, ...)
     if self.level >= 2 then self:emit(2, key, fmt, ...) end
+end
+
+-- 性能统计专用：不受 print_enabled / log_level / 限流影响，始终写入日志
+function Log:perf(fmt, ...)
+    local count = select("#", ...)
+    local args = scratchArgs
+    for i = 1, count do args[i] = select(i, ...) end
+    local bodyZh = MonsterNames.localize(formatLocalized(fmt, count, args, false), false)
+    local enFmt = LogEn[fmt]
+    local bodyEn = MonsterNames.localize(formatLocalized(enFmt or fmt, count, args, true), true)
+    Core.logBilingual(2, self.prefix .. bodyZh, self.prefix .. bodyEn)
+    -- [性能] 同时落盘到文件日志，便于离线读取
+    if type(MHW_AILearn_DiagLog) == "function" then
+        pcall(MHW_AILearn_DiagLog, bodyZh)
+    end
 end
 
 -- =============================================================================

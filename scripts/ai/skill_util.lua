@@ -9,27 +9,29 @@
 
 local SkillUtil = {}
 
-function SkillUtil.isForbidden(config, fsm)
+-- 通用禁招判断：fsm 非数字或命中 config[field][fsm]==true 时返回 true
+local function forbiddenIn(config, fsm, field)
     if type(fsm) ~= "number" then return true end
-    local forbidden = config and config.ForbiddenFSM
+    local forbidden = config and config[field]
     return forbidden ~= nil and forbidden[fsm] == true
+end
+
+function SkillUtil.isForbidden(config, fsm)
+    return forbiddenIn(config, fsm, "ForbiddenFSM")
 end
 
 -- 底层不代理状态（THK 作用域/特殊状态）：优先级高于过渡动作池
 function SkillUtil.isForbiddenTHK(config, fsm)
-    if type(fsm) ~= "number" then return true end
-    local forbidden = config and config.ForbiddenTHK
-    return forbidden ~= nil and forbidden[fsm] == true
+    return forbiddenIn(config, fsm, "ForbiddenTHK")
 end
 
 -- 统一判断某动作能否作为 B：底层禁止动作（ForbiddenFSM/ForbiddenTHK）+ 过渡动作池
 function SkillUtil.isBlockedB(config, transition_pool, mon_id, fsm)
     if type(fsm) ~= "number" then return true end
     if config then
-        local forbidden = config.ForbiddenFSM
-        if forbidden and forbidden[fsm] == true then return true end
-        local forbiddenTHK = config.ForbiddenTHK
-        if forbiddenTHK and forbiddenTHK[fsm] == true then return true end
+        if forbiddenIn(config, fsm, "ForbiddenFSM") or forbiddenIn(config, fsm, "ForbiddenTHK") then
+            return true
+        end
         if transition_pool and config.transition_pool_enabled ~= false
             and transition_pool.isAction and transition_pool:isAction(mon_id, fsm) then
             return true
