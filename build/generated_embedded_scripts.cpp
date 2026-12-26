@@ -272,30 +272,42 @@ local HAS = {
     allMonster = type(MHW_AILearn_GetAllMonster) == "function",
 }
 
+-- 热点路径缓存 C 接口为局部变量（避免每次内存读取都做 Lua 全局表查找）
+local fastReadInt = HAS.readIntFast and MHW_AILearn_ReadIntFast or nil
+local fastReadFloat = HAS.readFloatFast and MHW_AILearn_ReadFloatFast or nil
+local fastGetAddressData = HAS.getAddressData and MHW_AILearn_GetAddressData or nil
+local fastGetAddress = HAS.getAddress and MHW_AILearn_GetAddress or nil
+local fastAddressFast1 = HAS.addressFast1 and MHW_AILearn_GetAddressFast1 or nil
+local fastFrameSnapshot = HAS.frameSnapshot and MHW_AILearn_GetFrameSnapshot or nil
+local fastPlayerSnapshot = HAS.playerSnapshot and MHW_AILearn_GetPlayerSnapshot or nil
+local fastMonsterSnapshot = HAS.monsterSnapshot and MHW_AILearn_GetMonsterSnapshot or nil
+local fastAllMonster = HAS.allMonster and MHW_AILearn_GetAllMonster or nil
+local fastSetMonsterFsm = HAS.setMonsterFsm and MHW_AILearn_SetMonsterFsm or nil
+
 -- 返回 value, ok；ok=false 表示这次读取失败（区别于读到合法的 0）
 local function read(addr, kind)
     if type(addr) ~= "number" or addr < 0x10000 then return 0, false end
-    if kind == "int" and HAS.readIntFast then
-        local v = MHW_AILearn_ReadIntFast(addr)
+    if kind == "int" and fastReadInt then
+        local v = fastReadInt(addr)
         if type(v) == "number" then return v, true end
-    elseif kind == "float" and HAS.readFloatFast then
-        local v = MHW_AILearn_ReadFloatFast(addr)
+    elseif kind == "float" and fastReadFloat then
+        local v = fastReadFloat(addr)
         if type(v) == "number" then return v, true end
     end
-    if not HAS.getAddressData then return 0, false end
-    local v = MHW_AILearn_GetAddressData(addr, kind)
+    if not fastGetAddressData then return 0, false end
+    local v = fastGetAddressData(addr, kind)
     if v == nil or v == false or type(v) ~= "number" then return 0, false end
     return v, true
 end
 
 local function readPtr(base, offset)
     if type(base) ~= "number" or base <= 0 then return 0 end
-    if HAS.addressFast1 then
-        local v = MHW_AILearn_GetAddressFast1(base, offset)
+    if fastAddressFast1 then
+        local v = fastAddressFast1(base, offset)
         if type(v) == "number" then return v end
     end
-    if not HAS.getAddress then return 0 end
-    local v = MHW_AILearn_GetAddress(base, { offset })
+    if not fastGetAddress then return 0 end
+    local v = fastGetAddress(base, { offset })
     if type(v) ~= "number" then return 0 end
     return v
 end
@@ -318,7 +330,7 @@ end
 
 -- 每帧一次 C++ 快照：玩家 + 当前关心的怪物，后续 read* 直接复用
 function Adapter:prepareFrame(snaps)
-    if not HAS.frameSnapshot then return end
+    if not fastFrameSnapshot then return end
     local id = self.clock and self.clock.frame or 0
     if self.fast_frame_id == id then return end
     self.fast_frame_id = id
@@ -340,18 +352,18 @@ function Adapter:prepareFrame(snaps)
         end
     end
 
-    local data = MHW_AILearn_GetFrameSnapshot(ptrs)
+    local data = fastFrameSnapshot(ptrs)
     if type(data) ~= "table" then return end
 
     local monsters = self.fast_frame_monsters
     if not monsters then
         monsters = {}
         self.fast_frame_monsters = monsters
-    else
-        for k in pairs(monsters) do monsters[k] = nil end
     end
+    -- C++ 快照表按 ptr 复用：只在 ptr 首次出现或表对象变化时写映射，避免每帧清空/重建
     for _, mon in ipairs(data.monsters or {}) do
-        if type(mon) == "table" and type(mon.ptr) == "number" then
+        if type(mon) == "table" and type(mon.ptr) == "number"
+            and monsters[mon.ptr] ~= mon then
             monsters[mon.ptr] = mon
         end
     end
@@ -615,6 +627,13 @@ function Adapter:reset()
     self.party_victims = {}
     self.party_actions = {}
     self.party_direct_loss = 0
+    -- 队伍读取热路径缓存（槽位指针定期刷新；临时表复用，降低 GC 压力）
+    self.party_slot_ptrs = nil
+    self.party_slot_tick = 0
+    self.party_slot_base = nil
+    self._party_next_hp = nil
+    self._party_next_actions = nil
+    self._party_seen = nil
     self.exec_last_player_hp = nil
     self.exec_last_mon_hp = {}
     self.last_player_action_ok = nil
@@ -627,6 +646,7 @@ function Adapter:reset()
     self.frame_player = nil
     self._prep_snaps = nil
     self.fast_frame = nil
+    self.fast_frame_monsters = nil
     self.fast_frame_id = -1
     self._monview = {}     -- ptr -> 复用的怪物视图表
     self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
@@ -728,6 +748,8 @@ function Adapter:applyDirectPlayerLoss(out, delta, actionChanged, now)
     if actionChanged or (self.player_react_until and now <= self.player_react_until) then
         out.direct_p_loss = out.p_loss
     end
+    local dot = out.p_loss - (out.direct_p_loss or 0)
+    out.dot_p_loss = dot > 0 and dot or 0
 end
 
 -- 本地玩家回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
@@ -743,11 +765,38 @@ function Adapter:noteLocalHeal(prevHp, curHp, hpMax, now, pos)
 end
 
 function Adapter:readPlayerFrame()
+    local fid = self.clock and self.clock.frame or 0
+    local ff = self.fast_frame
+    if ff and self.fast_frame_id == fid and ff.player then
+        -- 直接复用 C++ 每帧复用的玩家快照表，避免每帧逐字段拷贝
+        local snap = ff.player
+        self.frame_player = snap
+        snap.valid = true
+        snap.p_loss = 0
+        snap.direct_p_loss = 0
+        snap.dot_p_loss = 0
+        local now = self.clock and self.clock:now() or 0
+        self.hp_ptr = snap.hp_ptr or 0
+        self.player_ptr = snap.ptr or self.player_ptr
+        local actionChanged = self:playerActionChanged(self.player_ptr, now)
+        if snap.hp_valid and snap.hp_max > 0 then
+            if self.exec_last_player_hp then
+                local delta = (self.exec_last_player_hp - snap.hp) / snap.hp_max
+                self:applyDirectPlayerLoss(snap, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, snap.hp, snap.hp_max, now, snap)
+            end
+            self.exec_last_player_hp = snap.hp
+        else
+            snap.dead = false
+        end
+        return snap
+    end
+
     local out = self.frame_player
     if not out then
         out = {
             valid = false, hp = 0, hp_max = 0, hp_valid = false,
-            x = 0, y = 0, z = 0, dead = false, p_loss = 0, direct_p_loss = 0,
+            x = 0, y = 0, z = 0, dead = false, p_loss = 0, direct_p_loss = 0, dot_p_loss = 0,
         }
         self.frame_player = out
     end
@@ -755,43 +804,17 @@ function Adapter:readPlayerFrame()
     out.hp_valid = false
     out.p_loss = 0
     out.direct_p_loss = 0
+    out.dot_p_loss = 0
     local now = self.clock and self.clock:now() or 0
     local actionChanged = false
-
-    local fid = self.clock and self.clock.frame or 0
-    if self.fast_frame and self.fast_frame_id == fid and self.fast_frame.player then
-        local snap = self.fast_frame.player
-        out.x = snap.x or 0
-        out.y = snap.y or 0
-        out.z = snap.z or 0
-        out.hp = snap.hp or 0
-        out.hp_max = snap.hp_max or 0
-        out.hp_valid = snap.hp_valid == true
-        out.dead = snap.dead == true
-        out.valid = true
-        self.hp_ptr = snap.hp_ptr or 0
-        self.player_ptr = snap.ptr or self.player_ptr
-        actionChanged = self:playerActionChanged(self.player_ptr, now)
-        if out.hp_valid and out.hp_max > 0 then
-            if self.exec_last_player_hp then
-                local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
-                self:applyDirectPlayerLoss(out, delta, actionChanged, now)
-                self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
-            end
-            self.exec_last_player_hp = out.hp
-        else
-            out.dead = false
-        end
-        return out
-    end
 
     if not self.player_base or self.player_base <= 0 then self:resolveBases() end
     local playerPtr = readPtr(self.player_base, 0x50)
     self.player_ptr = playerPtr
     if playerPtr > 0 then
         actionChanged = self:playerActionChanged(playerPtr, now)
-        if HAS.playerSnapshot then
-            local snap = MHW_AILearn_GetPlayerSnapshot(playerPtr)
+        if fastPlayerSnapshot then
+            local snap = fastPlayerSnapshot(playerPtr)
             if type(snap) == "table" then
                 out.x = snap.x or 0
                 out.y = snap.y or 0
@@ -859,15 +882,46 @@ function Adapter:partyLoss()
         return nil
     end
 
-    local next_hp, seen = {}, {}
-    local next_actions = {}
-    local victims = {}
+    -- 槽位指针缓存：队伍成员在 quest 内基本不变，每 30 次调用刷新一次感知变动
+    local slotPtrs = self.party_slot_ptrs
+    if not slotPtrs then
+        slotPtrs = {}
+        self.party_slot_ptrs = slotPtrs
+    end
+    local tick = (self.party_slot_tick or 0) + 1
+    self.party_slot_tick = tick
+    local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
+    if refreshSlots then self.party_slot_base = base end
+
+    -- 复用临时表（每 2 帧调用一次，避免持续分配/回收 4~6 张表）
+    local next_hp = self._party_next_hp
+    if not next_hp then next_hp = {}; self._party_next_hp = next_hp end
+    local next_actions = self._party_next_actions
+    if not next_actions then next_actions = {}; self._party_next_actions = next_actions end
+    local seen = self._party_seen
+    if not seen then seen = {}; self._party_seen = seen end
+    for k in pairs(next_hp) do next_hp[k] = nil end
+    for k in pairs(next_actions) do next_actions[k] = nil end
+    for k in pairs(seen) do seen[k] = nil end
+    local victims = self.party_victims
+    if not victims then victims = {}; self.party_victims = victims end
+    for i = #victims, 1, -1 do victims[i] = nil end
+
+    local prevHpMap = self.last_party_hp
+    local prevActions = self.party_actions
+    local healUntil = self.party_heal_until
+    local healPos = self.party_heal_pos
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
     local hold = self.config.micro_hit_react_hold or 1.0
+    local slotBase = base + PARTY_SLOT_OFFSET
     for i = 0, PARTY_SLOTS - 1 do
-        local slot = base + PARTY_SLOT_OFFSET + i * PARTY_STRIDE
-        local ptr = readPtr(slot, PARTY_PLAYER_OFFSET)
+        local idx = i + 1
+        local ptr = slotPtrs[idx]
+        if refreshSlots or not ptr then
+            ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
+            slotPtrs[idx] = ptr
+        end
         if ptr > 0 and not seen[ptr] then
             seen[ptr] = true
             local hp_ptr = readPtr(ptr, PARTY_HP_OFFSET)
@@ -877,15 +931,15 @@ function Adapter:partyLoss()
                 if max_ok and cur_ok and max > 1 and max < 10000
                     and cur >= 0 and cur <= max * 1.2 then
                     -- 逐人动作变化：掉血同帧动作切换（或受击保持窗口内）才算直接伤害，排除 DoT
-                    local fsmValue = read(ptr + 0x6278, "int")
-                    local fsm = tonumber(fsmValue) or 0
+                    local fsm = read(ptr + 0x6278, "int")
+                    if type(fsm) ~= "number" then fsm = 0 end
                     local lmtPtr = readPtr(ptr, 0x468)
                     local lmt = 0
-                    if type(lmtPtr) == "number" and lmtPtr > 0 then
+                    if lmtPtr > 0 then
                         local lmtValue = read(lmtPtr + 0xE9C4, "int")
-                        lmt = tonumber(lmtValue) or 0
+                        if type(lmtValue) == "number" then lmt = lmtValue end
                     end
-                    local act = self.party_actions[ptr]
+                    local act = prevActions[ptr]
                     local changed = act and (act.fsm ~= fsm or act.lmt ~= lmt)
                     if changed then self.party_action_changed_at = now end
                     if not act then
@@ -895,7 +949,7 @@ function Adapter:partyLoss()
                         act.lmt = lmt
                     end
                     next_actions[ptr] = act
-                    local prev = self.last_party_hp[ptr]
+                    local prev = prevHpMap[ptr]
                     if prev and cur < prev then
                         local d = (prev - cur) / max
                         loss = loss + d
@@ -904,34 +958,39 @@ function Adapter:partyLoss()
                         end
                         local isDirect = changed or (act.react_until and now <= act.react_until)
                         if isDirect then directLoss = directLoss + d end
-                        local vxValue = read(ptr + 0x160, "float")
-                        local vzValue = read(ptr + 0x168, "float")
-                        local vx = tonumber(vxValue)
-                        local vz = tonumber(vzValue)
-                        if vx and vz then
-                            victims[#victims + 1] = {
-                                ptr = ptr,
-                                loss = d,
-                                direct = isDirect and d or 0,
-                                x = vx,
-                                z = vz,
-                            }
+                        local vx = read(ptr + 0x160, "float")
+                        local vz = read(ptr + 0x168, "float")
+                        if tonumber(vx) and tonumber(vz) then
+                            local v = victims[#victims + 1]
+                            if not v then
+                                v = {}
+                                victims[#victims + 1] = v
+                            end
+                            v.ptr = ptr
+                            v.loss = d
+                            v.direct = isDirect and d or 0
+                            v.x = vx
+                            v.z = vz
                         end
                     end
                     -- 回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
                     if prev and prev > 0 and cur > prev then
                         local heal = (cur - prev) / max
                         if heal > 1e-4 then
-                            self.party_heal_until[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                            healUntil[ptr] = now + (self.config.micro_heal_hold or 2.0)
                         end
                     end
-                    if (self.party_heal_until[ptr] or 0) >= now then
-                        local hxValue = read(ptr + 0x160, "float")
-                        local hzValue = read(ptr + 0x168, "float")
-                        local hx = tonumber(hxValue)
-                        local hz = tonumber(hzValue)
-                        if hx and hz then
-                            self.party_heal_pos[ptr] = { x = hx, z = hz }
+                    if (healUntil[ptr] or 0) >= now then
+                        local hx = read(ptr + 0x160, "float")
+                        local hz = read(ptr + 0x168, "float")
+                        if tonumber(hx) and tonumber(hz) then
+                            local pos = healPos[ptr]
+                            if not pos then
+                                pos = {}
+                                healPos[ptr] = pos
+                            end
+                            pos.x = hx
+                            pos.z = hz
                         end
                     end
                     next_hp[ptr] = cur
@@ -941,10 +1000,12 @@ function Adapter:partyLoss()
         end
     end
 
+    -- 交换复用表：旧表变为下一轮 scratch，避免分配新表
+    self._party_next_hp = prevHpMap
+    self._party_next_actions = prevActions
     self.last_party_hp = next_hp
     self.party_actions = next_actions
     self.party_direct_loss = self.core.clamp(directLoss, 0, 1)
-    if #victims > 0 then self.party_victims = victims end
     if count == 0 then return nil end
     if not self.party_logged then
         self.party_logged = true
@@ -1000,12 +1061,37 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     if self.fast_frame and self.fast_frame_id == fid then
         snap = self.fast_frame.monsters[ptr]
     end
-    if not snap and HAS.monsterSnapshot then
-        local s = MHW_AILearn_GetMonsterSnapshot(ptr)
+    if not snap and fastMonsterSnapshot then
+        local s = fastMonsterSnapshot(ptr)
         if type(s) == "table" then snap = s end
     end
 
-    -- 复用每只怪的视图表（按 ptr 池化），避免每帧创建大量临时表造成 GC 压力
+    local player = self.frame_player or self.player
+    local px = player and player.x or 0
+    local pz = player and player.z or 0
+
+    if snap and snap.fsm_valid == true then
+        -- 直接复用 C++ 每帧复用的怪物快照表（按 ptr 缓存，跨帧稳定），不再逐字段拷贝到视图表
+        local mon = snap
+        mon.mon_id = snapshot and snapshot.mon_id or ""
+        mon.p_loss = 0
+        mon.m_loss = 0
+        mon.player_dead = false
+        mon.is_target = false
+        local dx = (mon.x or 0) - px
+        local dz = (mon.z or 0) - pz
+        mon.distance = math.sqrt(dx * dx + dz * dz)
+        local hpValid = mon.hp_valid == true
+        local last = self.exec_last_mon_hp[ptr]
+        if hpValid and last and mon.hp_max > 0 then
+            local delta = (last - mon.hp) / mon.hp_max
+            if delta > 0 then mon.m_loss = self.core.clamp(delta, 0, 1) end
+        end
+        if hpValid then self.exec_last_mon_hp[ptr] = mon.hp end
+        return mon
+    end
+
+    -- 慢路径（快照不可用）：复用每只怪的视图表，避免每帧创建临时表造成 GC 压力
     local view = self._monview
     if not view then
         view = {}
@@ -1022,31 +1108,6 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     mon.m_loss = 0
     mon.player_dead = false
     mon.is_target = false
-
-    if snap and snap.fsm_valid == true then
-        local hpValid = snap.hp_valid == true
-        mon.fsm = snap.fsm
-        mon.fsm_valid = true
-        mon.hp = snap.hp or 0
-        mon.hp_max = snap.hp_max or 0
-        mon.hp_valid = hpValid
-        mon.dead = snap.dead == true
-        mon.x = snap.x or 0
-        mon.y = snap.y or 0
-        mon.z = snap.z or 0
-        mon.frame = snap.frame or 0
-        mon.frame_end = snap.frame_end or 0
-        mon.progress = snap.progress or 0
-        mon.distance = self.core.dist2(mon, self.frame_player or self.player)
-
-        local last = self.exec_last_mon_hp[ptr]
-        if hpValid and last and mon.hp_max > 0 then
-            local delta = (last - mon.hp) / mon.hp_max
-            if delta > 0 then mon.m_loss = self.core.clamp(delta, 0, 1) end
-        end
-        if hpValid then self.exec_last_mon_hp[ptr] = mon.hp end
-        return mon
-    end
 
     local fsm, fsmOk = read(ptr + 0x6278, "int")
     if not fsmOk then return nil end
@@ -1068,7 +1129,9 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     mon.frame = 0
     mon.frame_end = 0
     mon.progress = 0
-    mon.distance = self.core.dist2(mon, self.frame_player or self.player)
+    local dx = mon.x - px
+    local dz = mon.z - pz
+    mon.distance = math.sqrt(dx * dx + dz * dz)
 
     -- 动作帧进度：monster+0x468 -> frame(+0x10C) / frameEnd(+0x114)
     if needProgress ~= false then
@@ -1254,9 +1317,9 @@ function Adapter:collect()
     end
     self.last_map_id = result.map_id
 
-    if not HAS.allMonster then return result end
+    if not fastAllMonster then return result end
 
-    local list = MHW_AILearn_GetAllMonster()
+    local list = fastAllMonster()
     self.last_collect_stats.list_type = type(list)
     if type(list) ~= "table" then return result end
 
@@ -1374,8 +1437,8 @@ function Adapter:setMonsterFSM(ptr, fsm)
     if type(fsm) ~= "number" or fsm <= 0 then return false end
     if self.config.ForbiddenFSM and self.config.ForbiddenFSM[fsm] then return false end
 
-    if HAS.setMonsterFsm then
-        if MHW_AILearn_SetMonsterFsm(ptr, fsm) == true then return true end
+    if fastSetMonsterFsm then
+        if fastSetMonsterFsm(ptr, fsm) == true then return true end
     end
 
     if not HAS.setAddressData then return false end
@@ -1530,8 +1593,9 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 7000 -- 代理距离上限（7000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
-Config.max_observe_distance = 7000   -- 普通观察/连招学习距离：<=7000 开启，>7000 跳过；飞行模式另有 >7000 关闭 / <2000 恢复门
+Config.max_intercept_distance = 7000 -- 代理距离上限（7000；简单阈值，不加 2000 滞回门；距离池仍四段，>4000 为 4000_plus）
+Config.max_observe_distance = 7000   -- 学习观察距离上限：超过后关闭学习观察，必须回到 max_observe_restore_distance 内才恢复
+Config.max_observe_restore_distance = 2000 -- 学习观察滞回恢复距离（超过 7000 关闭后 <2000 才重新生效；代理由 max_intercept_distance 简单判定）
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
 
@@ -1563,8 +1627,8 @@ Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
 Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
-Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
+Config.micro_repeat_chance = 0.6     -- B 高伤后复读初始概率（每复读一次递减）
+Config.micro_repeat_chance_step = 0.2 -- 每复读一次概率递减量（递减到 0 即停止，不再限制复读次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 -- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
 -- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
@@ -1607,6 +1671,13 @@ Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
+Config.micro_kind_cross_weight = 0.6  -- 恶意阶段选取善良命中招式的模糊边界权重（类似距离池相邻软优先）
+-- 灼烧/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
+-- 该权重仅记录，不参与出招评分
+Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
+Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
+Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
+Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：灼烧标签技能最终出招概率绝对 +0.05（不影响评分权重）
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
 Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
 Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）
@@ -1814,7 +1885,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.0.0"
+Core.VERSION = "6.1.1"
 local LogEn = require("ai.log_en")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
 Core.diskEnabled = false
@@ -1943,6 +2014,7 @@ function Clock:reset()
     self.last_wall = self.base
     self.frame_at_base = self.frame
     self.last_return = self.base
+    self._wall_frame = nil
 end
 
 function Clock:tick()
@@ -1950,14 +2022,19 @@ function Clock:tick()
 end
 
 function Clock:now()
-    local wall = os.time()
-    if wall > self.last_wall then
-        -- 只接受前进，避免系统时间回拨导致超时逻辑错乱
-        self.last_wall = wall
-        self.base = wall
-        self.frame_at_base = self.frame
+    local frame = self.frame
+    local wallFrame = self._wall_frame
+    -- os.time() 每秒才变化：每 30 帧最多校准一次，避免每帧/每次日志都做 C 调用
+    if wallFrame == nil or (frame - wallFrame) >= 30 then
+        self._wall_frame = frame
+        local wall = os.time()
+        if wall > self.last_wall then
+            self.last_wall = wall
+            self.base = wall
+            self.frame_at_base = frame
+        end
     end
-    local t = self.base + (self.frame - self.frame_at_base) * self.frame_dt
+    local t = self.base + (frame - self.frame_at_base) * self.frame_dt
     if t < self.last_return then t = self.last_return end
     self.last_return = t
     return t
@@ -1980,16 +2057,31 @@ function Core.logBilingual(level, zh, en)
     end
 end
 
+-- 日志格式化热路径：复用参数缓冲/映射表，避免每条日志分配 2~3 张表与 pcall 开销
+local scratchArgs = {}
+local scratchMapped = {}
 local function formatLocalized(fmt, count, args, english)
-    local mapped = {}
+    if count == 0 then return tostring(fmt) end
+    local mapped = scratchMapped
+    local hasText = false
     for i = 1, count do
         local v = args[i]
         if type(v) == "table" and v.__logtext == true then
-            v = english and v.en or v.zh
+            hasText = true
+            break
         end
-        mapped[i] = v
     end
-    return Core.format(fmt, table.unpack(mapped, 1, count))
+    if hasText then
+        for i = 1, count do
+            local v = args[i]
+            if type(v) == "table" and v.__logtext == true then
+                v = english and v.en or v.zh
+            end
+            mapped[i] = v
+        end
+        return string.format(fmt, table.unpack(mapped, 1, count))
+    end
+    return string.format(fmt, table.unpack(args, 1, count))
 end
 
 local Log = {}
@@ -2032,7 +2124,8 @@ function Log:emit(level, key, fmt, ...)
     if level > self.level then return end
     if level ~= 1 and not self:allowed(key) then return end
     local count = select("#", ...)
-    local args = {...}
+    local args = scratchArgs
+    for i = 1, count do args[i] = select(i, ...) end
     local bodyZh = formatLocalized(fmt, count, args, false)
     local enFmt = LogEn[fmt]
     local bodyEn = enFmt and formatLocalized(enFmt, count, args, true) or bodyZh
@@ -3464,22 +3557,23 @@ return {
     ["[%s] 一套打完，休息 %.1fs"] = "[%s] Combo finished, resting %.1fs",
     ["[%s] 暂未代理：%s（招式状态=%s 距离=%d 地图=%d）"] = "[%s] Not controlling yet: %s (move state=%s distance=%d map=%d)",
     ["[%s] 暂无可用连招"] = "[%s] No combos available",
-    ["[单招] %s 代理当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s | 样本=%s"] = "[Single] %s control current=%d -> next=%d | phase=%s direction=%s distance=%s | samples=%s",
+    ["[单招] %s 代理当前招=%d → 接续招=%d | 连招段ID=%s 阶段=%s 方向=%s 距离=%s | 样本=%s"] = "[Single] %s control current=%d -> next=%d | comboID=%s phase=%s direction=%s distance=%s | samples=%s",
     ["[单招] %s 高伤复读 %d"] = "[Single] %s high-damage repeat %d",
-    ["[单招] %s 高伤复读 %d（%d/%d）"] = "[Single] %s high-damage repeat %d (%d/%d)",
+    ["[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）"] = "[Single] %s high-damage repeat comboID=%s next=%d (attempt %d, chance=%.2f)",
     ["[单招] 伤害数据异常 当前招=%s→接续招=%s：%d 次命中中 %d 次偏差>%.0f%%（基准=%.3f），重新视为过渡动作"] = "[Single] Damage data error current=%s -> next=%s: %d of %d hits deviate >%.0f%% (baseline=%.3f), reclassified as transition action",
+    ["[单招] 灼烧技能 +%d 连招段ID=%s 当前招=%s→接续招=%s 距离=%s"] = "[Single] DoT skill +%d comboID=%s current=%s -> next=%s distance=%s",
     ["[单招] %s 连续成功代理 %d 次，交还 AI %.1fs"] = "[Single] %s controlled %d times in a row, returning to AI for %.1fs",
     ["[单招] 空伤害池加入 当前招=%d（%s）"] = "[Single] Added to no-damage pool current=%d (%s)",
     ["[单招] 空伤害池移除 当前招=%d（%s）"] = "[Single] Removed from no-damage pool current=%d (%s)",
-    ["[单招] 连招桥梁 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组"] = "[Single] Combo bridge current=%d -> next=%d | phase=%s direction=%s distance=%s, waiting for next move to finish",
-    ["[单招] 强制 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s"] = "[Single] Forced current=%d -> next=%d | phase=%s direction=%s distance=%s",
+    ["[单招] 连招桥梁 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组"] = "[Single] Combo bridge comboID=%s current=%d -> next=%d | phase=%s direction=%s distance=%s, waiting for next move to finish",
+    ["[单招] 强制 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s"] = "[Single] Forced comboID=%s current=%d -> next=%d | phase=%s direction=%s distance=%s",
     ["[单招] 跳过 当前招=%d，交给原生 AI"] = "[Single] Skip current=%d, handing back to native AI",
     ["[单招] 跳过 当前招=%d：当前招攻击占比不足（攻击=%d 待机=%d），暂停代理探索"] = "[Single] Skip current=%d: attack ratio too low (attack=%d idle=%d), pausing control exploration",
     ["[单招] 跳过 当前招=%d：底层禁用状态（ForbiddenTHK），不代理"] = "[Single] Skip current=%d: low-level forbidden state (ForbiddenTHK), not controlling",
-    ["[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f"] = "[Single] Learn current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f hit=%d direction=%s distance=%s | samples %.1f",
+    ["[单招] 学习 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f"] = "[Single] Learn comboID=%s current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f hit=%d direction=%s distance=%s | samples %.1f",
     ["[飞行白名单] %s 招式=%d %s | 高度=%s 地面高度=%s 高度差=%s | 权重=%.0f 飞行样本=%d 地面样本=%d"] = "[Flying whitelist] %s move=%d %s | height=%s ground height=%s height diff=%s | weight=%.0f air samples=%d ground samples=%d",
     ["[飞行白名单] %s 白名单=%d | 新增=%s | 移除=%s | 高度=%s 地面高度=%s 高度差=%s"] = "[Flying whitelist] %s whitelist=%d | added=%s | removed=%s | height=%s ground height=%s height diff=%s",
-    ["[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s"] = "[Observe] current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f direction=%s distance=%s%s",
+    ["[观察] 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s"] = "[Observe] comboID=%s current=%s -> next=%s | player HP loss=%.3f monster HP loss=%.3f direction=%s distance=%s%s",
     ["[寄存器探测] %s 读取失败: %s"] = "[Register probe] %s read failed: %s",
     ["[寄存器探测] 寄存器清单已加载: %d 个选项（%s）"] = "[Register probe] Register manifest loaded: %d options (%s)",
     ["[寄存器探测] 未找到寄存器清单: %s（仍可打印原始事件）"] = "[Register probe] Register manifest not found: %s (raw events will still be printed)",
@@ -3683,21 +3777,33 @@ local function wrap(zh, en)
     return { __logtext = true, zh = tostring(zh), en = tostring(en) }
 end
 
+-- 文本包装表只读且按 (映射表, 值) 稳定：缓存后日志热路径不再每次分配临时表
+local wrapCache = setmetatable({}, { __mode = "k" })
+
 local function pair(map, value, fallback)
-    local z, e
-    if value == nil then
-        if type(fallback) == "table" and fallback.__logtext then
-            z, e = fallback.zh, fallback.en
-        elseif fallback ~= nil then
-            z, e = tostring(fallback), tostring(fallback)
-        else
-            z, e = "未知", "unknown"
+    if value ~= nil then
+        local cache = wrapCache[map]
+        if not cache then
+            cache = {}
+            wrapCache[map] = cache
         end
-    else
-        z = map.zh[value]
-        e = map.en[value]
+        local w = cache[value]
+        if w then return w end
+        local z = map.zh[value]
+        local e = map.en[value]
         if z == nil then z = tostring(value) end
         if e == nil then e = tostring(value) end
+        w = wrap(z, e)
+        cache[value] = w
+        return w
+    end
+    local z, e
+    if type(fallback) == "table" and fallback.__logtext then
+        z, e = fallback.zh, fallback.en
+    elseif fallback ~= nil then
+        z, e = tostring(fallback), tostring(fallback)
+    else
+        z, e = "未知", "unknown"
     end
     return wrap(z, e)
 end
@@ -3788,6 +3894,7 @@ function Main:initMicro(cfg)
     self.flying_pool = Pool.new(Core, cfg, self.log, "flying_skill")
     self.micro.flying_pool = self.flying_pool
     self.micro.isFlyingFn = function(mon) return self:isFlyingMonster(mon) end
+    self.micro.isLearningRangeFn = function(mon) return self:inLearningRange(mon) end
     if self.transition_pool then self.micro.transition_pool = self.transition_pool end
     if self.flying_whitelist then self.micro.flying_whitelist = self.flying_whitelist end
     self.executor.microBridge = function(mon, player, a_fsm, now)
@@ -3875,6 +3982,7 @@ function Main:doBoot()
     self.learning_in_fixed = false -- 固化模式下边代理边学习的开关
     self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
+    self.observe_gates = {}  -- ptr -> 学习观察范围滞回门（>7000 关闭，<2000 才恢复）
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
     self._micro_monsters = {} -- microFrame 复用的怪物数组（避免每帧分配）
     self._exec_monsters = {}  -- executorFrame 复用的怪物数组
@@ -4130,6 +4238,32 @@ end
 
 -- 单招学习模式：从原生/任意连招中提取命中过的 A->B
 -- 把一段观察到的 A->B 写入普通/飞行安全池（不负责清理滚动状态）
+-- 学习观察范围滞回门：距离 > max_observe_distance 后关闭，必须回到 < restore 距离才恢复。
+-- 仅用于学习/观察（含过渡动作与 A 权重跟踪）；代理范围仍按 max_intercept_distance 简单判定。
+function Main:inLearningRange(mon, dist)
+    local maxD = self._obsMaxDist
+    if not maxD then
+        maxD = self.config.max_observe_distance or 7000
+        self._obsMaxDist = maxD
+        self._obsRestoreDist = self.config.max_observe_restore_distance or 2000
+    end
+    local d = tonumber(dist)
+    if d == nil then
+        if type(mon) == "table" then d = tonumber(mon.party_distance or mon.distance) end
+        d = d or 0
+    end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then
+        return d <= maxD
+    end
+    local gates = self.observe_gates
+    if not gates then
+        gates = {}
+        self.observe_gates = gates
+    end
+    return SkillUtil.rangeGate(gates, mon.ptr, mon.mon_id, d, maxD,
+        self._obsRestoreDist or 2000)
+end
+
 function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
     if not (a and b and a ~= b and p and p > 0) then return false end
     -- B 也执行底层过滤，避免把禁止/特殊状态动作继续记入技能池
@@ -4151,8 +4285,8 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
     pool:observe(mon.mon_id, a, b, p, m or 0,
         self.config.micro_observe_confidence or 0.25, ctx, "observe")
     self.log:info("observe_ab_" .. tostring(mon.mon_id),
-        "[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
-        tostring(a), tostring(b), p, m or 0,
+        "[观察] 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
+        SkillUtil.comboId(mon.mon_id, a, b), tostring(a), tostring(b), p, m or 0,
         LogText.directionName(ctx and ctx.direction),
         ctx and ctx.distance or "?",
         flying and " 飞行池" or "")
@@ -4300,7 +4434,7 @@ function Main:observeCombos(mon, player, now)
         or (self.mode == "fixed" and self.learning_in_fixed))) then return end
     if type(mon) ~= "table" or type(mon.fsm) ~= "number" then return end
     local observeDist = mon.party_distance or mon.distance
-    if (tonumber(observeDist) or 0) > (self.config.max_observe_distance or 7000) then
+    if not self:inLearningRange(mon, observeDist) then
         self.observe_states[mon.ptr] = nil
         return
     end
@@ -4337,6 +4471,18 @@ function Main:observeCombos(mon, player, now)
         }
         self.observe_states[mon.ptr] = s
         return
+    end
+
+    -- 灼烧/中毒 DoT 首次招式识别（学习观察路径）：只认“无持续掉血→有”的首次 A→B 段；
+    -- 无 DoT 时也通知，用于在保持时间后复位持续掉血状态
+    local dot = tonumber(player and player.dot_p_loss) or 0
+    if dot >= (self.config.micro_burn_threshold or 0.005) then
+        if s.prev and s.cur and s.prev ~= s.cur then
+            self.micro:trackBurn(mon, player, { last_fsm = s.prev }, now)
+        end
+    elseif self.micro.burn_states and self.micro.burn_states[mon.ptr] then
+        -- 无 DoT 时只在存在异常状态记录时通知，用于冷却/复位
+        self.micro:trackBurn(mon, player, nil, now)
     end
 
     if mon.fsm == s.cur then
@@ -4549,6 +4695,10 @@ function Main:sample(now)
     local partyLoss, partyDirect = self:partyLossForSample()
     local partyDmg = tonumber(partyDirect) or 0
     if partyLoss ~= nil then
+        local dot = (tonumber(partyLoss) or 0) - (tonumber(partyDirect) or 0)
+        player.dot_p_loss = dot > 0 and dot or 0
+    end
+    if partyLoss ~= nil then
         -- 队伍口径代理本地/队友伤害，避免 adapter 本地 p_loss 再重复计入
         for _, mon in ipairs(frame.monsters) do mon.p_loss = nil end
         if partyDmg > 0 then
@@ -4571,7 +4721,7 @@ function Main:sample(now)
     for _, mon in ipairs(frame.monsters) do
         self.alive[mon.ptr] = true
         local observeDist = mon.party_distance or mon.distance
-        local inObserveRange = (tonumber(observeDist) or 0) <= (self.config.max_observe_distance or 7000)
+        local inObserveRange = self:inLearningRange(mon, observeDist)
         if not inObserveRange then
             -- 超出普通观察范围（7000）：先把当前未结算段结算进内存记录，
             -- 随后 saveAll 写盘，再清除临时观察状态（写盘优先于清除）
@@ -4659,6 +4809,8 @@ function Main:microFrame(now, allowNew)
     local partyMode = partyLoss ~= nil
     if partyMode then
         player.p_loss = 0
+        local dot = (partyLoss or 0) - (partyDirect or 0)
+        player.dot_p_loss = dot > 0 and dot or 0
     else
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
         player.p_loss = tonumber(player.direct_p_loss) or 0
@@ -5150,6 +5302,7 @@ end
 function Main:resetForMapSwitch()
     self.miner:reset()
     self.observe_states = {}
+    self.observe_gates = {}
     self.executor:reset()
     if self.micro then
         self.micro:reset()
@@ -5247,10 +5400,14 @@ function Main:clearMemoryData()
     if self.micro_pool then
         self.micro_pool.cache = {}
         self.micro_pool._pick_cache = {}
+        self.micro_pool._pending_burn = {}
+        self.micro_pool._damage_windows = {}
     end
     if self.flying_pool then
         self.flying_pool.cache = {}
         self.flying_pool._pick_cache = {}
+        self.flying_pool._pending_burn = {}
+        self.flying_pool._damage_windows = {}
     end
     if self.transition_pool then self.transition_pool.cache = {} end
     if self.flying_whitelist then self.flying_whitelist.cache = {} end
@@ -5351,6 +5508,8 @@ function Main:reloadConfig()
     local keep_observe = self.config.micro_observe_combos == true
     local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
+    self._obsMaxDist = nil
+    self._obsRestoreDist = nil
     cfg.mode = keep_mode
     cfg.micro_observe_combos = keep_observe
     if keep_auto_proxy ~= nil then self.auto_proxy_learning = keep_auto_proxy end
@@ -5376,6 +5535,7 @@ function Main:reloadConfig()
         self.micro.flying_pool = self.flying_pool
         self.micro.transition_pool = self.transition_pool
         self.micro.flying_whitelist = self.flying_whitelist
+        self.micro.isLearningRangeFn = function(mon) return self:inLearningRange(mon) end
     end
     if self.flying_whitelist then self.flying_whitelist.transition_pool = self.transition_pool end
     if self.micro_pool then self.micro_pool.transition_pool = self.transition_pool end
@@ -5538,6 +5698,8 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self.burn_states = {}   -- ptr -> DoT 持续窗口（只识别首次出现的第一招）
+    self._burnConfig = nil
     self.stats = {
         intercepts = 0,
         hits = 0,
@@ -5552,7 +5714,22 @@ end
 
 function Micro:setConfig(config)
     self.config = config
+    self._burnConfig = nil
     -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
+end
+
+-- 灼烧/DoT 阈值缓存（配置重载时清空重建），避免每帧 tonumber/配置表查询
+function Micro:burnConfig()
+    local c = self._burnConfig
+    if c then return c end
+    local cfg = self.config
+    c = {
+        threshold = tonumber(cfg.micro_burn_threshold) or 0.005,
+        dotHold = tonumber(cfg.micro_burn_dot_hold) or 3.0,
+        hold = tonumber(cfg.micro_burn_hold) or 10.0,
+    }
+    self._burnConfig = c
+    return c
 end
 
 function Micro:setEnabled(value)
@@ -5569,6 +5746,7 @@ function Micro:reset()
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self.burn_states = {}
     self._dir_cache = {}
 end
 
@@ -5754,6 +5932,11 @@ end
 -- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
 function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
     pool = pool or self:pickPool(flying, context)
+    -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升灼烧标签技能概率）
+    if type(context) == "table" then
+        local bs = self.burn_states and self.burn_states[mon.ptr]
+        context.dot_active = bs ~= nil and bs.dot_active == true
+    end
     local filter = self:bFilter(mon.mon_id)
     local b, entry = pool:pick(mon.mon_id, a_fsm, profile, context, filter)
     if not b then
@@ -5813,8 +5996,8 @@ function Micro:bridge(mon, player, a_fsm, now)
     state.context = context
     self.stats.bridges = self.stats.bridges + 1
     self.log:info("micro_bridge_" .. tostring(mon.mon_id),
-        "[单招] 连招桥梁 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组",
-        a_fsm, b, LogText.phaseName(phase),
+        "[单招] 连招桥梁 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组",
+        SkillUtil.comboId(mon.mon_id, a_fsm, b), a_fsm, b, LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?")
     return b
 end
@@ -5982,16 +6165,19 @@ function Micro:repeatOrRelease(state, mon, now)
         self:recordKindHit(mon, state, now)
     end
 
-    local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
-    if maxRepeat < 0 then maxRepeat = 0 end
+    -- 高伤复读概率递减：初始 0.6，每复读一次 -0.2；移除次数上限，概率降到 0 即停止
+    local repeatCount = state.repeat_count or 0
+    local repeatChance = (tonumber(cfg.micro_repeat_chance) or 0.6)
+        - repeatCount * (tonumber(cfg.micro_repeat_chance_step) or 0.2)
+    if repeatChance < 0 then repeatChance = 0 end
     -- 高伤复读必须命中（B 已实际执行且本次伤害达到命中阈值），异常数据不触发
     if not damageError
         and state.seen_b
         and p >= hitThreshold
         and p >= (cfg.micro_repeat_damage or 0.25)
-        and (state.repeat_count or 0) < maxRepeat
+        and repeatChance > 0
         and not state.is_bridge
-        and math.random() < (cfg.micro_repeat_chance or 0.5)
+        and math.random() < repeatChance
         and self:write(mon, state.b) then
         state.busy = true
         state.expected = state.b
@@ -6003,11 +6189,12 @@ function Micro:repeatOrRelease(state, mon, now)
         state.party_acc = 0
         state.party_distances = nil
         state.seen_b = false
-        state.repeat_count = (state.repeat_count or 0) + 1
+        state.repeat_count = repeatCount + 1
         self.stats.repeats = self.stats.repeats + 1
         self.log:info("micro_repeat_" .. tostring(mon.mon_id),
-            "[单招] %s 高伤复读 %d（%d/%d）", tostring(mon.mon_id), state.b,
-            state.repeat_count, maxRepeat)
+            "[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）",
+            tostring(mon.mon_id), SkillUtil.comboId(mon.mon_id, state.a, state.b),
+            state.b, state.repeat_count, repeatChance)
         return
     end
 
@@ -6074,10 +6261,71 @@ function Micro:hasBusy()
     return false
 end
 
+-- 灼烧/中毒等持续伤害（DoT）标签：
+--   玩家原本不处于持续掉血状态 -> 首次检测到 DoT 时给当时第一招（A→B）贴灼烧标签（+burn_weight）；
+--   持续掉血期间后续不再增加；退出异常后标签学习冷却 micro_burn_hold（10s）才重新识别，避免数据污染。
+--   dot_active 表示当前仍有持续掉血异常（micro_burn_dot_hold 窗口），供 +0.05 概率加成判定。
+function Micro:trackBurn(mon, player, state, now)
+    local dot = tonumber(player and player.dot_p_loss) or 0
+    local burnStates = self.burn_states
+    if not burnStates then
+        burnStates = {}
+        self.burn_states = burnStates
+    end
+    local bs = burnStates[mon.ptr]
+    if not bs and dot <= 0 then return end
+    local c = self:burnConfig()
+    -- 高频快速路径：无 DoT 且此前没有任何异常状态记录时直接返回
+    if dot < c.threshold then
+        if not bs or (not bs.active and not bs.dot_active) then return end
+        -- 不处于持续掉血状态：短窗口后视为退出异常（概率加成条件）；冷却到期后才允许重新学习标签
+        local idle = now - (bs.last_dot or 0)
+        if bs.dot_active and idle >= c.dotHold then
+            bs.dot_active = false
+        end
+        if bs.active and idle >= c.hold then
+            bs.active = false
+        end
+        return
+    end
+    if not bs then
+        bs = { active = false, dot_active = false, last_dot = 0 }
+        burnStates[mon.ptr] = bs
+    end
+    bs.last_dot = now
+    bs.dot_active = true
+    if bs.active then return end
+    -- 当前第一招：优先代理窗口的 A→B；空闲/观察期用上一招→当前招
+    local a, b
+    if state and state.busy then
+        a, b = state.a, state.b or state.expected
+    elseif state then
+        a, b = state.last_fsm, mon.fsm
+    end
+    if type(a) ~= "number" or type(b) ~= "number" or a == b then
+        return -- 尚未形成 A→B 段，不占用本次识别机会
+    end
+    bs.active = true
+    local flying = self:flyingNow(mon)
+    local context = self:contextOf(mon, player, now)
+    self:applyHealFocus(mon, context)
+    local pool = self:pickPool(flying, context)
+    if pool and pool.noteBurnOnset then
+        pool:noteBurnOnset(mon.mon_id, a, b, context)
+    end
+end
+
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
 
     local state = self.states[mon.ptr]
+    -- 灼烧/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
+    local burnState = self.burn_states and self.burn_states[mon.ptr]
+    if mon.is_target ~= false
+        and ((player and (player.dot_p_loss or 0) > 0)
+            or (burnState and (burnState.active or burnState.dot_active))) then
+        self:trackBurn(mon, player, state, now)
+    end
     if state and state.busy then
         -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
         if mon.fsm == state.expected then
@@ -6130,7 +6378,17 @@ function Micro:update(mon, player, now, allowNew)
         state = {}
         self.states[mon.ptr] = state
     end
-    self:trackTransition(mon, player, state, now)
+    -- 学习范围滞回门：门关闭时只同步当前动作，不记录过渡/攻击待机权重（代理逻辑不受影响）
+    local learningRange = (not self.isLearningRangeFn) or self.isLearningRangeFn(mon)
+    if learningRange then
+        self:trackTransition(mon, player, state, now)
+    else
+        state.last_fsm = mon.fsm
+        state.a_since = now
+        state.skip_fsm = nil
+        state.a_p_acc = 0
+        state.a_hit = false
+    end
 
     if allowNew == nil then allowNew = self.enabled end
     if not allowNew then return end
@@ -6271,8 +6529,9 @@ function Micro:update(mon, player, now, allowNew)
     self.chains[mon.ptr] = (self.chains[mon.ptr] or 0) + 1
     self.stats.intercepts = self.stats.intercepts + 1
     self.log:info("micro_do_" .. tostring(mon.mon_id),
-        "[单招] %s 代理当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s | 样本=%s",
-        tostring(mon.mon_id), mon.fsm, b, LogText.phaseName(phase),
+        "[单招] %s 代理当前招=%d → 接续招=%d | 连招段ID=%s 阶段=%s 方向=%s 距离=%s | 样本=%s",
+        tostring(mon.mon_id), mon.fsm, b,
+        SkillUtil.comboId(mon.mon_id, mon.fsm, b), LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?",
         entry and tostring(entry.samples) or "0")
 end
@@ -6294,8 +6553,8 @@ function Micro:force(mon, player, now)
     state.context = context
     self.stats.intercepts = self.stats.intercepts + 1
     self.log:info("micro_force_" .. tostring(mon.mon_id),
-        "[单招] 强制 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s",
-        mon.fsm, b, LogText.phaseName(phase),
+        "[单招] 强制 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s",
+        SkillUtil.comboId(mon.mon_id, mon.fsm, b), mon.fsm, b, LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?")
     return true
 end
@@ -6325,6 +6584,7 @@ static const char kFileData12[] = R"MHWS_12_END(-- ai/micro_pool.lua
 --   entries[A][distance][B] = {
 --       samples, hits, player_loss, monster_loss, bursts, max_hit,
 --       dir_weights, -- 只记录方向，不参与选招
+--       id,          -- 连招段唯一 ID（mon_id:A-B），学习时固定并持久化
 --   }
 --
 -- 选招：当前距离池软优先
@@ -6338,6 +6598,7 @@ static const char kFileData12[] = R"MHWS_12_END(-- ai/micro_pool.lua
 -- =============================================================================
 
 local LogText = require("ai.log_text")
+local SkillUtil = require("ai.skill_util")
 
 local Pool = {}
 Pool.__index = Pool
@@ -6385,6 +6646,7 @@ local function mergeLegacyPool(dst, src)
             cur.observe_samples = (cur.observe_samples or 0) + (tonumber(entry.observe_samples) or 0)
             cur.observe_hits = (cur.observe_hits or 0) + (tonumber(entry.observe_hits) or 0)
             cur.observe_p = (cur.observe_p or 0) + (tonumber(entry.observe_p) or 0)
+            cur.burn_weight = (cur.burn_weight or 0) + (tonumber(entry.burn_weight) or 0)
             if type(entry.dir_weights) == "table" then
                 cur.dir_weights = cur.dir_weights or {}
                 for dk, dv in pairs(entry.dir_weights) do
@@ -6409,6 +6671,29 @@ local function migrateLegacyDistances(data)
                     end
                     row[map.old] = nil
                     changed = true
+                end
+            end
+        end
+    end
+    return changed
+end
+
+-- 旧数据迁移：为缺少 id 的条目补上连招段 ID（mon_id:A-B）并标记待保存；
+-- 已有 id 保持不变，保证“学习时固定下来”。
+local function migrateEntryIds(data, mon_id)
+    local changed = false
+    for aKey, row in pairs(data.entries or {}) do
+        if type(row) == "table" then
+            local aFsm = tonumber(aKey) or aKey
+            for _, pool in pairs(row) do
+                if type(pool) == "table" then
+                    for bFsm, entry in pairs(pool) do
+                        if type(bFsm) == "number" and type(entry) == "table"
+                            and (type(entry.id) ~= "string" or entry.id == "") then
+                            entry.id = SkillUtil.comboId(mon_id, aFsm, bFsm)
+                            changed = true
+                        end
+                    end
                 end
             end
         end
@@ -6444,6 +6729,8 @@ function Pool:setConfig(config)
     self._pick_cache = {}
     -- 伤害一致性窗口只在内存中保留，参数重载后重新统计
     self._damage_windows = {}
+    -- DoT 首次招式待归属记录（仅内存）
+    self._pending_burn = {}
 end
 
 function Pool:path(mon_id)
@@ -6467,6 +6754,7 @@ function Pool:load(mon_id)
     data.entries = data.entries or {}
     -- 旧距离池键迁移到新分段（1800_2600→1800_2800、2600_3600→2800_4000、3600_plus→4000_plus）
     if migrateLegacyDistances(data) then data.dirty = true end
+    if migrateEntryIds(data, mon_id) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
     -- 攻击/待机权重上限裁剪（历史存档超限值也收回到上限）
@@ -6530,7 +6818,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight",
+    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight", "burn_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -6752,7 +7040,10 @@ local function pickWeighted(cfg, list, profile, context, opts)
             if context and context.player_react then
                 mult = mult * (cfg.micro_damage_react_mult or 1.2)
             end
+            -- 灼烧类技能只记为特殊技能权重（burn_weight），不参与出招评分；
+            -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
+            kindBonus = (cfg.micro_kind_cross_weight or 0.6) * math.min(1, kind / denom)
         end
         local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value
@@ -6772,6 +7063,33 @@ local function pickWeighted(cfg, list, profile, context, opts)
     for i = 1, n do
         local p = invSum and (values[i] * invSum) or invN
         weights[i] = exploration * invN + (1 - exploration) * p
+    end
+
+    -- 灼烧标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
+    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（从其他候选按比例扣除）
+    local taggedCount, taggedSum = 0, 0
+    for i = 1, n do
+        if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
+            taggedCount = taggedCount + 1
+            taggedSum = taggedSum + weights[i]
+        end
+    end
+    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.05
+    local dotActive = context and context.dot_active == true
+    if taggedCount > 0 and taggedCount < n and probBonus > 0 and not dotActive then
+        local otherSum = 1 - taggedSum
+        if otherSum > 0 then
+            local add = probBonus
+            if add * taggedCount > otherSum then add = otherSum / taggedCount end
+            local scaleOthers = (1 - add * taggedCount) / otherSum
+            for i = 1, n do
+                if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
+                    weights[i] = weights[i] + add
+                else
+                    weights[i] = weights[i] * scaleOthers
+                end
+            end
+        end
     end
 
     local cap = cfg.micro_max_pick_prob or 1
@@ -6858,6 +7176,7 @@ local function mergeInto(dst, src)
     dst.player_loss = (dst.player_loss or 0) + (tonumber(src.player_loss) or 0)
     dst.monster_loss = (dst.monster_loss or 0) + (tonumber(src.monster_loss) or 0)
     dst.bursts = (dst.bursts or 0) + (tonumber(src.bursts) or 0)
+    dst.burn_weight = (dst.burn_weight or 0) + (tonumber(src.burn_weight) or 0)
     local maxHit = tonumber(src.max_hit) or 0
     if maxHit > (tonumber(dst.max_hit) or 0) then dst.max_hit = maxHit end
 
@@ -7150,7 +7469,9 @@ function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
     if type(entry) ~= "table" then
         entry = {
             samples = 0, hits = 0, player_loss = 0,
-            monster_loss = 0, bursts = 0, max_hit = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
+            -- 连招段唯一 ID，学习创建时固定并持久化
+            id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
         }
         pool[b_fsm] = entry
     end
@@ -7327,6 +7648,52 @@ function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
     return true
 end
 
+-- 灼烧/中毒等持续伤害（DoT）识别记录：只登记“首次出现的第一招”。
+-- 当前距离池已有该 A→B 条目则立即 +burn_weight；否则暂存，等该条目下次学习写入时归属。
+function Pool:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+    if not self.log then return end
+    self.log:info("micro_burn_" .. tostring(mon_id) .. "_" .. tostring(a_fsm) .. "_" .. tostring(b_fsm),
+        "[单招] 灼烧技能 +%d 连招段ID=%s 当前招=%s→接续招=%s 距离=%s",
+        tonumber(entry.burn_weight) or 0,
+        tostring(entry.id or SkillUtil.comboId(mon_id, a_fsm, b_fsm)),
+        tostring(a_fsm), tostring(b_fsm),
+        context and context.distance or "?")
+end
+
+function Pool:noteBurnOnset(mon_id, a_fsm, b_fsm, context)
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    local row = data.entries[tostring(a_fsm)]
+    local pool = type(row) == "table" and row[dist] or nil
+    local entry = type(pool) == "table" and pool[b_fsm] or nil
+    if type(entry) == "table" then
+        entry.burn_weight = (tonumber(entry.burn_weight) or 0) + 1
+        data.version = (data.version or 0) + 1
+        data.dirty = true
+        self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+        return
+    end
+    local pending = self._pending_burn
+    if not pending then
+        pending = {}
+        self._pending_burn = pending
+    end
+    local list = pending[mon_id]
+    if not list then
+        list = {}
+        pending[mon_id] = list
+    end
+    local key = tostring(a_fsm) .. "-" .. tostring(b_fsm)
+    local item = list[key]
+    if not item then
+        item = { a = a_fsm, b = b_fsm, count = 0, dist = dist }
+        list[key] = item
+    end
+    item.count = item.count + 1
+    item.dist = dist
+end
+
 -- 一次拦截窗口的奖惩：命中率 + 伤害 + 高爆发 + 范围/大伤害
 function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidence, context, source)
     confidence = confidence or 1
@@ -7371,9 +7738,26 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
         if hit <= 0 then return nil end
         entry = {
             samples = 0, hits = 0, player_loss = 0,
-            monster_loss = 0, bursts = 0, max_hit = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
+            -- 连招段唯一 ID，学习创建时固定并持久化
+            id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
         }
         pool[b_fsm] = entry
+    end
+
+    -- 认领之前待归属的 DoT 首次招式（若有）：写入当前条目
+    local pending = self._pending_burn
+    if pending then
+        local list = pending[mon_id]
+        if list then
+            local pkey = tostring(a_fsm) .. "-" .. tostring(b_fsm)
+            local item = list[pkey]
+            if item then
+                entry.burn_weight = (tonumber(entry.burn_weight) or 0) + (tonumber(item.count) or 1)
+                list[pkey] = nil
+                self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+            end
+        end
     end
 
     -- 写入新样本前先把旧样本衰减到当前时刻，再把这次样本按时间累积
@@ -7420,7 +7804,8 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     data.dirty = true
 
     self.log:info("micro_learn",
-        "[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        "[单招] 学习 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        tostring(entry.id or SkillUtil.comboId(mon_id, a_fsm, b_fsm)),
         tostring(a_fsm), tostring(b_fsm), p, m, hit,
         LogText.directionName(context and context.direction),
         context and context.distance or "?",
@@ -8860,6 +9245,31 @@ function SkillUtil.dedupeConsecutive(seq)
         end
     end
     return out
+end
+
+-- 单招连招段唯一 ID：怪物 id + 当前招 A + 接续招 B。
+-- 首次学习时写入条目并持久化，同一 A→B 跨距离池/跨重载保持不变，便于日志搜索与人工修正。
+function SkillUtil.comboId(mon_id, a_fsm, b_fsm)
+    return tostring(mon_id or "unknown") .. ":" .. tostring(a_fsm) .. "-" .. tostring(b_fsm)
+end
+
+-- 范围滞回门（per-monster，状态放在调用方传入的 gates 表）：
+--   活跃时距离 > maxDist -> 关闭；关闭后必须回到 < restoreDist 才恢复。
+-- 用于学习观察范围（与飞行观察门逻辑一致）；初始活跃，首次超过 maxDist 即关闭。
+function SkillUtil.rangeGate(gates, ptr, mon_id, dist, maxDist, restoreDist)
+    if type(gates) ~= "table" or type(ptr) ~= "number" then return true end
+    local gate = gates[ptr]
+    if not gate or gate.mon_id ~= mon_id then
+        gate = { mon_id = mon_id, active = true }
+        gates[ptr] = gate
+    end
+    dist = tonumber(dist) or 0
+    if gate.active then
+        if maxDist and dist > maxDist then gate.active = false end
+    elseif dist < (tonumber(restoreDist) or 2000) then
+        gate.active = true
+    end
+    return gate.active == true
 end
 
 -- 把这一帧/这段窗口的玩家掉血 p 与怪物掉血 m 累计到 dst（p/m/hit 字段）

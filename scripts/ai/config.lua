@@ -92,8 +92,9 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 7000 -- 代理距离上限（7000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
-Config.max_observe_distance = 7000   -- 普通观察/连招学习距离：<=7000 开启，>7000 跳过；飞行模式另有 >7000 关闭 / <2000 恢复门
+Config.max_intercept_distance = 7000 -- 代理距离上限（7000；简单阈值，不加 2000 滞回门；距离池仍四段，>4000 为 4000_plus）
+Config.max_observe_distance = 7000   -- 学习观察距离上限：超过后关闭学习观察，必须回到 max_observe_restore_distance 内才恢复
+Config.max_observe_restore_distance = 2000 -- 学习观察滞回恢复距离（超过 7000 关闭后 <2000 才重新生效；代理由 max_intercept_distance 简单判定）
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
 
@@ -125,8 +126,8 @@ Config.micro_a_damage_cap = 52       -- A 攻击（伤害动作）权重上限
 Config.micro_a_idle_cap = 51         -- A 待机动作权重上限
 Config.micro_learn_window = 2.0      -- 写入 B 后的学习窗口（秒）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
-Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
+Config.micro_repeat_chance = 0.6     -- B 高伤后复读初始概率（每复读一次递减）
+Config.micro_repeat_chance_step = 0.2 -- 每复读一次概率递减量（递减到 0 即停止，不再限制复读次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 -- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
 -- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
@@ -169,6 +170,13 @@ Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
+Config.micro_kind_cross_weight = 0.6  -- 恶意阶段选取善良命中招式的模糊边界权重（类似距离池相邻软优先）
+-- 灼烧/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
+-- 该权重仅记录，不参与出招评分
+Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
+Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
+Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
+Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：灼烧标签技能最终出招概率绝对 +0.05（不影响评分权重）
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
 Config.micro_kind_damage_step = 1     -- 造成直接伤害时善良权重减少步长
 Config.micro_kind_weight_cap = 51     -- 善良权重上限（下限为 0）

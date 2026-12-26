@@ -46,6 +46,7 @@ function Main:initMicro(cfg)
     self.flying_pool = Pool.new(Core, cfg, self.log, "flying_skill")
     self.micro.flying_pool = self.flying_pool
     self.micro.isFlyingFn = function(mon) return self:isFlyingMonster(mon) end
+    self.micro.isLearningRangeFn = function(mon) return self:inLearningRange(mon) end
     if self.transition_pool then self.micro.transition_pool = self.transition_pool end
     if self.flying_whitelist then self.micro.flying_whitelist = self.flying_whitelist end
     self.executor.microBridge = function(mon, player, a_fsm, now)
@@ -133,6 +134,7 @@ function Main:doBoot()
     self.learning_in_fixed = false -- 固化模式下边代理边学习的开关
     self.auto_proxy_learning = cfg.auto_proxy_learning ~= false -- F5 热开关：换图后自动学习+延迟自动代理
     self.observe_states = {} -- 单招学习模式：ptr -> A->B 滚动段
+    self.observe_gates = {}  -- ptr -> 学习观察范围滞回门（>7000 关闭，<2000 才恢复）
     self.micro_seed_cache = {} -- mon_id -> { ver, list }，避免每次 seedPick 遍历全部连招
     self._micro_monsters = {} -- microFrame 复用的怪物数组（避免每帧分配）
     self._exec_monsters = {}  -- executorFrame 复用的怪物数组
@@ -388,6 +390,32 @@ end
 
 -- 单招学习模式：从原生/任意连招中提取命中过的 A->B
 -- 把一段观察到的 A->B 写入普通/飞行安全池（不负责清理滚动状态）
+-- 学习观察范围滞回门：距离 > max_observe_distance 后关闭，必须回到 < restore 距离才恢复。
+-- 仅用于学习/观察（含过渡动作与 A 权重跟踪）；代理范围仍按 max_intercept_distance 简单判定。
+function Main:inLearningRange(mon, dist)
+    local maxD = self._obsMaxDist
+    if not maxD then
+        maxD = self.config.max_observe_distance or 7000
+        self._obsMaxDist = maxD
+        self._obsRestoreDist = self.config.max_observe_restore_distance or 2000
+    end
+    local d = tonumber(dist)
+    if d == nil then
+        if type(mon) == "table" then d = tonumber(mon.party_distance or mon.distance) end
+        d = d or 0
+    end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then
+        return d <= maxD
+    end
+    local gates = self.observe_gates
+    if not gates then
+        gates = {}
+        self.observe_gates = gates
+    end
+    return SkillUtil.rangeGate(gates, mon.ptr, mon.mon_id, d, maxD,
+        self._obsRestoreDist or 2000)
+end
+
 function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
     if not (a and b and a ~= b and p and p > 0) then return false end
     -- B 也执行底层过滤，避免把禁止/特殊状态动作继续记入技能池
@@ -409,8 +437,8 @@ function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
     pool:observe(mon.mon_id, a, b, p, m or 0,
         self.config.micro_observe_confidence or 0.25, ctx, "observe")
     self.log:info("observe_ab_" .. tostring(mon.mon_id),
-        "[观察] 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
-        tostring(a), tostring(b), p, m or 0,
+        "[观察] 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 方向=%s 距离=%s%s",
+        SkillUtil.comboId(mon.mon_id, a, b), tostring(a), tostring(b), p, m or 0,
         LogText.directionName(ctx and ctx.direction),
         ctx and ctx.distance or "?",
         flying and " 飞行池" or "")
@@ -558,7 +586,7 @@ function Main:observeCombos(mon, player, now)
         or (self.mode == "fixed" and self.learning_in_fixed))) then return end
     if type(mon) ~= "table" or type(mon.fsm) ~= "number" then return end
     local observeDist = mon.party_distance or mon.distance
-    if (tonumber(observeDist) or 0) > (self.config.max_observe_distance or 7000) then
+    if not self:inLearningRange(mon, observeDist) then
         self.observe_states[mon.ptr] = nil
         return
     end
@@ -595,6 +623,18 @@ function Main:observeCombos(mon, player, now)
         }
         self.observe_states[mon.ptr] = s
         return
+    end
+
+    -- 灼烧/中毒 DoT 首次招式识别（学习观察路径）：只认“无持续掉血→有”的首次 A→B 段；
+    -- 无 DoT 时也通知，用于在保持时间后复位持续掉血状态
+    local dot = tonumber(player and player.dot_p_loss) or 0
+    if dot >= (self.config.micro_burn_threshold or 0.005) then
+        if s.prev and s.cur and s.prev ~= s.cur then
+            self.micro:trackBurn(mon, player, { last_fsm = s.prev }, now)
+        end
+    elseif self.micro.burn_states and self.micro.burn_states[mon.ptr] then
+        -- 无 DoT 时只在存在异常状态记录时通知，用于冷却/复位
+        self.micro:trackBurn(mon, player, nil, now)
     end
 
     if mon.fsm == s.cur then
@@ -807,6 +847,10 @@ function Main:sample(now)
     local partyLoss, partyDirect = self:partyLossForSample()
     local partyDmg = tonumber(partyDirect) or 0
     if partyLoss ~= nil then
+        local dot = (tonumber(partyLoss) or 0) - (tonumber(partyDirect) or 0)
+        player.dot_p_loss = dot > 0 and dot or 0
+    end
+    if partyLoss ~= nil then
         -- 队伍口径代理本地/队友伤害，避免 adapter 本地 p_loss 再重复计入
         for _, mon in ipairs(frame.monsters) do mon.p_loss = nil end
         if partyDmg > 0 then
@@ -829,7 +873,7 @@ function Main:sample(now)
     for _, mon in ipairs(frame.monsters) do
         self.alive[mon.ptr] = true
         local observeDist = mon.party_distance or mon.distance
-        local inObserveRange = (tonumber(observeDist) or 0) <= (self.config.max_observe_distance or 7000)
+        local inObserveRange = self:inLearningRange(mon, observeDist)
         if not inObserveRange then
             -- 超出普通观察范围（7000）：先把当前未结算段结算进内存记录，
             -- 随后 saveAll 写盘，再清除临时观察状态（写盘优先于清除）
@@ -917,6 +961,8 @@ function Main:microFrame(now, allowNew)
     local partyMode = partyLoss ~= nil
     if partyMode then
         player.p_loss = 0
+        local dot = (partyLoss or 0) - (partyDirect or 0)
+        player.dot_p_loss = dot > 0 and dot or 0
     else
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
         player.p_loss = tonumber(player.direct_p_loss) or 0
@@ -1408,6 +1454,7 @@ end
 function Main:resetForMapSwitch()
     self.miner:reset()
     self.observe_states = {}
+    self.observe_gates = {}
     self.executor:reset()
     if self.micro then
         self.micro:reset()
@@ -1505,10 +1552,14 @@ function Main:clearMemoryData()
     if self.micro_pool then
         self.micro_pool.cache = {}
         self.micro_pool._pick_cache = {}
+        self.micro_pool._pending_burn = {}
+        self.micro_pool._damage_windows = {}
     end
     if self.flying_pool then
         self.flying_pool.cache = {}
         self.flying_pool._pick_cache = {}
+        self.flying_pool._pending_burn = {}
+        self.flying_pool._damage_windows = {}
     end
     if self.transition_pool then self.transition_pool.cache = {} end
     if self.flying_whitelist then self.flying_whitelist.cache = {} end
@@ -1609,6 +1660,8 @@ function Main:reloadConfig()
     local keep_observe = self.config.micro_observe_combos == true
     local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
+    self._obsMaxDist = nil
+    self._obsRestoreDist = nil
     cfg.mode = keep_mode
     cfg.micro_observe_combos = keep_observe
     if keep_auto_proxy ~= nil then self.auto_proxy_learning = keep_auto_proxy end
@@ -1634,6 +1687,7 @@ function Main:reloadConfig()
         self.micro.flying_pool = self.flying_pool
         self.micro.transition_pool = self.transition_pool
         self.micro.flying_whitelist = self.flying_whitelist
+        self.micro.isLearningRangeFn = function(mon) return self:inLearningRange(mon) end
     end
     if self.flying_whitelist then self.flying_whitelist.transition_pool = self.transition_pool end
     if self.micro_pool then self.micro_pool.transition_pool = self.transition_pool end

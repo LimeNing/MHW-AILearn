@@ -109,6 +109,18 @@ local function cleanupTestStore(store, dir)
     end
 end
 
+-- 存储测试临时开启写盘开关（默认仅内存保存），测试结束后恢复，避免影响其它用例
+local function withDiskEnabled(fn)
+    local prevCore = Core.diskEnabled
+    local prevGlobal = _G.MHW_AILearn_DiskEnabled
+    Core.diskEnabled = true
+    _G.MHW_AILearn_DiskEnabled = true
+    local ok, err = pcall(fn)
+    Core.diskEnabled = prevCore
+    _G.MHW_AILearn_DiskEnabled = prevGlobal
+    if not ok then error(err, 0) end
+end
+
 local function test(name, fn)
     results[#results + 1] = { name = name, fn = fn }
 end
@@ -625,6 +637,7 @@ test("存储：保存/读取往返", function()
     if not (lfs and lfs.mkdir and lfs.attributes) then
         return -- 无 lfs 环境跳过
     end
+    withDiskEnabled(function()
     local cfg = newConfig()
     local tmpDir = newTempDataDir("roundtrip")
     cfg.data_dir = tmpDir
@@ -645,10 +658,12 @@ test("存储：保存/读取往返", function()
     near(back.combos["93_94_129"].score, 42.5, 1e-6, "分数")
 
     cleanupTestStore(store, tmpDir)
+    end)
 end)
 
 test("存储：备份轮转与主文件损坏恢复", function()
     if not (lfs and lfs.dir and lfs.attributes) then return end
+    withDiskEnabled(function()
     local cfg = newConfig()
     local tmpDir = newTempDataDir("backup")
     cfg.data_dir = tmpDir
@@ -672,6 +687,7 @@ test("存储：备份轮转与主文件损坏恢复", function()
     near(recovered.combos["93_94_129"].score, 40, 1e-6, "应恢复到上一次保存")
 
     cleanupTestStore(store, tmpDir)
+    end)
 end)
 
 -- -----------------------------------------------------------------------------

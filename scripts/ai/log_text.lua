@@ -130,21 +130,33 @@ local function wrap(zh, en)
     return { __logtext = true, zh = tostring(zh), en = tostring(en) }
 end
 
+-- 文本包装表只读且按 (映射表, 值) 稳定：缓存后日志热路径不再每次分配临时表
+local wrapCache = setmetatable({}, { __mode = "k" })
+
 local function pair(map, value, fallback)
-    local z, e
-    if value == nil then
-        if type(fallback) == "table" and fallback.__logtext then
-            z, e = fallback.zh, fallback.en
-        elseif fallback ~= nil then
-            z, e = tostring(fallback), tostring(fallback)
-        else
-            z, e = "未知", "unknown"
+    if value ~= nil then
+        local cache = wrapCache[map]
+        if not cache then
+            cache = {}
+            wrapCache[map] = cache
         end
-    else
-        z = map.zh[value]
-        e = map.en[value]
+        local w = cache[value]
+        if w then return w end
+        local z = map.zh[value]
+        local e = map.en[value]
         if z == nil then z = tostring(value) end
         if e == nil then e = tostring(value) end
+        w = wrap(z, e)
+        cache[value] = w
+        return w
+    end
+    local z, e
+    if type(fallback) == "table" and fallback.__logtext then
+        z, e = fallback.zh, fallback.en
+    elseif fallback ~= nil then
+        z, e = tostring(fallback), tostring(fallback)
+    else
+        z, e = "未知", "unknown"
     end
     return wrap(z, e)
 end

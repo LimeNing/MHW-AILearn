@@ -5,6 +5,7 @@
 --   entries[A][distance][B] = {
 --       samples, hits, player_loss, monster_loss, bursts, max_hit,
 --       dir_weights, -- 只记录方向，不参与选招
+--       id,          -- 连招段唯一 ID（mon_id:A-B），学习时固定并持久化
 --   }
 --
 -- 选招：当前距离池软优先
@@ -18,6 +19,7 @@
 -- =============================================================================
 
 local LogText = require("ai.log_text")
+local SkillUtil = require("ai.skill_util")
 
 local Pool = {}
 Pool.__index = Pool
@@ -65,6 +67,7 @@ local function mergeLegacyPool(dst, src)
             cur.observe_samples = (cur.observe_samples or 0) + (tonumber(entry.observe_samples) or 0)
             cur.observe_hits = (cur.observe_hits or 0) + (tonumber(entry.observe_hits) or 0)
             cur.observe_p = (cur.observe_p or 0) + (tonumber(entry.observe_p) or 0)
+            cur.burn_weight = (cur.burn_weight or 0) + (tonumber(entry.burn_weight) or 0)
             if type(entry.dir_weights) == "table" then
                 cur.dir_weights = cur.dir_weights or {}
                 for dk, dv in pairs(entry.dir_weights) do
@@ -89,6 +92,29 @@ local function migrateLegacyDistances(data)
                     end
                     row[map.old] = nil
                     changed = true
+                end
+            end
+        end
+    end
+    return changed
+end
+
+-- 旧数据迁移：为缺少 id 的条目补上连招段 ID（mon_id:A-B）并标记待保存；
+-- 已有 id 保持不变，保证“学习时固定下来”。
+local function migrateEntryIds(data, mon_id)
+    local changed = false
+    for aKey, row in pairs(data.entries or {}) do
+        if type(row) == "table" then
+            local aFsm = tonumber(aKey) or aKey
+            for _, pool in pairs(row) do
+                if type(pool) == "table" then
+                    for bFsm, entry in pairs(pool) do
+                        if type(bFsm) == "number" and type(entry) == "table"
+                            and (type(entry.id) ~= "string" or entry.id == "") then
+                            entry.id = SkillUtil.comboId(mon_id, aFsm, bFsm)
+                            changed = true
+                        end
+                    end
                 end
             end
         end
@@ -124,6 +150,8 @@ function Pool:setConfig(config)
     self._pick_cache = {}
     -- 伤害一致性窗口只在内存中保留，参数重载后重新统计
     self._damage_windows = {}
+    -- DoT 首次招式待归属记录（仅内存）
+    self._pending_burn = {}
 end
 
 function Pool:path(mon_id)
@@ -147,6 +175,7 @@ function Pool:load(mon_id)
     data.entries = data.entries or {}
     -- 旧距离池键迁移到新分段（1800_2600→1800_2800、2600_3600→2800_4000、3600_plus→4000_plus）
     if migrateLegacyDistances(data) then data.dirty = true end
+    if migrateEntryIds(data, mon_id) then data.dirty = true end
     data.a_damage = type(data.a_damage) == "table" and data.a_damage or {}
     data.a_idle = type(data.a_idle) == "table" and data.a_idle or {}
     -- 攻击/待机权重上限裁剪（历史存档超限值也收回到上限）
@@ -210,7 +239,7 @@ end
 -- 旧存档没有 updated 字段时视为未衰减（第一次写入样本后开始计时）。
 local DECAY_FIELDS = {
     "samples", "hits", "player_loss", "monster_loss", "bursts",
-    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight",
+    "max_hit", "heavy_hits", "observe_samples", "observe_hits", "observe_p", "kind_weight", "burn_weight",
 }
 
 local function decayFactor(entry, now, halfLife)
@@ -432,7 +461,10 @@ local function pickWeighted(cfg, list, profile, context, opts)
             if context and context.player_react then
                 mult = mult * (cfg.micro_damage_react_mult or 1.2)
             end
+            -- 灼烧类技能只记为特殊技能权重（burn_weight），不参与出招评分；
+            -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
+            kindBonus = (cfg.micro_kind_cross_weight or 0.6) * math.min(1, kind / denom)
         end
         local value = math.exp(strength * (orientation * benefit - cost + kindBonus + damageBonus) - penalty)
         values[i] = value
@@ -452,6 +484,33 @@ local function pickWeighted(cfg, list, profile, context, opts)
     for i = 1, n do
         local p = invSum and (values[i] * invSum) or invN
         weights[i] = exploration * invN + (1 - exploration) * p
+    end
+
+    -- 灼烧标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
+    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（从其他候选按比例扣除）
+    local taggedCount, taggedSum = 0, 0
+    for i = 1, n do
+        if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
+            taggedCount = taggedCount + 1
+            taggedSum = taggedSum + weights[i]
+        end
+    end
+    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.05
+    local dotActive = context and context.dot_active == true
+    if taggedCount > 0 and taggedCount < n and probBonus > 0 and not dotActive then
+        local otherSum = 1 - taggedSum
+        if otherSum > 0 then
+            local add = probBonus
+            if add * taggedCount > otherSum then add = otherSum / taggedCount end
+            local scaleOthers = (1 - add * taggedCount) / otherSum
+            for i = 1, n do
+                if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
+                    weights[i] = weights[i] + add
+                else
+                    weights[i] = weights[i] * scaleOthers
+                end
+            end
+        end
     end
 
     local cap = cfg.micro_max_pick_prob or 1
@@ -538,6 +597,7 @@ local function mergeInto(dst, src)
     dst.player_loss = (dst.player_loss or 0) + (tonumber(src.player_loss) or 0)
     dst.monster_loss = (dst.monster_loss or 0) + (tonumber(src.monster_loss) or 0)
     dst.bursts = (dst.bursts or 0) + (tonumber(src.bursts) or 0)
+    dst.burn_weight = (dst.burn_weight or 0) + (tonumber(src.burn_weight) or 0)
     local maxHit = tonumber(src.max_hit) or 0
     if maxHit > (tonumber(dst.max_hit) or 0) then dst.max_hit = maxHit end
 
@@ -830,7 +890,9 @@ function Pool:addKindWeight(mon_id, a_fsm, b_fsm, context, reason)
     if type(entry) ~= "table" then
         entry = {
             samples = 0, hits = 0, player_loss = 0,
-            monster_loss = 0, bursts = 0, max_hit = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
+            -- 连招段唯一 ID，学习创建时固定并持久化
+            id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
         }
         pool[b_fsm] = entry
     end
@@ -1007,6 +1069,52 @@ function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
     return true
 end
 
+-- 灼烧/中毒等持续伤害（DoT）识别记录：只登记“首次出现的第一招”。
+-- 当前距离池已有该 A→B 条目则立即 +burn_weight；否则暂存，等该条目下次学习写入时归属。
+function Pool:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+    if not self.log then return end
+    self.log:info("micro_burn_" .. tostring(mon_id) .. "_" .. tostring(a_fsm) .. "_" .. tostring(b_fsm),
+        "[单招] 灼烧技能 +%d 连招段ID=%s 当前招=%s→接续招=%s 距离=%s",
+        tonumber(entry.burn_weight) or 0,
+        tostring(entry.id or SkillUtil.comboId(mon_id, a_fsm, b_fsm)),
+        tostring(a_fsm), tostring(b_fsm),
+        context and context.distance or "?")
+end
+
+function Pool:noteBurnOnset(mon_id, a_fsm, b_fsm, context)
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return end
+    local data = self:load(mon_id)
+    local dist = normalizeDistance(context and context.distance or DIST_NEAR)
+    local row = data.entries[tostring(a_fsm)]
+    local pool = type(row) == "table" and row[dist] or nil
+    local entry = type(pool) == "table" and pool[b_fsm] or nil
+    if type(entry) == "table" then
+        entry.burn_weight = (tonumber(entry.burn_weight) or 0) + 1
+        data.version = (data.version or 0) + 1
+        data.dirty = true
+        self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+        return
+    end
+    local pending = self._pending_burn
+    if not pending then
+        pending = {}
+        self._pending_burn = pending
+    end
+    local list = pending[mon_id]
+    if not list then
+        list = {}
+        pending[mon_id] = list
+    end
+    local key = tostring(a_fsm) .. "-" .. tostring(b_fsm)
+    local item = list[key]
+    if not item then
+        item = { a = a_fsm, b = b_fsm, count = 0, dist = dist }
+        list[key] = item
+    end
+    item.count = item.count + 1
+    item.dist = dist
+end
+
 -- 一次拦截窗口的奖惩：命中率 + 伤害 + 高爆发 + 范围/大伤害
 function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidence, context, source)
     confidence = confidence or 1
@@ -1051,9 +1159,26 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
         if hit <= 0 then return nil end
         entry = {
             samples = 0, hits = 0, player_loss = 0,
-            monster_loss = 0, bursts = 0, max_hit = 0,
+            monster_loss = 0, bursts = 0, max_hit = 0, burn_weight = 0,
+            -- 连招段唯一 ID，学习创建时固定并持久化
+            id = SkillUtil.comboId(mon_id, a_fsm, b_fsm),
         }
         pool[b_fsm] = entry
+    end
+
+    -- 认领之前待归属的 DoT 首次招式（若有）：写入当前条目
+    local pending = self._pending_burn
+    if pending then
+        local list = pending[mon_id]
+        if list then
+            local pkey = tostring(a_fsm) .. "-" .. tostring(b_fsm)
+            local item = list[pkey]
+            if item then
+                entry.burn_weight = (tonumber(entry.burn_weight) or 0) + (tonumber(item.count) or 1)
+                list[pkey] = nil
+                self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
+            end
+        end
     end
 
     -- 写入新样本前先把旧样本衰减到当前时刻，再把这次样本按时间累积
@@ -1100,7 +1225,8 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
     data.dirty = true
 
     self.log:info("micro_learn",
-        "[单招] 学习 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        "[单招] 学习 连招段ID=%s 当前招=%s→接续招=%s | 玩家掉血=%.3f 怪物掉血=%.3f 命中=%d 方向=%s 距离=%s | 样本 %.1f",
+        tostring(entry.id or SkillUtil.comboId(mon_id, a_fsm, b_fsm)),
         tostring(a_fsm), tostring(b_fsm), p, m, hit,
         LogText.directionName(context and context.direction),
         context and context.distance or "?",

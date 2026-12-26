@@ -46,30 +46,42 @@ local HAS = {
     allMonster = type(MHW_AILearn_GetAllMonster) == "function",
 }
 
+-- 热点路径缓存 C 接口为局部变量（避免每次内存读取都做 Lua 全局表查找）
+local fastReadInt = HAS.readIntFast and MHW_AILearn_ReadIntFast or nil
+local fastReadFloat = HAS.readFloatFast and MHW_AILearn_ReadFloatFast or nil
+local fastGetAddressData = HAS.getAddressData and MHW_AILearn_GetAddressData or nil
+local fastGetAddress = HAS.getAddress and MHW_AILearn_GetAddress or nil
+local fastAddressFast1 = HAS.addressFast1 and MHW_AILearn_GetAddressFast1 or nil
+local fastFrameSnapshot = HAS.frameSnapshot and MHW_AILearn_GetFrameSnapshot or nil
+local fastPlayerSnapshot = HAS.playerSnapshot and MHW_AILearn_GetPlayerSnapshot or nil
+local fastMonsterSnapshot = HAS.monsterSnapshot and MHW_AILearn_GetMonsterSnapshot or nil
+local fastAllMonster = HAS.allMonster and MHW_AILearn_GetAllMonster or nil
+local fastSetMonsterFsm = HAS.setMonsterFsm and MHW_AILearn_SetMonsterFsm or nil
+
 -- 返回 value, ok；ok=false 表示这次读取失败（区别于读到合法的 0）
 local function read(addr, kind)
     if type(addr) ~= "number" or addr < 0x10000 then return 0, false end
-    if kind == "int" and HAS.readIntFast then
-        local v = MHW_AILearn_ReadIntFast(addr)
+    if kind == "int" and fastReadInt then
+        local v = fastReadInt(addr)
         if type(v) == "number" then return v, true end
-    elseif kind == "float" and HAS.readFloatFast then
-        local v = MHW_AILearn_ReadFloatFast(addr)
+    elseif kind == "float" and fastReadFloat then
+        local v = fastReadFloat(addr)
         if type(v) == "number" then return v, true end
     end
-    if not HAS.getAddressData then return 0, false end
-    local v = MHW_AILearn_GetAddressData(addr, kind)
+    if not fastGetAddressData then return 0, false end
+    local v = fastGetAddressData(addr, kind)
     if v == nil or v == false or type(v) ~= "number" then return 0, false end
     return v, true
 end
 
 local function readPtr(base, offset)
     if type(base) ~= "number" or base <= 0 then return 0 end
-    if HAS.addressFast1 then
-        local v = MHW_AILearn_GetAddressFast1(base, offset)
+    if fastAddressFast1 then
+        local v = fastAddressFast1(base, offset)
         if type(v) == "number" then return v end
     end
-    if not HAS.getAddress then return 0 end
-    local v = MHW_AILearn_GetAddress(base, { offset })
+    if not fastGetAddress then return 0 end
+    local v = fastGetAddress(base, { offset })
     if type(v) ~= "number" then return 0 end
     return v
 end
@@ -92,7 +104,7 @@ end
 
 -- 每帧一次 C++ 快照：玩家 + 当前关心的怪物，后续 read* 直接复用
 function Adapter:prepareFrame(snaps)
-    if not HAS.frameSnapshot then return end
+    if not fastFrameSnapshot then return end
     local id = self.clock and self.clock.frame or 0
     if self.fast_frame_id == id then return end
     self.fast_frame_id = id
@@ -114,18 +126,18 @@ function Adapter:prepareFrame(snaps)
         end
     end
 
-    local data = MHW_AILearn_GetFrameSnapshot(ptrs)
+    local data = fastFrameSnapshot(ptrs)
     if type(data) ~= "table" then return end
 
     local monsters = self.fast_frame_monsters
     if not monsters then
         monsters = {}
         self.fast_frame_monsters = monsters
-    else
-        for k in pairs(monsters) do monsters[k] = nil end
     end
+    -- C++ 快照表按 ptr 复用：只在 ptr 首次出现或表对象变化时写映射，避免每帧清空/重建
     for _, mon in ipairs(data.monsters or {}) do
-        if type(mon) == "table" and type(mon.ptr) == "number" then
+        if type(mon) == "table" and type(mon.ptr) == "number"
+            and monsters[mon.ptr] ~= mon then
             monsters[mon.ptr] = mon
         end
     end
@@ -389,6 +401,13 @@ function Adapter:reset()
     self.party_victims = {}
     self.party_actions = {}
     self.party_direct_loss = 0
+    -- 队伍读取热路径缓存（槽位指针定期刷新；临时表复用，降低 GC 压力）
+    self.party_slot_ptrs = nil
+    self.party_slot_tick = 0
+    self.party_slot_base = nil
+    self._party_next_hp = nil
+    self._party_next_actions = nil
+    self._party_seen = nil
     self.exec_last_player_hp = nil
     self.exec_last_mon_hp = {}
     self.last_player_action_ok = nil
@@ -401,6 +420,7 @@ function Adapter:reset()
     self.frame_player = nil
     self._prep_snaps = nil
     self.fast_frame = nil
+    self.fast_frame_monsters = nil
     self.fast_frame_id = -1
     self._monview = {}     -- ptr -> 复用的怪物视图表
     self._trace_mon = {}   -- ptr -> 复用的飞行追踪怪物表
@@ -502,6 +522,8 @@ function Adapter:applyDirectPlayerLoss(out, delta, actionChanged, now)
     if actionChanged or (self.player_react_until and now <= self.player_react_until) then
         out.direct_p_loss = out.p_loss
     end
+    local dot = out.p_loss - (out.direct_p_loss or 0)
+    out.dot_p_loss = dot > 0 and dot or 0
 end
 
 -- 本地玩家回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
@@ -517,11 +539,38 @@ function Adapter:noteLocalHeal(prevHp, curHp, hpMax, now, pos)
 end
 
 function Adapter:readPlayerFrame()
+    local fid = self.clock and self.clock.frame or 0
+    local ff = self.fast_frame
+    if ff and self.fast_frame_id == fid and ff.player then
+        -- 直接复用 C++ 每帧复用的玩家快照表，避免每帧逐字段拷贝
+        local snap = ff.player
+        self.frame_player = snap
+        snap.valid = true
+        snap.p_loss = 0
+        snap.direct_p_loss = 0
+        snap.dot_p_loss = 0
+        local now = self.clock and self.clock:now() or 0
+        self.hp_ptr = snap.hp_ptr or 0
+        self.player_ptr = snap.ptr or self.player_ptr
+        local actionChanged = self:playerActionChanged(self.player_ptr, now)
+        if snap.hp_valid and snap.hp_max > 0 then
+            if self.exec_last_player_hp then
+                local delta = (self.exec_last_player_hp - snap.hp) / snap.hp_max
+                self:applyDirectPlayerLoss(snap, delta, actionChanged, now)
+                self:noteLocalHeal(self.exec_last_player_hp, snap.hp, snap.hp_max, now, snap)
+            end
+            self.exec_last_player_hp = snap.hp
+        else
+            snap.dead = false
+        end
+        return snap
+    end
+
     local out = self.frame_player
     if not out then
         out = {
             valid = false, hp = 0, hp_max = 0, hp_valid = false,
-            x = 0, y = 0, z = 0, dead = false, p_loss = 0, direct_p_loss = 0,
+            x = 0, y = 0, z = 0, dead = false, p_loss = 0, direct_p_loss = 0, dot_p_loss = 0,
         }
         self.frame_player = out
     end
@@ -529,43 +578,17 @@ function Adapter:readPlayerFrame()
     out.hp_valid = false
     out.p_loss = 0
     out.direct_p_loss = 0
+    out.dot_p_loss = 0
     local now = self.clock and self.clock:now() or 0
     local actionChanged = false
-
-    local fid = self.clock and self.clock.frame or 0
-    if self.fast_frame and self.fast_frame_id == fid and self.fast_frame.player then
-        local snap = self.fast_frame.player
-        out.x = snap.x or 0
-        out.y = snap.y or 0
-        out.z = snap.z or 0
-        out.hp = snap.hp or 0
-        out.hp_max = snap.hp_max or 0
-        out.hp_valid = snap.hp_valid == true
-        out.dead = snap.dead == true
-        out.valid = true
-        self.hp_ptr = snap.hp_ptr or 0
-        self.player_ptr = snap.ptr or self.player_ptr
-        actionChanged = self:playerActionChanged(self.player_ptr, now)
-        if out.hp_valid and out.hp_max > 0 then
-            if self.exec_last_player_hp then
-                local delta = (self.exec_last_player_hp - out.hp) / out.hp_max
-                self:applyDirectPlayerLoss(out, delta, actionChanged, now)
-                self:noteLocalHeal(self.exec_last_player_hp, out.hp, out.hp_max, now, out)
-            end
-            self.exec_last_player_hp = out.hp
-        else
-            out.dead = false
-        end
-        return out
-    end
 
     if not self.player_base or self.player_base <= 0 then self:resolveBases() end
     local playerPtr = readPtr(self.player_base, 0x50)
     self.player_ptr = playerPtr
     if playerPtr > 0 then
         actionChanged = self:playerActionChanged(playerPtr, now)
-        if HAS.playerSnapshot then
-            local snap = MHW_AILearn_GetPlayerSnapshot(playerPtr)
+        if fastPlayerSnapshot then
+            local snap = fastPlayerSnapshot(playerPtr)
             if type(snap) == "table" then
                 out.x = snap.x or 0
                 out.y = snap.y or 0
@@ -633,15 +656,46 @@ function Adapter:partyLoss()
         return nil
     end
 
-    local next_hp, seen = {}, {}
-    local next_actions = {}
-    local victims = {}
+    -- 槽位指针缓存：队伍成员在 quest 内基本不变，每 30 次调用刷新一次感知变动
+    local slotPtrs = self.party_slot_ptrs
+    if not slotPtrs then
+        slotPtrs = {}
+        self.party_slot_ptrs = slotPtrs
+    end
+    local tick = (self.party_slot_tick or 0) + 1
+    self.party_slot_tick = tick
+    local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
+    if refreshSlots then self.party_slot_base = base end
+
+    -- 复用临时表（每 2 帧调用一次，避免持续分配/回收 4~6 张表）
+    local next_hp = self._party_next_hp
+    if not next_hp then next_hp = {}; self._party_next_hp = next_hp end
+    local next_actions = self._party_next_actions
+    if not next_actions then next_actions = {}; self._party_next_actions = next_actions end
+    local seen = self._party_seen
+    if not seen then seen = {}; self._party_seen = seen end
+    for k in pairs(next_hp) do next_hp[k] = nil end
+    for k in pairs(next_actions) do next_actions[k] = nil end
+    for k in pairs(seen) do seen[k] = nil end
+    local victims = self.party_victims
+    if not victims then victims = {}; self.party_victims = victims end
+    for i = #victims, 1, -1 do victims[i] = nil end
+
+    local prevHpMap = self.last_party_hp
+    local prevActions = self.party_actions
+    local healUntil = self.party_heal_until
+    local healPos = self.party_heal_pos
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
     local hold = self.config.micro_hit_react_hold or 1.0
+    local slotBase = base + PARTY_SLOT_OFFSET
     for i = 0, PARTY_SLOTS - 1 do
-        local slot = base + PARTY_SLOT_OFFSET + i * PARTY_STRIDE
-        local ptr = readPtr(slot, PARTY_PLAYER_OFFSET)
+        local idx = i + 1
+        local ptr = slotPtrs[idx]
+        if refreshSlots or not ptr then
+            ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
+            slotPtrs[idx] = ptr
+        end
         if ptr > 0 and not seen[ptr] then
             seen[ptr] = true
             local hp_ptr = readPtr(ptr, PARTY_HP_OFFSET)
@@ -651,15 +705,15 @@ function Adapter:partyLoss()
                 if max_ok and cur_ok and max > 1 and max < 10000
                     and cur >= 0 and cur <= max * 1.2 then
                     -- 逐人动作变化：掉血同帧动作切换（或受击保持窗口内）才算直接伤害，排除 DoT
-                    local fsmValue = read(ptr + 0x6278, "int")
-                    local fsm = tonumber(fsmValue) or 0
+                    local fsm = read(ptr + 0x6278, "int")
+                    if type(fsm) ~= "number" then fsm = 0 end
                     local lmtPtr = readPtr(ptr, 0x468)
                     local lmt = 0
-                    if type(lmtPtr) == "number" and lmtPtr > 0 then
+                    if lmtPtr > 0 then
                         local lmtValue = read(lmtPtr + 0xE9C4, "int")
-                        lmt = tonumber(lmtValue) or 0
+                        if type(lmtValue) == "number" then lmt = lmtValue end
                     end
-                    local act = self.party_actions[ptr]
+                    local act = prevActions[ptr]
                     local changed = act and (act.fsm ~= fsm or act.lmt ~= lmt)
                     if changed then self.party_action_changed_at = now end
                     if not act then
@@ -669,7 +723,7 @@ function Adapter:partyLoss()
                         act.lmt = lmt
                     end
                     next_actions[ptr] = act
-                    local prev = self.last_party_hp[ptr]
+                    local prev = prevHpMap[ptr]
                     if prev and cur < prev then
                         local d = (prev - cur) / max
                         loss = loss + d
@@ -678,34 +732,39 @@ function Adapter:partyLoss()
                         end
                         local isDirect = changed or (act.react_until and now <= act.react_until)
                         if isDirect then directLoss = directLoss + d end
-                        local vxValue = read(ptr + 0x160, "float")
-                        local vzValue = read(ptr + 0x168, "float")
-                        local vx = tonumber(vxValue)
-                        local vz = tonumber(vzValue)
-                        if vx and vz then
-                            victims[#victims + 1] = {
-                                ptr = ptr,
-                                loss = d,
-                                direct = isDirect and d or 0,
-                                x = vx,
-                                z = vz,
-                            }
+                        local vx = read(ptr + 0x160, "float")
+                        local vz = read(ptr + 0x168, "float")
+                        if tonumber(vx) and tonumber(vz) then
+                            local v = victims[#victims + 1]
+                            if not v then
+                                v = {}
+                                victims[#victims + 1] = v
+                            end
+                            v.ptr = ptr
+                            v.loss = d
+                            v.direct = isDirect and d or 0
+                            v.x = vx
+                            v.z = vz
                         end
                     end
                     -- 回血检测：HP 比上次增加视为正在回血（保持 micro_heal_hold 秒）
                     if prev and prev > 0 and cur > prev then
                         local heal = (cur - prev) / max
                         if heal > 1e-4 then
-                            self.party_heal_until[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                            healUntil[ptr] = now + (self.config.micro_heal_hold or 2.0)
                         end
                     end
-                    if (self.party_heal_until[ptr] or 0) >= now then
-                        local hxValue = read(ptr + 0x160, "float")
-                        local hzValue = read(ptr + 0x168, "float")
-                        local hx = tonumber(hxValue)
-                        local hz = tonumber(hzValue)
-                        if hx and hz then
-                            self.party_heal_pos[ptr] = { x = hx, z = hz }
+                    if (healUntil[ptr] or 0) >= now then
+                        local hx = read(ptr + 0x160, "float")
+                        local hz = read(ptr + 0x168, "float")
+                        if tonumber(hx) and tonumber(hz) then
+                            local pos = healPos[ptr]
+                            if not pos then
+                                pos = {}
+                                healPos[ptr] = pos
+                            end
+                            pos.x = hx
+                            pos.z = hz
                         end
                     end
                     next_hp[ptr] = cur
@@ -715,10 +774,12 @@ function Adapter:partyLoss()
         end
     end
 
+    -- 交换复用表：旧表变为下一轮 scratch，避免分配新表
+    self._party_next_hp = prevHpMap
+    self._party_next_actions = prevActions
     self.last_party_hp = next_hp
     self.party_actions = next_actions
     self.party_direct_loss = self.core.clamp(directLoss, 0, 1)
-    if #victims > 0 then self.party_victims = victims end
     if count == 0 then return nil end
     if not self.party_logged then
         self.party_logged = true
@@ -774,12 +835,37 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     if self.fast_frame and self.fast_frame_id == fid then
         snap = self.fast_frame.monsters[ptr]
     end
-    if not snap and HAS.monsterSnapshot then
-        local s = MHW_AILearn_GetMonsterSnapshot(ptr)
+    if not snap and fastMonsterSnapshot then
+        local s = fastMonsterSnapshot(ptr)
         if type(s) == "table" then snap = s end
     end
 
-    -- 复用每只怪的视图表（按 ptr 池化），避免每帧创建大量临时表造成 GC 压力
+    local player = self.frame_player or self.player
+    local px = player and player.x or 0
+    local pz = player and player.z or 0
+
+    if snap and snap.fsm_valid == true then
+        -- 直接复用 C++ 每帧复用的怪物快照表（按 ptr 缓存，跨帧稳定），不再逐字段拷贝到视图表
+        local mon = snap
+        mon.mon_id = snapshot and snapshot.mon_id or ""
+        mon.p_loss = 0
+        mon.m_loss = 0
+        mon.player_dead = false
+        mon.is_target = false
+        local dx = (mon.x or 0) - px
+        local dz = (mon.z or 0) - pz
+        mon.distance = math.sqrt(dx * dx + dz * dz)
+        local hpValid = mon.hp_valid == true
+        local last = self.exec_last_mon_hp[ptr]
+        if hpValid and last and mon.hp_max > 0 then
+            local delta = (last - mon.hp) / mon.hp_max
+            if delta > 0 then mon.m_loss = self.core.clamp(delta, 0, 1) end
+        end
+        if hpValid then self.exec_last_mon_hp[ptr] = mon.hp end
+        return mon
+    end
+
+    -- 慢路径（快照不可用）：复用每只怪的视图表，避免每帧创建临时表造成 GC 压力
     local view = self._monview
     if not view then
         view = {}
@@ -796,31 +882,6 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     mon.m_loss = 0
     mon.player_dead = false
     mon.is_target = false
-
-    if snap and snap.fsm_valid == true then
-        local hpValid = snap.hp_valid == true
-        mon.fsm = snap.fsm
-        mon.fsm_valid = true
-        mon.hp = snap.hp or 0
-        mon.hp_max = snap.hp_max or 0
-        mon.hp_valid = hpValid
-        mon.dead = snap.dead == true
-        mon.x = snap.x or 0
-        mon.y = snap.y or 0
-        mon.z = snap.z or 0
-        mon.frame = snap.frame or 0
-        mon.frame_end = snap.frame_end or 0
-        mon.progress = snap.progress or 0
-        mon.distance = self.core.dist2(mon, self.frame_player or self.player)
-
-        local last = self.exec_last_mon_hp[ptr]
-        if hpValid and last and mon.hp_max > 0 then
-            local delta = (last - mon.hp) / mon.hp_max
-            if delta > 0 then mon.m_loss = self.core.clamp(delta, 0, 1) end
-        end
-        if hpValid then self.exec_last_mon_hp[ptr] = mon.hp end
-        return mon
-    end
 
     local fsm, fsmOk = read(ptr + 0x6278, "int")
     if not fsmOk then return nil end
@@ -842,7 +903,9 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
     mon.frame = 0
     mon.frame_end = 0
     mon.progress = 0
-    mon.distance = self.core.dist2(mon, self.frame_player or self.player)
+    local dx = mon.x - px
+    local dz = mon.z - pz
+    mon.distance = math.sqrt(dx * dx + dz * dz)
 
     -- 动作帧进度：monster+0x468 -> frame(+0x10C) / frameEnd(+0x114)
     if needProgress ~= false then
@@ -1028,9 +1091,9 @@ function Adapter:collect()
     end
     self.last_map_id = result.map_id
 
-    if not HAS.allMonster then return result end
+    if not fastAllMonster then return result end
 
-    local list = MHW_AILearn_GetAllMonster()
+    local list = fastAllMonster()
     self.last_collect_stats.list_type = type(list)
     if type(list) ~= "table" then return result end
 
@@ -1148,8 +1211,8 @@ function Adapter:setMonsterFSM(ptr, fsm)
     if type(fsm) ~= "number" or fsm <= 0 then return false end
     if self.config.ForbiddenFSM and self.config.ForbiddenFSM[fsm] then return false end
 
-    if HAS.setMonsterFsm then
-        if MHW_AILearn_SetMonsterFsm(ptr, fsm) == true then return true end
+    if fastSetMonsterFsm then
+        if fastSetMonsterFsm(ptr, fsm) == true then return true end
     end
 
     if not HAS.setAddressData then return false end

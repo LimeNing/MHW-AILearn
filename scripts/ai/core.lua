@@ -5,7 +5,7 @@
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.0.0"
+Core.VERSION = "6.1.1"
 local LogEn = require("ai.log_en")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
 Core.diskEnabled = false
@@ -134,6 +134,7 @@ function Clock:reset()
     self.last_wall = self.base
     self.frame_at_base = self.frame
     self.last_return = self.base
+    self._wall_frame = nil
 end
 
 function Clock:tick()
@@ -141,14 +142,19 @@ function Clock:tick()
 end
 
 function Clock:now()
-    local wall = os.time()
-    if wall > self.last_wall then
-        -- 只接受前进，避免系统时间回拨导致超时逻辑错乱
-        self.last_wall = wall
-        self.base = wall
-        self.frame_at_base = self.frame
+    local frame = self.frame
+    local wallFrame = self._wall_frame
+    -- os.time() 每秒才变化：每 30 帧最多校准一次，避免每帧/每次日志都做 C 调用
+    if wallFrame == nil or (frame - wallFrame) >= 30 then
+        self._wall_frame = frame
+        local wall = os.time()
+        if wall > self.last_wall then
+            self.last_wall = wall
+            self.base = wall
+            self.frame_at_base = frame
+        end
     end
-    local t = self.base + (self.frame - self.frame_at_base) * self.frame_dt
+    local t = self.base + (frame - self.frame_at_base) * self.frame_dt
     if t < self.last_return then t = self.last_return end
     self.last_return = t
     return t
@@ -171,16 +177,31 @@ function Core.logBilingual(level, zh, en)
     end
 end
 
+-- 日志格式化热路径：复用参数缓冲/映射表，避免每条日志分配 2~3 张表与 pcall 开销
+local scratchArgs = {}
+local scratchMapped = {}
 local function formatLocalized(fmt, count, args, english)
-    local mapped = {}
+    if count == 0 then return tostring(fmt) end
+    local mapped = scratchMapped
+    local hasText = false
     for i = 1, count do
         local v = args[i]
         if type(v) == "table" and v.__logtext == true then
-            v = english and v.en or v.zh
+            hasText = true
+            break
         end
-        mapped[i] = v
     end
-    return Core.format(fmt, table.unpack(mapped, 1, count))
+    if hasText then
+        for i = 1, count do
+            local v = args[i]
+            if type(v) == "table" and v.__logtext == true then
+                v = english and v.en or v.zh
+            end
+            mapped[i] = v
+        end
+        return string.format(fmt, table.unpack(mapped, 1, count))
+    end
+    return string.format(fmt, table.unpack(args, 1, count))
 end
 
 local Log = {}
@@ -223,7 +244,8 @@ function Log:emit(level, key, fmt, ...)
     if level > self.level then return end
     if level ~= 1 and not self:allowed(key) then return end
     local count = select("#", ...)
-    local args = {...}
+    local args = scratchArgs
+    for i = 1, count do args[i] = select(i, ...) end
     local bodyZh = formatLocalized(fmt, count, args, false)
     local enFmt = LogEn[fmt]
     local bodyEn = enFmt and formatLocalized(enFmt, count, args, true) or bodyZh

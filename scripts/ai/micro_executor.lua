@@ -27,6 +27,8 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self.burn_states = {}   -- ptr -> DoT 持续窗口（只识别首次出现的第一招）
+    self._burnConfig = nil
     self.stats = {
         intercepts = 0,
         hits = 0,
@@ -41,7 +43,22 @@ end
 
 function Micro:setConfig(config)
     self.config = config
+    self._burnConfig = nil
     -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
+end
+
+-- 灼烧/DoT 阈值缓存（配置重载时清空重建），避免每帧 tonumber/配置表查询
+function Micro:burnConfig()
+    local c = self._burnConfig
+    if c then return c end
+    local cfg = self.config
+    c = {
+        threshold = tonumber(cfg.micro_burn_threshold) or 0.005,
+        dotHold = tonumber(cfg.micro_burn_dot_hold) or 3.0,
+        hold = tonumber(cfg.micro_burn_hold) or 10.0,
+    }
+    self._burnConfig = c
+    return c
 end
 
 function Micro:setEnabled(value)
@@ -58,6 +75,7 @@ function Micro:reset()
     self.states = {}
     self.cooldowns = {}
     self.chains = {}
+    self.burn_states = {}
     self._dir_cache = {}
 end
 
@@ -243,6 +261,11 @@ end
 -- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
 function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
     pool = pool or self:pickPool(flying, context)
+    -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升灼烧标签技能概率）
+    if type(context) == "table" then
+        local bs = self.burn_states and self.burn_states[mon.ptr]
+        context.dot_active = bs ~= nil and bs.dot_active == true
+    end
     local filter = self:bFilter(mon.mon_id)
     local b, entry = pool:pick(mon.mon_id, a_fsm, profile, context, filter)
     if not b then
@@ -302,8 +325,8 @@ function Micro:bridge(mon, player, a_fsm, now)
     state.context = context
     self.stats.bridges = self.stats.bridges + 1
     self.log:info("micro_bridge_" .. tostring(mon.mon_id),
-        "[单招] 连招桥梁 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组",
-        a_fsm, b, LogText.phaseName(phase),
+        "[单招] 连招桥梁 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s，等接续招打完接入其他组",
+        SkillUtil.comboId(mon.mon_id, a_fsm, b), a_fsm, b, LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?")
     return b
 end
@@ -471,16 +494,19 @@ function Micro:repeatOrRelease(state, mon, now)
         self:recordKindHit(mon, state, now)
     end
 
-    local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
-    if maxRepeat < 0 then maxRepeat = 0 end
+    -- 高伤复读概率递减：初始 0.6，每复读一次 -0.2；移除次数上限，概率降到 0 即停止
+    local repeatCount = state.repeat_count or 0
+    local repeatChance = (tonumber(cfg.micro_repeat_chance) or 0.6)
+        - repeatCount * (tonumber(cfg.micro_repeat_chance_step) or 0.2)
+    if repeatChance < 0 then repeatChance = 0 end
     -- 高伤复读必须命中（B 已实际执行且本次伤害达到命中阈值），异常数据不触发
     if not damageError
         and state.seen_b
         and p >= hitThreshold
         and p >= (cfg.micro_repeat_damage or 0.25)
-        and (state.repeat_count or 0) < maxRepeat
+        and repeatChance > 0
         and not state.is_bridge
-        and math.random() < (cfg.micro_repeat_chance or 0.5)
+        and math.random() < repeatChance
         and self:write(mon, state.b) then
         state.busy = true
         state.expected = state.b
@@ -492,11 +518,12 @@ function Micro:repeatOrRelease(state, mon, now)
         state.party_acc = 0
         state.party_distances = nil
         state.seen_b = false
-        state.repeat_count = (state.repeat_count or 0) + 1
+        state.repeat_count = repeatCount + 1
         self.stats.repeats = self.stats.repeats + 1
         self.log:info("micro_repeat_" .. tostring(mon.mon_id),
-            "[单招] %s 高伤复读 %d（%d/%d）", tostring(mon.mon_id), state.b,
-            state.repeat_count, maxRepeat)
+            "[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）",
+            tostring(mon.mon_id), SkillUtil.comboId(mon.mon_id, state.a, state.b),
+            state.b, state.repeat_count, repeatChance)
         return
     end
 
@@ -563,10 +590,71 @@ function Micro:hasBusy()
     return false
 end
 
+-- 灼烧/中毒等持续伤害（DoT）标签：
+--   玩家原本不处于持续掉血状态 -> 首次检测到 DoT 时给当时第一招（A→B）贴灼烧标签（+burn_weight）；
+--   持续掉血期间后续不再增加；退出异常后标签学习冷却 micro_burn_hold（10s）才重新识别，避免数据污染。
+--   dot_active 表示当前仍有持续掉血异常（micro_burn_dot_hold 窗口），供 +0.05 概率加成判定。
+function Micro:trackBurn(mon, player, state, now)
+    local dot = tonumber(player and player.dot_p_loss) or 0
+    local burnStates = self.burn_states
+    if not burnStates then
+        burnStates = {}
+        self.burn_states = burnStates
+    end
+    local bs = burnStates[mon.ptr]
+    if not bs and dot <= 0 then return end
+    local c = self:burnConfig()
+    -- 高频快速路径：无 DoT 且此前没有任何异常状态记录时直接返回
+    if dot < c.threshold then
+        if not bs or (not bs.active and not bs.dot_active) then return end
+        -- 不处于持续掉血状态：短窗口后视为退出异常（概率加成条件）；冷却到期后才允许重新学习标签
+        local idle = now - (bs.last_dot or 0)
+        if bs.dot_active and idle >= c.dotHold then
+            bs.dot_active = false
+        end
+        if bs.active and idle >= c.hold then
+            bs.active = false
+        end
+        return
+    end
+    if not bs then
+        bs = { active = false, dot_active = false, last_dot = 0 }
+        burnStates[mon.ptr] = bs
+    end
+    bs.last_dot = now
+    bs.dot_active = true
+    if bs.active then return end
+    -- 当前第一招：优先代理窗口的 A→B；空闲/观察期用上一招→当前招
+    local a, b
+    if state and state.busy then
+        a, b = state.a, state.b or state.expected
+    elseif state then
+        a, b = state.last_fsm, mon.fsm
+    end
+    if type(a) ~= "number" or type(b) ~= "number" or a == b then
+        return -- 尚未形成 A→B 段，不占用本次识别机会
+    end
+    bs.active = true
+    local flying = self:flyingNow(mon)
+    local context = self:contextOf(mon, player, now)
+    self:applyHealFocus(mon, context)
+    local pool = self:pickPool(flying, context)
+    if pool and pool.noteBurnOnset then
+        pool:noteBurnOnset(mon.mon_id, a, b, context)
+    end
+end
+
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
 
     local state = self.states[mon.ptr]
+    -- 灼烧/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
+    local burnState = self.burn_states and self.burn_states[mon.ptr]
+    if mon.is_target ~= false
+        and ((player and (player.dot_p_loss or 0) > 0)
+            or (burnState and (burnState.active or burnState.dot_active))) then
+        self:trackBurn(mon, player, state, now)
+    end
     if state and state.busy then
         -- 只有当前 fsm 真正运行在期望 B 时才统计伤害/自损，避免 B 前/后或长动画吸收无关伤害
         if mon.fsm == state.expected then
@@ -619,7 +707,17 @@ function Micro:update(mon, player, now, allowNew)
         state = {}
         self.states[mon.ptr] = state
     end
-    self:trackTransition(mon, player, state, now)
+    -- 学习范围滞回门：门关闭时只同步当前动作，不记录过渡/攻击待机权重（代理逻辑不受影响）
+    local learningRange = (not self.isLearningRangeFn) or self.isLearningRangeFn(mon)
+    if learningRange then
+        self:trackTransition(mon, player, state, now)
+    else
+        state.last_fsm = mon.fsm
+        state.a_since = now
+        state.skip_fsm = nil
+        state.a_p_acc = 0
+        state.a_hit = false
+    end
 
     if allowNew == nil then allowNew = self.enabled end
     if not allowNew then return end
@@ -760,8 +858,9 @@ function Micro:update(mon, player, now, allowNew)
     self.chains[mon.ptr] = (self.chains[mon.ptr] or 0) + 1
     self.stats.intercepts = self.stats.intercepts + 1
     self.log:info("micro_do_" .. tostring(mon.mon_id),
-        "[单招] %s 代理当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s | 样本=%s",
-        tostring(mon.mon_id), mon.fsm, b, LogText.phaseName(phase),
+        "[单招] %s 代理当前招=%d → 接续招=%d | 连招段ID=%s 阶段=%s 方向=%s 距离=%s | 样本=%s",
+        tostring(mon.mon_id), mon.fsm, b,
+        SkillUtil.comboId(mon.mon_id, mon.fsm, b), LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?",
         entry and tostring(entry.samples) or "0")
 end
@@ -783,8 +882,8 @@ function Micro:force(mon, player, now)
     state.context = context
     self.stats.intercepts = self.stats.intercepts + 1
     self.log:info("micro_force_" .. tostring(mon.mon_id),
-        "[单招] 强制 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s",
-        mon.fsm, b, LogText.phaseName(phase),
+        "[单招] 强制 连招段ID=%s 当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s",
+        SkillUtil.comboId(mon.mon_id, mon.fsm, b), mon.fsm, b, LogText.phaseName(phase),
         LogText.directionName(context and context.direction), context and context.distance or "?")
     return true
 end

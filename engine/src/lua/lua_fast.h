@@ -245,10 +245,6 @@ static void SetMonsterSnapshotTable(lua_State* L, int idx, const MonsterSnapshot
     lua_setfield(L, idx, "frame_end");
     lua_pushnumber(L, (lua_Number)(s.frameEnd > 0.001f ? Clamp01(s.frame / s.frameEnd) : 0.0f));
     lua_setfield(L, idx, "progress");
-    lua_pushinteger(L, (lua_Integer)s.hpPtr);
-    lua_setfield(L, idx, "hp_ptr");
-    lua_pushinteger(L, (lua_Integer)s.actionPtr);
-    lua_setfield(L, idx, "action_ptr");
 }
 
 static void SetPlayerSnapshotTable(lua_State* L, int idx, const PlayerSnapshot& s) {
