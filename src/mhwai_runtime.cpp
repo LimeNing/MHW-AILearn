@@ -416,7 +416,18 @@ int lua_memory_set_data(lua_State* L) {
 int lua_key_is_pressed(lua_State* L) {
     const int key = static_cast<int>(lua_tointeger(L, -1));
     bool ret = GetKeyState(key) < 0;
-    if (!Keyboard::CheckWindows()) ret = false;
+    if (ret) {
+        // 仅在按键真正按下时才校验前台窗口，并缓存 30ms：
+        // 同一帧内 6 个热键轮询只做一次 GetForegroundWindow/GetWindowThreadProcessId
+        thread_local ULONGLONG lastWindowCheck = 0;
+        thread_local bool windowFocused = false;
+        const ULONGLONG now = GetTickCount64();
+        if (lastWindowCheck == 0 || now - lastWindowCheck >= 30) {
+            lastWindowCheck = now;
+            windowFocused = Keyboard::CheckWindows();
+        }
+        ret = windowFocused;
+    }
     lua_pushboolean(L, ret);
     return 1;
 }

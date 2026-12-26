@@ -5,7 +5,7 @@
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.9"
+Core.VERSION = "6.3.11"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -127,6 +127,7 @@ function Core.newClock(config)
     self.last_wall = self.base
     self.frame_at_base = 0
     self.last_return = self.base
+    self._now = self.base
     return self
 end
 
@@ -136,13 +137,11 @@ function Clock:reset()
     self.frame_at_base = self.frame
     self.last_return = self.base
     self._wall_frame = nil
+    self._now = self.base
 end
 
-function Clock:tick()
-    self.frame = self.frame + 1
-end
-
-function Clock:now()
+-- 每帧只计算一次时间戳：tick 时刷新缓存并返回，帧内所有 now() 直接读缓存
+function Clock:_refreshNow()
     local frame = self.frame
     local wallFrame = self._wall_frame
     -- os.time() 每秒才变化：每 30 帧最多校准一次，避免每帧/每次日志都做 C 调用
@@ -158,7 +157,17 @@ function Clock:now()
     local t = self.base + (frame - self.frame_at_base) * self.frame_dt
     if t < self.last_return then t = self.last_return end
     self.last_return = t
+    self._now = t
     return t
+end
+
+function Clock:tick()
+    self.frame = self.frame + 1
+    return self:_refreshNow()
+end
+
+function Clock:now()
+    return self._now
 end
 
 function Clock:frameCount()

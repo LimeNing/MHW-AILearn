@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-A **monster behavior learning and move-acting** mod (v6.3.9) for *Monster Hunter: World*.
+A **monster behavior learning and move-acting** mod (v6.3.11) for *Monster Hunter: World*.
 
 MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin (DLL) with an embedded Lua runtime. It continuously observes monster behavior and damage data during combat, learns single moves and combos that are effective against the player, and then **acts out monster moves** in later fights so that monsters gradually adapt to the player's playstyle.
 

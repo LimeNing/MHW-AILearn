@@ -205,6 +205,35 @@
 - 观察：Lua 仅修改快照表的非 C++ 写入字段（`mon.mon_id/p_loss/m_loss/player_dead/is_target/distance`、`party_*`、`snap.valid/p_loss/direct_p_loss/dot_p_loss` 与 hp 无效时的 `dead=false`），与增量缓存无冲突；`newTable` 时全量写；`party_active_slots` 与原槽位缓存语义一致（仅在刷新间隔/换队伍时重新扫描）。
 - Git：本地累积 6.3.5~6.3.9 合并提交，删除 GitHub 旧最新版 v6.3.4（bug 版）的 Release 与标签，发布 v6.3.9 为新 Latest。
 
+## v6.3.10（2026-12-26）
+
+### 修复多人队伍读取崩溃（partyLoss 中 slotBase 未声明）
+- 现象：截图日志出现 `ai/adapter:677: attempt to perform arithmetic on a nil value (global 'slotBase')`，随后 `ai/main:795`、`ai/main:860` 等连锁报错，帧更新异常。
+- 根因：v6.3.9 优化 `partyLoss` 时，`local slotBase = base + PARTY_SLOT_OFFSET` 仍留在函数中后部，而槽位刷新循环在前引用 `slotBase`；Lua 中局部变量声明前引用会变成全局变量（nil），`slotBase + i * PARTY_STRIDE` 触发算术错误。
+- 修复：`scripts/ai/adapter.lua` 将 `local slotBase = base + PARTY_SLOT_OFFSET` 移到 `refreshSlots` 判断与槽位刷新循环之前，删除原位置的重复声明，计算逻辑不变。
+- 检测：Lua 语法检查 23 个脚本全部 OK；离线自检 21/21 通过；临时模拟测试（首次刷新槽位、缓存复用、第 30 次刷新槽位三条路径，0.2 掉血与直接伤害计算正确）通过；重新生成内嵌脚本并编译 DLL 成功。
+- 备注：本地三处同步；已随 v6.3.11 一并提交并发布 GitHub Release（v6.3.11）。
+
+## v6.3.11（2026-12-26，尽可能大幅优化）
+
+### 优化点（第 6 轮，聚焦每帧热路径；不改变行为语义）
+- **每帧时间戳只算一次**（`scripts/ai/core.lua`）：`Clock:tick()` 内刷新并缓存 `_now` 并返回；`Clock:now()` 直接返回缓存（原每帧多次调用的重复算术/取模/os.time 判断只保留一份）。
+- **每帧调度配置缓存**（`scripts/ai/main.lua`）：新增 `Main:hotConfig()` 缓存 `traceEvery/partyEvery/microEvery/execEvery/sampleEvery/fixedSampleEvery`，`reloadConfig` 时失效；`tick` 使用 `clock:tick()` 返回值，热键轮询按偶数帧调度，减少每帧 math.max/tonumber 与无效函数调用。
+- **hasBusy O(1)**（`scripts/ai/micro_executor.lua`）：新增 `Micro:setBusy` 统一维护 `_busy_count`（3 处赋值点），`hasBusy()` 不再每帧 pairs 遍历 states；`Micro` 调参缓存 `_tune`（构建/配置重载时生成，热路径直接读字段，去掉每帧 `math.max` 与配置表链式查找）。
+- **`Policy.candidates` 按策略对象+fsm 缓存**（`scripts/ai/policy.lua`）：空闲怪每帧同 fsm 查询不再重建候选表/空表，消除持续小表分配与 GC 压力（空结果路径离线基准 0.088→0.059 us/op）。
+- **`rangeGate` / `inLearningRange` / `playerActionChanged`**：热路径 `tonumber(...)` 改为数字快速判断，减少每帧 Lua→C 调用。
+- **热键前台窗口校验缓存**（`src/mhwai_runtime.cpp`）：`lua_key_is_pressed` 仅在按键实际按下时校验前台窗口并缓存 30ms，同一热键周期内多键轮询只做一次 `GetForegroundWindow/GetWindowThreadProcessId`（原每 2 帧最多 6 次）。
+- **C++ 指针/写入缓存 move-to-front**（`engine/src/lua/lua_fast.h`）：`g_monsterPtrCache`、`g_playerPtrCache`、`g_monsterWritten` 命中后移到 0 号槽，热路径常见 1 只怪时首次比较即命中。
+- **同步清单**（`build/_sync_local.py`）：补充 `scripts/ai/policy.lua`、`scripts/ai/skill_util.lua` 到本地 cd 同步列表。
+
+### 检测与观察（离线基准，lua_check.exe，同一脚本优化前后对比）
+- `clock frame (tick+8*now)`：0.63 → 0.36~0.40 us/op（约 1.6~1.75 倍）。
+- `Policy.candidates (empty)`：0.088 → 0.059 us/op（约 1.5 倍，且不再每帧分配空表）。
+- `Micro:update (idle, 1/3 mons)`、`rangeGate`、`Main:inLearningRange`：与优化前持平（差异在测量误差内）；说明纯 Lua 微调收益有限，主要实证收益为 Clock、candidates 与按键/窗口检查削减。
+- 完整性：Lua 语法检查 23 个脚本全部 OK；离线自检 21/21 通过；DLL 重新生成内嵌脚本并编译成功。
+- 诚实说明：本轮为逐项削减每帧常数开销与临时分配，实际整体帧耗时预期为小幅下降，**不能声称 500 倍**；真实帧耗时仍待在游戏内用计时统计观察后再做下一轮针对性优化。
+- 备注：本地三处同步；已提交并发布 GitHub Release v6.3.11（附件 `MHW-AILearn-v6.3.11.zip`）。
+
 ## 历史优化摘要（6.0–6.3.2，简录）
 
 - 日志热路径：复用参数/映射缓冲，去掉格式化 `pcall`，缓存 `LogText`；怪物名 `MonsterNames.localize` 在文本无 `em%d%d%d` 时直接返回。

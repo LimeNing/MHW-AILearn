@@ -708,14 +708,15 @@ function Adapter:playerActionChanged(ptr, now, snap)
     if type(snap) == "table" and snap.action_valid == true then
         -- C++ 玩家快照已读取 fsm/lmt，直接复用，省去每帧额外的 C 调用
         fsm = snap.fsm
-        lmt = tonumber(snap.lmt) or 0
+        local rawLmt = snap.lmt
+        lmt = type(rawLmt) == "number" and rawLmt or (tonumber(rawLmt) or 0)
     else
         fsm = read(ptr + 0x6278, "int")
         local lmtPtr = readPtr(ptr, 0x468)
         lmt = 0
         if type(lmtPtr) == "number" and lmtPtr > 0 then
             local lmtValue = read(lmtPtr + 0xE9C4, "int")
-            lmt = tonumber(lmtValue) or 0
+            lmt = type(lmtValue) == "number" and lmtValue or (tonumber(lmtValue) or 0)
         end
     end
     if fid ~= nil then self.player_action_frame = fid end
@@ -887,6 +888,7 @@ function Adapter:partyLoss()
         hpPtrs = {}
         self.party_hp_ptrs = hpPtrs
     end
+    local slotBase = base + PARTY_SLOT_OFFSET
     local tick = (self.party_slot_tick or 0) + 1
     self.party_slot_tick = tick
     local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
@@ -930,7 +932,6 @@ function Adapter:partyLoss()
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
     local hold = self.config.micro_hit_react_hold or 1.0
-    local slotBase = base + PARTY_SLOT_OFFSET
     -- 若本帧已通过 readPlayerFrame 取得快照，本地玩家可直接复用快照的 hp/fsm/lmt
     local fid = self.clock and self.clock.frame
     local freshSnap = self.frame_player
@@ -1936,7 +1937,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.9"
+Core.VERSION = "6.3.11"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -2058,6 +2059,7 @@ function Core.newClock(config)
     self.last_wall = self.base
     self.frame_at_base = 0
     self.last_return = self.base
+    self._now = self.base
     return self
 end
 
@@ -2067,13 +2069,11 @@ function Clock:reset()
     self.frame_at_base = self.frame
     self.last_return = self.base
     self._wall_frame = nil
+    self._now = self.base
 end
 
-function Clock:tick()
-    self.frame = self.frame + 1
-end
-
-function Clock:now()
+-- 每帧只计算一次时间戳：tick 时刷新缓存并返回，帧内所有 now() 直接读缓存
+function Clock:_refreshNow()
     local frame = self.frame
     local wallFrame = self._wall_frame
     -- os.time() 每秒才变化：每 30 帧最多校准一次，避免每帧/每次日志都做 C 调用
@@ -2089,7 +2089,17 @@ function Clock:now()
     local t = self.base + (frame - self.frame_at_base) * self.frame_dt
     if t < self.last_return then t = self.last_return end
     self.last_return = t
+    self._now = t
     return t
+end
+
+function Clock:tick()
+    self.frame = self.frame + 1
+    return self:_refreshNow()
+end
+
+function Clock:now()
+    return self._now
 end
 
 function Clock:frameCount()
@@ -4314,10 +4324,19 @@ function Main:inLearningRange(mon, dist)
         self._obsMaxDist = maxD
         self._obsRestoreDist = self.config.max_observe_restore_distance or 2000
     end
-    local d = tonumber(dist)
-    if d == nil then
-        if type(mon) == "table" then d = tonumber(mon.party_distance or mon.distance) end
-        d = d or 0
+    local d
+    if dist == nil then
+        if type(mon) == "table" then
+            local raw = mon.party_distance
+            if raw == nil then raw = mon.distance end
+            d = type(raw) == "number" and raw or (tonumber(raw) or 0)
+        else
+            d = 0
+        end
+    elseif type(dist) == "number" then
+        d = dist
+    else
+        d = tonumber(dist) or 0
     end
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then
         return d <= maxD
@@ -5663,6 +5682,7 @@ function Main:reloadConfig()
     local keep_observe = self.config.micro_observe_combos == true
     local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
+    self._hot = nil
     self._obsMaxDist = nil
     self._obsRestoreDist = nil
     cfg.mode = keep_mode
@@ -5723,12 +5743,28 @@ function Main:reloadConfig()
     self.log:info("reload", "配置已重载（模式保持 %s）", LogText.modeName(self:modeStateKey()))
 end
 
+-- 每帧调度用到的派生配置（配置只在启动/热重载时变化，缓存避免每帧 math.max/tonumber）
+function Main:hotConfig()
+    local h = self._hot
+    if h then return h end
+    local cfg = self.config
+    h = {
+        traceEvery = math.max(1, tonumber(cfg.flying_trace_every_n_frames) or 3),
+        partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 2),
+        microEvery = math.max(1, cfg.micro_every_n_frames or 1),
+        execEvery = math.max(1, cfg.executor_every_n_frames or 1),
+        sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
+        fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
+    }
+    self._hot = h
+    return h
+end
+
 function Main:tick()
     if not self.ready then return end
 
     self.frame = self.frame + 1
-    self.clock:tick()
-    local now = self.clock:now()
+    local now = self.clock:tick()
 
     -- engine 可能比本脚本晚加载；未就绪时每 2 秒重试一次
     if not self.adapter.ready and now - (self.last_adapter_try or 0) > 2 then
@@ -5736,7 +5772,9 @@ function Main:tick()
         pcall(function() self.adapter:init() end)
     end
 
-    self:hotkeys(now)
+    if (self.frame % 2) == 0 then
+        self:hotkeys(now)
+    end
 
     -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
     if self.pendingInsertAt and now >= self.pendingInsertAt then
@@ -5769,11 +5807,11 @@ function Main:tick()
     if self.mode == "off" then return end
 
     local cfg = self.config
+    local hot = self:hotConfig()
 
     -- 飞行高度状态追踪降频运行（仅内存；白名单统计/飞行判定依赖）
-    local traceEvery = math.max(1, tonumber(cfg.flying_trace_every_n_frames) or 3)
     local traceActive = self.learning or self.mode == "fixed" or self.learning_in_fixed
-    if traceActive and self.flying_trace and (self.frame % traceEvery) == 0 then
+    if traceActive and self.flying_trace and (self.frame % hot.traceEvery) == 0 then
         self:traceFlying(now)
     end
     -- 白名单摘要检查/打印降频到每 30 帧（其内部仍按 flying_whitelist_print_interval 秒节流）
@@ -5786,25 +5824,22 @@ function Main:tick()
     if self.mode == "fixed" then
         -- 单招/桥梁路径：按 party_every_n_frames 降频读取全队受击（增量累积，伤害总量不丢）
         if self:isMicroPartyActive() then
-            local partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 2)
-            if (self.frame % partyEvery) == 0 then
+            if (self.frame % hot.partyEvery) == 0 then
                 self:partyTick()
             else
                 -- 标记本帧已处理（本帧增量为 0），避免消费方回退到 direct partyLoss 读帧
                 self.party_tick_frame = self.frame
             end
         end
-        local microEvery = math.max(1, cfg.micro_every_n_frames or 1)
         if self.micro and self.micro.enabled then
-            if (self.frame % microEvery) == 0 then
+            if (self.frame % hot.microEvery) == 0 then
                 self:microFrame(now, true)
             end
         else
-            local execEvery = math.max(1, cfg.executor_every_n_frames or 1)
-            if (self.frame % execEvery) == 0 then
+            if (self.frame % hot.execEvery) == 0 then
                 self:executorFrame(now)
             end
-            if self.micro and self.micro:hasBusy() and (self.frame % microEvery) == 0 then
+            if self.micro and self.micro:hasBusy() and (self.frame % hot.microEvery) == 0 then
                 self:microFrame(now, false)
             end
         end
@@ -5814,9 +5849,9 @@ function Main:tick()
         self.probe:tick(self.last_monsters, now)
     end
 
-    local every = math.max(1, cfg.sample_every_n_frames or 15)
+    local every = hot.sampleEvery
     if self.mode == "fixed" and self.learning_in_fixed then
-        every = math.max(1, cfg.fixed_sample_every_n_frames or 5)
+        every = hot.fixedSampleEvery
     end
     if (self.frame % every) ~= 0 then
         return
@@ -5859,6 +5894,7 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
     self.chains = {}
     self.burn_states = {}   -- ptr -> DoT 持续窗口（只识别首次出现的第一招）
     self._burnConfig = nil
+    self._busy_count = 0
     self.stats = {
         intercepts = 0,
         hits = 0,
@@ -5868,12 +5904,14 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
         skips = 0,
         bridges = 0,
     }
+    self:buildTune()
     return self
 end
 
 function Micro:setConfig(config)
     self.config = config
     self._burnConfig = nil
+    self:buildTune()
     -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
 end
 
@@ -5889,6 +5927,21 @@ function Micro:burnConfig()
     }
     self._burnConfig = c
     return c
+end
+
+-- 每帧空闲路径用到的调参数值缓存（构造/配置重载时构建），热路径直接读 self._tune 字段
+function Micro:buildTune()
+    local cfg = self.config
+    local t = {
+        hitThreshold = cfg.micro_hit_threshold or 0.02,
+        minActionTime = cfg.micro_min_action_time or 0.2,
+        triggerProgress = cfg.micro_trigger_progress or 0.98,
+        triggerRemainingFrames = cfg.micro_trigger_remaining_frames or 2,
+        triggerRemainingRatio = cfg.micro_trigger_remaining_ratio or 0,
+        triggerTime = cfg.micro_trigger_time or 1.5,
+    }
+    self._tune = t
+    return t
 end
 
 function Micro:setEnabled(value)
@@ -5907,6 +5960,7 @@ function Micro:reset()
     self.chains = {}
     self.burn_states = {}
     self._dir_cache = {}
+    self._busy_count = 0
 end
 
 -- 当前是否判定为飞行（由 Main:isFlyingMonster 注入：dy 阈值 + 白名单灰区）
@@ -6188,7 +6242,7 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
         state = {}
         self.states[mon.ptr] = state
     end
-    state.busy = true
+    self:setBusy(state, true)
     state.expected = b_fsm
     state.a = a_fsm
     state.b = b_fsm
@@ -6233,7 +6287,7 @@ end
 
 -- 过渡动作池：跟踪空闲阶段当前 A 的出招；切换下一招时结算
 function Micro:trackTransition(mon, player, state, now)
-    local hitThreshold = self.config.micro_hit_threshold or 0.02
+    local hitThreshold = self._tune.hitThreshold
     if state.last_fsm ~= mon.fsm then
         local prev = state.last_fsm
         if type(prev) == "number" and prev ~= mon.fsm then
@@ -6412,7 +6466,7 @@ function Micro:repeatOrRelease(state, mon, now)
         and not state.is_bridge
         and math.random() < repeatChance
         and self:write(mon, state.b) then
-        state.busy = true
+        self:setBusy(state, true)
         state.expected = state.b
         state.start = now
         state.read_after = now + (cfg.micro_read_delay or 0.8)
@@ -6431,7 +6485,7 @@ function Micro:repeatOrRelease(state, mon, now)
         return
     end
 
-    state.busy = false
+    self:setBusy(state, false)
     state.expected = nil
     -- 释放后让过渡池在下一空闲帧重新开始跟踪当前 A
     state.last_fsm = nil
@@ -6487,11 +6541,20 @@ function Micro:seedPick(mon_id, exclude, flyingOnly)
     return choices[math.random(#choices)]
 end
 
+-- 统一维护 busy 计数，使 hasBusy 从每帧遍历 states 变为 O(1)
+function Micro:setBusy(state, value)
+    if not state then return end
+    local nowBusy = value == true
+    if (state.busy == true) == nowBusy then return end
+    state.busy = nowBusy
+    local c = self._busy_count or 0
+    if nowBusy then c = c + 1 else c = c - 1 end
+    if c < 0 then c = 0 end
+    self._busy_count = c
+end
+
 function Micro:hasBusy()
-    for _, state in pairs(self.states) do
-        if state.busy then return true end
-    end
-    return false
+    return (self._busy_count or 0) > 0
 end
 
 -- 灼烧/中毒等持续伤害（DoT）标签：
@@ -6660,6 +6723,7 @@ function Micro:update(mon, player, now, allowNew)
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
     local cfg = self.config
+    local tune = self._tune
     -- 大招不接管：仅跳过本次接管，学习/记录保持
     if state.big_move then
         self:diagnose(mon, "big_move", now,
@@ -6671,7 +6735,7 @@ function Micro:update(mon, player, now, allowNew)
     if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)
-    if elapsed < (cfg.micro_min_action_time or 0.2) then return end
+    if elapsed < tune.minActionTime then return end
 
     -- 快照/帧数据均为数值；避免每帧 tonumber 的 C 调用
     local progress = mon.progress or 0
@@ -6680,14 +6744,12 @@ function Micro:update(mon, player, now, allowNew)
     if frameEnd > 0.001 then
         -- 有动作帧数据时：必须既接近尾声，又只剩很少的帧，避免长前摇被提前代理
         local remaining = frameEnd - (mon.frame or 0)
-        local window = math.max(
-            cfg.micro_trigger_remaining_frames or 2,
-            frameEnd * (cfg.micro_trigger_remaining_ratio or 0))
-        trigger = progress >= (cfg.micro_trigger_progress or 0.98)
-            and remaining <= window
+        local window = frameEnd * tune.triggerRemainingRatio
+        if tune.triggerRemainingFrames > window then window = tune.triggerRemainingFrames end
+        trigger = progress >= tune.triggerProgress and remaining <= window
     else
         -- 完全读不到动作帧时，才退回时间兜底
-        trigger = elapsed >= (cfg.micro_trigger_time or 1.5)
+        trigger = elapsed >= tune.triggerTime
     end
     if not trigger then return end
 
@@ -8792,21 +8854,32 @@ end
 
 -- 当前 fsm 可以作为哪些 Top 连招的起手
 function Policy.candidates(policy, fsm)
+    if not policy or not policy.starter_map then return {} end
+    -- 候选列表按策略对象 + 起手 fsm 缓存：空闲帧重复查询同一 fsm 时不再重建表/拼接 key，
+    -- 避免每帧为空结果分配表造成 GC 压力（策略重建会生成新对象，缓存随之失效）
+    local cache = policy._cand_cache
+    if not cache then
+        cache = {}
+        policy._cand_cache = cache
+    end
+    local cached = cache[fsm]
+    if cached then return cached end
     local out = {}
-    if not policy or not policy.starter_map then return out end
     local groups = policy.starter_map[fsm]
-    if not groups then return out end
-    for _, g in ipairs(groups) do
-        local combo = policy.combos and policy.combos[g]
-        if combo and #combo >= 2 then
-            out[#out + 1] = {
-                group = g,
-                key = (policy.combo_keys and policy.combo_keys[g]) or table.concat(combo, "_"),
-                score = (policy.combo_scores and policy.combo_scores[g] and policy.combo_scores[g].score) or 0,
-                combo = combo,
-            }
+    if groups then
+        for _, g in ipairs(groups) do
+            local combo = policy.combos and policy.combos[g]
+            if combo and #combo >= 2 then
+                out[#out + 1] = {
+                    group = g,
+                    key = (policy.combo_keys and policy.combo_keys[g]) or table.concat(combo, "_"),
+                    score = (policy.combo_scores and policy.combo_scores[g] and policy.combo_scores[g].score) or 0,
+                    combo = combo,
+                }
+            end
         end
     end
+    cache[fsm] = out
     return out
 end
 
@@ -9659,10 +9732,10 @@ function SkillUtil.rangeGate(gates, ptr, mon_id, dist, maxDist, restoreDist)
         gate = { mon_id = mon_id, active = true }
         gates[ptr] = gate
     end
-    dist = tonumber(dist) or 0
+    local d = type(dist) == "number" and dist or (tonumber(dist) or 0)
     if gate.active then
-        if maxDist and dist > maxDist then gate.active = false end
-    elseif dist < (tonumber(restoreDist) or 2000) then
+        if maxDist and d > maxDist then gate.active = false end
+    elseif d < (type(restoreDist) == "number" and restoreDist or (tonumber(restoreDist) or 2000)) then
         gate.active = true
     end
     return gate.active == true

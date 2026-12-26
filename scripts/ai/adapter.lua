@@ -482,14 +482,15 @@ function Adapter:playerActionChanged(ptr, now, snap)
     if type(snap) == "table" and snap.action_valid == true then
         -- C++ 玩家快照已读取 fsm/lmt，直接复用，省去每帧额外的 C 调用
         fsm = snap.fsm
-        lmt = tonumber(snap.lmt) or 0
+        local rawLmt = snap.lmt
+        lmt = type(rawLmt) == "number" and rawLmt or (tonumber(rawLmt) or 0)
     else
         fsm = read(ptr + 0x6278, "int")
         local lmtPtr = readPtr(ptr, 0x468)
         lmt = 0
         if type(lmtPtr) == "number" and lmtPtr > 0 then
             local lmtValue = read(lmtPtr + 0xE9C4, "int")
-            lmt = tonumber(lmtValue) or 0
+            lmt = type(lmtValue) == "number" and lmtValue or (tonumber(lmtValue) or 0)
         end
     end
     if fid ~= nil then self.player_action_frame = fid end
@@ -661,6 +662,7 @@ function Adapter:partyLoss()
         hpPtrs = {}
         self.party_hp_ptrs = hpPtrs
     end
+    local slotBase = base + PARTY_SLOT_OFFSET
     local tick = (self.party_slot_tick or 0) + 1
     self.party_slot_tick = tick
     local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
@@ -704,7 +706,6 @@ function Adapter:partyLoss()
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
     local hold = self.config.micro_hit_react_hold or 1.0
-    local slotBase = base + PARTY_SLOT_OFFSET
     -- 若本帧已通过 readPlayerFrame 取得快照，本地玩家可直接复用快照的 hp/fsm/lmt
     local fid = self.clock and self.clock.frame
     local freshSnap = self.frame_player

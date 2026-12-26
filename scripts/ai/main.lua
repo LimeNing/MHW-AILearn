@@ -400,10 +400,19 @@ function Main:inLearningRange(mon, dist)
         self._obsMaxDist = maxD
         self._obsRestoreDist = self.config.max_observe_restore_distance or 2000
     end
-    local d = tonumber(dist)
-    if d == nil then
-        if type(mon) == "table" then d = tonumber(mon.party_distance or mon.distance) end
-        d = d or 0
+    local d
+    if dist == nil then
+        if type(mon) == "table" then
+            local raw = mon.party_distance
+            if raw == nil then raw = mon.distance end
+            d = type(raw) == "number" and raw or (tonumber(raw) or 0)
+        else
+            d = 0
+        end
+    elseif type(dist) == "number" then
+        d = dist
+    else
+        d = tonumber(dist) or 0
     end
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then
         return d <= maxD
@@ -1749,6 +1758,7 @@ function Main:reloadConfig()
     local keep_observe = self.config.micro_observe_combos == true
     local keep_auto_proxy = self.auto_proxy_learning
     self.config = cfg
+    self._hot = nil
     self._obsMaxDist = nil
     self._obsRestoreDist = nil
     cfg.mode = keep_mode
@@ -1809,12 +1819,28 @@ function Main:reloadConfig()
     self.log:info("reload", "配置已重载（模式保持 %s）", LogText.modeName(self:modeStateKey()))
 end
 
+-- 每帧调度用到的派生配置（配置只在启动/热重载时变化，缓存避免每帧 math.max/tonumber）
+function Main:hotConfig()
+    local h = self._hot
+    if h then return h end
+    local cfg = self.config
+    h = {
+        traceEvery = math.max(1, tonumber(cfg.flying_trace_every_n_frames) or 3),
+        partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 2),
+        microEvery = math.max(1, cfg.micro_every_n_frames or 1),
+        execEvery = math.max(1, cfg.executor_every_n_frames or 1),
+        sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
+        fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
+    }
+    self._hot = h
+    return h
+end
+
 function Main:tick()
     if not self.ready then return end
 
     self.frame = self.frame + 1
-    self.clock:tick()
-    local now = self.clock:now()
+    local now = self.clock:tick()
 
     -- engine 可能比本脚本晚加载；未就绪时每 2 秒重试一次
     if not self.adapter.ready and now - (self.last_adapter_try or 0) > 2 then
@@ -1822,7 +1848,9 @@ function Main:tick()
         pcall(function() self.adapter:init() end)
     end
 
-    self:hotkeys(now)
+    if (self.frame % 2) == 0 then
+        self:hotkeys(now)
+    end
 
     -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
     if self.pendingInsertAt and now >= self.pendingInsertAt then
@@ -1855,11 +1883,11 @@ function Main:tick()
     if self.mode == "off" then return end
 
     local cfg = self.config
+    local hot = self:hotConfig()
 
     -- 飞行高度状态追踪降频运行（仅内存；白名单统计/飞行判定依赖）
-    local traceEvery = math.max(1, tonumber(cfg.flying_trace_every_n_frames) or 3)
     local traceActive = self.learning or self.mode == "fixed" or self.learning_in_fixed
-    if traceActive and self.flying_trace and (self.frame % traceEvery) == 0 then
+    if traceActive and self.flying_trace and (self.frame % hot.traceEvery) == 0 then
         self:traceFlying(now)
     end
     -- 白名单摘要检查/打印降频到每 30 帧（其内部仍按 flying_whitelist_print_interval 秒节流）
@@ -1872,25 +1900,22 @@ function Main:tick()
     if self.mode == "fixed" then
         -- 单招/桥梁路径：按 party_every_n_frames 降频读取全队受击（增量累积，伤害总量不丢）
         if self:isMicroPartyActive() then
-            local partyEvery = math.max(1, tonumber(cfg.party_every_n_frames) or 2)
-            if (self.frame % partyEvery) == 0 then
+            if (self.frame % hot.partyEvery) == 0 then
                 self:partyTick()
             else
                 -- 标记本帧已处理（本帧增量为 0），避免消费方回退到 direct partyLoss 读帧
                 self.party_tick_frame = self.frame
             end
         end
-        local microEvery = math.max(1, cfg.micro_every_n_frames or 1)
         if self.micro and self.micro.enabled then
-            if (self.frame % microEvery) == 0 then
+            if (self.frame % hot.microEvery) == 0 then
                 self:microFrame(now, true)
             end
         else
-            local execEvery = math.max(1, cfg.executor_every_n_frames or 1)
-            if (self.frame % execEvery) == 0 then
+            if (self.frame % hot.execEvery) == 0 then
                 self:executorFrame(now)
             end
-            if self.micro and self.micro:hasBusy() and (self.frame % microEvery) == 0 then
+            if self.micro and self.micro:hasBusy() and (self.frame % hot.microEvery) == 0 then
                 self:microFrame(now, false)
             end
         end
@@ -1900,9 +1925,9 @@ function Main:tick()
         self.probe:tick(self.last_monsters, now)
     end
 
-    local every = math.max(1, cfg.sample_every_n_frames or 15)
+    local every = hot.sampleEvery
     if self.mode == "fixed" and self.learning_in_fixed then
-        every = math.max(1, cfg.fixed_sample_every_n_frames or 5)
+        every = hot.fixedSampleEvery
     end
     if (self.frame % every) ~= 0 then
         return

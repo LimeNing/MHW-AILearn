@@ -29,6 +29,7 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
     self.chains = {}
     self.burn_states = {}   -- ptr -> DoT 持续窗口（只识别首次出现的第一招）
     self._burnConfig = nil
+    self._busy_count = 0
     self.stats = {
         intercepts = 0,
         hits = 0,
@@ -38,12 +39,14 @@ function Micro.new(core, config, log, adapter, pool, seedFn)
         skips = 0,
         bridges = 0,
     }
+    self:buildTune()
     return self
 end
 
 function Micro:setConfig(config)
     self.config = config
     self._burnConfig = nil
+    self:buildTune()
     -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
 end
 
@@ -59,6 +62,21 @@ function Micro:burnConfig()
     }
     self._burnConfig = c
     return c
+end
+
+-- 每帧空闲路径用到的调参数值缓存（构造/配置重载时构建），热路径直接读 self._tune 字段
+function Micro:buildTune()
+    local cfg = self.config
+    local t = {
+        hitThreshold = cfg.micro_hit_threshold or 0.02,
+        minActionTime = cfg.micro_min_action_time or 0.2,
+        triggerProgress = cfg.micro_trigger_progress or 0.98,
+        triggerRemainingFrames = cfg.micro_trigger_remaining_frames or 2,
+        triggerRemainingRatio = cfg.micro_trigger_remaining_ratio or 0,
+        triggerTime = cfg.micro_trigger_time or 1.5,
+    }
+    self._tune = t
+    return t
 end
 
 function Micro:setEnabled(value)
@@ -77,6 +95,7 @@ function Micro:reset()
     self.chains = {}
     self.burn_states = {}
     self._dir_cache = {}
+    self._busy_count = 0
 end
 
 -- 当前是否判定为飞行（由 Main:isFlyingMonster 注入：dy 阈值 + 白名单灰区）
@@ -358,7 +377,7 @@ function Micro:startWindow(mon, player, now, a_fsm, b_fsm, is_bridge, flying)
         state = {}
         self.states[mon.ptr] = state
     end
-    state.busy = true
+    self:setBusy(state, true)
     state.expected = b_fsm
     state.a = a_fsm
     state.b = b_fsm
@@ -403,7 +422,7 @@ end
 
 -- 过渡动作池：跟踪空闲阶段当前 A 的出招；切换下一招时结算
 function Micro:trackTransition(mon, player, state, now)
-    local hitThreshold = self.config.micro_hit_threshold or 0.02
+    local hitThreshold = self._tune.hitThreshold
     if state.last_fsm ~= mon.fsm then
         local prev = state.last_fsm
         if type(prev) == "number" and prev ~= mon.fsm then
@@ -582,7 +601,7 @@ function Micro:repeatOrRelease(state, mon, now)
         and not state.is_bridge
         and math.random() < repeatChance
         and self:write(mon, state.b) then
-        state.busy = true
+        self:setBusy(state, true)
         state.expected = state.b
         state.start = now
         state.read_after = now + (cfg.micro_read_delay or 0.8)
@@ -601,7 +620,7 @@ function Micro:repeatOrRelease(state, mon, now)
         return
     end
 
-    state.busy = false
+    self:setBusy(state, false)
     state.expected = nil
     -- 释放后让过渡池在下一空闲帧重新开始跟踪当前 A
     state.last_fsm = nil
@@ -657,11 +676,20 @@ function Micro:seedPick(mon_id, exclude, flyingOnly)
     return choices[math.random(#choices)]
 end
 
+-- 统一维护 busy 计数，使 hasBusy 从每帧遍历 states 变为 O(1)
+function Micro:setBusy(state, value)
+    if not state then return end
+    local nowBusy = value == true
+    if (state.busy == true) == nowBusy then return end
+    state.busy = nowBusy
+    local c = self._busy_count or 0
+    if nowBusy then c = c + 1 else c = c - 1 end
+    if c < 0 then c = 0 end
+    self._busy_count = c
+end
+
 function Micro:hasBusy()
-    for _, state in pairs(self.states) do
-        if state.busy then return true end
-    end
-    return false
+    return (self._busy_count or 0) > 0
 end
 
 -- 灼烧/中毒等持续伤害（DoT）标签：
@@ -830,6 +858,7 @@ function Micro:update(mon, player, now, allowNew)
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
     local cfg = self.config
+    local tune = self._tune
     -- 大招不接管：仅跳过本次接管，学习/记录保持
     if state.big_move then
         self:diagnose(mon, "big_move", now,
@@ -841,7 +870,7 @@ function Micro:update(mon, player, now, allowNew)
     if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)
-    if elapsed < (cfg.micro_min_action_time or 0.2) then return end
+    if elapsed < tune.minActionTime then return end
 
     -- 快照/帧数据均为数值；避免每帧 tonumber 的 C 调用
     local progress = mon.progress or 0
@@ -850,14 +879,12 @@ function Micro:update(mon, player, now, allowNew)
     if frameEnd > 0.001 then
         -- 有动作帧数据时：必须既接近尾声，又只剩很少的帧，避免长前摇被提前代理
         local remaining = frameEnd - (mon.frame or 0)
-        local window = math.max(
-            cfg.micro_trigger_remaining_frames or 2,
-            frameEnd * (cfg.micro_trigger_remaining_ratio or 0))
-        trigger = progress >= (cfg.micro_trigger_progress or 0.98)
-            and remaining <= window
+        local window = frameEnd * tune.triggerRemainingRatio
+        if tune.triggerRemainingFrames > window then window = tune.triggerRemainingFrames end
+        trigger = progress >= tune.triggerProgress and remaining <= window
     else
         -- 完全读不到动作帧时，才退回时间兜底
-        trigger = elapsed >= (cfg.micro_trigger_time or 1.5)
+        trigger = elapsed >= tune.triggerTime
     end
     if not trigger then return end
 

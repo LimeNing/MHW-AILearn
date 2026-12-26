@@ -155,21 +155,32 @@ end
 
 -- 当前 fsm 可以作为哪些 Top 连招的起手
 function Policy.candidates(policy, fsm)
+    if not policy or not policy.starter_map then return {} end
+    -- 候选列表按策略对象 + 起手 fsm 缓存：空闲帧重复查询同一 fsm 时不再重建表/拼接 key，
+    -- 避免每帧为空结果分配表造成 GC 压力（策略重建会生成新对象，缓存随之失效）
+    local cache = policy._cand_cache
+    if not cache then
+        cache = {}
+        policy._cand_cache = cache
+    end
+    local cached = cache[fsm]
+    if cached then return cached end
     local out = {}
-    if not policy or not policy.starter_map then return out end
     local groups = policy.starter_map[fsm]
-    if not groups then return out end
-    for _, g in ipairs(groups) do
-        local combo = policy.combos and policy.combos[g]
-        if combo and #combo >= 2 then
-            out[#out + 1] = {
-                group = g,
-                key = (policy.combo_keys and policy.combo_keys[g]) or table.concat(combo, "_"),
-                score = (policy.combo_scores and policy.combo_scores[g] and policy.combo_scores[g].score) or 0,
-                combo = combo,
-            }
+    if groups then
+        for _, g in ipairs(groups) do
+            local combo = policy.combos and policy.combos[g]
+            if combo and #combo >= 2 then
+                out[#out + 1] = {
+                    group = g,
+                    key = (policy.combo_keys and policy.combo_keys[g]) or table.concat(combo, "_"),
+                    score = (policy.combo_scores and policy.combo_scores[g] and policy.combo_scores[g].score) or 0,
+                    combo = combo,
+                }
+            end
         end
     end
+    cache[fsm] = out
     return out
 end
 

@@ -155,6 +155,13 @@ static bool ReadMonsterSnapshot(uintptr_t ptr, MonsterSnapshot& out, ULONGLONG n
             break;
         }
     }
+    // 命中后移到 0 号槽（move-to-front）：热路径常见 1 只怪，后续每帧首次比较即可命中
+    if (slot > 0) {
+        const MonsterPtrCacheEntry hit = cache[slot];
+        cache[slot] = cache[0];
+        cache[0] = hit;
+        slot = 0;
+    }
     const bool cacheOk = slot >= 0 && cache[slot].fsm == fsm
         && (now - cache[slot].stamp) < 1000;
 
@@ -249,6 +256,12 @@ static bool ReadPlayerSnapshot(uintptr_t ptr, PlayerSnapshot& out, ULONGLONG now
             slot = i;
             break;
         }
+    }
+    if (slot > 0) {
+        const PlayerPtrCacheEntry hit = cache[slot];
+        cache[slot] = cache[0];
+        cache[0] = hit;
+        slot = 0;
     }
     uintptr_t hpPtr = (slot >= 0 && (now - cache[slot].stamp) < 5000)
         ? cache[slot].hpPtr : 0;
@@ -389,6 +402,12 @@ static void SetMonsterSnapshotTableIncremental(lua_State* L, int idx, const Mons
                 break;
             }
         }
+    }
+    if (slot > 0) {
+        const MonsterSnapshotWritten hit = cache[slot];
+        cache[slot] = cache[0];
+        cache[0] = hit;
+        slot = 0;
     }
     if (newTable || slot < 0) {
         lua_pushinteger(L, (lua_Integer)s.ptr);

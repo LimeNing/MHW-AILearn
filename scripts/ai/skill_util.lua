@@ -75,10 +75,10 @@ function SkillUtil.rangeGate(gates, ptr, mon_id, dist, maxDist, restoreDist)
         gate = { mon_id = mon_id, active = true }
         gates[ptr] = gate
     end
-    dist = tonumber(dist) or 0
+    local d = type(dist) == "number" and dist or (tonumber(dist) or 0)
     if gate.active then
-        if maxDist and dist > maxDist then gate.active = false end
-    elseif dist < (tonumber(restoreDist) or 2000) then
+        if maxDist and d > maxDist then gate.active = false end
+    elseif d < (type(restoreDist) == "number" and restoreDist or (tonumber(restoreDist) or 2000)) then
         gate.active = true
     end
     return gate.active == true
