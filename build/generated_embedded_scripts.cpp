@@ -1700,7 +1700,7 @@ Config.micro_a_front_cap = 50         -- 前方权重上限（0-50）
 Config.micro_a_back_cap = 51          -- 后方权重上限（0-51）
 Config.micro_a_dir_weight_bonus = 0.05 -- 方向权重对代理概率的模糊加权强度（±0.05；只叠权判断前/后向，不做门阈值）
 Config.micro_a_aoe_distance = 1000    -- 范围技能额外出招权重生效距离上限（0-1000）
-Config.micro_a_aoe_weight_bonus = 0.15 -- 玩家不在前/后方位且近距离时，范围技能出招概率加成
+Config.micro_a_aoe_weight_bonus = 0.05 -- 范围技能（前后方向权重都封顶）：玩家在左右/未知方位且近距离时额外 +0.05；前后方位按正常方向权重出招
 Config.micro_learn_window = 2.6      -- 写入 B 后的学习窗口/超时结算（秒；须大于 micro_read_delay，给延迟读取留余量）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
 Config.micro_repeat_chance_initial = 0.52  -- 所有血量阶段高伤复读初始概率（阶段只影响递减值）
@@ -1759,7 +1759,7 @@ Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT �
 Config.micro_burn_min_duration = 5.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
 Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
 Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
-Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：异常标签技能最终出招概率绝对 +0.05（不影响评分权重）
+Config.micro_burn_prob_bonus = 0.03   -- 玩家无持续掉血异常状态时：异常标签技能最终出招概率绝对 +0.03（不影响评分权重）
 Config.micro_kind_good_step = 2       -- 命中但无直接伤害：善良竞速权重 +2
 Config.micro_kind_evil_step = 1       -- 造成直接伤害：恶意竞速权重 +1
 Config.micro_kind_good_cap = 51       -- 善良竞速权重封顶（先到者标记为善良招式）
@@ -2035,7 +2035,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.6.3"
+Core.VERSION = "6.6.4"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -6658,7 +6658,7 @@ end
 
 -- A 门控统一检查：攻击/待机门 + 方向门，两组各自独立解除：
 --   攻击/待机权重都封顶（攻51+待50）→ 只取消攻击/待机门；
---   方向权重都封顶（前50+后51）→ 只取消方向门，并返回 dirReleased=true 供调用方取消方向模糊边界。
+--   方向权重都封顶（前50+后51）→ 取消方向门并返回 dirReleased=true 供范围技能判断（前后仍按正常方向权重出招，左右/未知近距离额外 +0.05）。
 -- 返回 ok, failGate, dirReleased（failGate 为 "attack" 或 "direction"）
 function Micro:checkAGates(pool, mon_id, a_fsm, direction)
     if not pool or type(a_fsm) ~= "number" then return true, nil, false end
@@ -6681,7 +6681,7 @@ function Micro:checkAGates(pool, mon_id, a_fsm, direction)
 end
 
 -- 范围技能（方向权重前/后都封顶）额外出招权重：
--- 玩家不在前/后方位（左右或未知方向）且距离 <= micro_a_aoe_distance 时生效，补足左右方位代理空缺。
+-- 仅玩家不在前/后方位（左右或未知方向）且距离 <= micro_a_aoe_distance 时 +micro_a_aoe_weight_bonus（0.05）；前后方位按正常方向权重出招，不额外加成。
 function Micro:rangeSkillBonus(mon, context, dirReleased)
     if not dirReleased then return 0 end
     local direction = context and context.direction
@@ -7339,16 +7339,12 @@ function Micro:update(mon, player, now, allowNew)
     end
 
     local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
-    -- 方向权重模糊出招：当前玩家方向对应的方向权重越高越倾向代理，反向权重越高越抑制
-    -- 方向权重前/后都封顶后取消方向模糊边界（dirReleased）
-    local dirBias = 0
-    if not dirReleased then
-        dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
-    end
+    -- 方向模糊加权：前后方位始终按正常方向权重出招（范围技能标签也不取消方向偏差）
+    local dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
     if dirBias ~= 0 then
-        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.15), 0, 1)
+        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.05), 0, 1)
     end
-    -- 范围技能：玩家在左右/未知方位且近距离时额外增加出招权重（前后方向正常可代理，不额外加成）
+    -- 范围技能（前后方向权重都封顶）：玩家在左右/未知方位且近距离时额外 +0.05；前后方位按正常方向权重出招
     local aoeBonus = self:rangeSkillBonus(mon, context, dirReleased)
     if aoeBonus > 0 then
         chance = self.core.clamp(chance + aoeBonus, 0, 1)
@@ -7971,8 +7967,8 @@ local function pickWeighted(cfg, list, profile, context, opts)
         weights[i] = exploration * invN + (1 - exploration) * p
     end
 
-    -- 异常标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
-    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（从其他候选按比例扣除）
+    -- 异常标签技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
+    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（默认 0.03，从其他候选按比例扣除）
     local taggedCount, taggedSum = 0, 0
     for i = 1, n do
         if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
@@ -7980,7 +7976,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
             taggedSum = taggedSum + weights[i]
         end
     end
-    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.05
+    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.03
     local dotActive = context and context.dot_active == true
     if taggedCount > 0 and taggedCount < n and probBonus > 0 and not dotActive then
         local otherSum = 1 - taggedSum

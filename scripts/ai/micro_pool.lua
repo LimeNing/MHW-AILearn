@@ -535,8 +535,8 @@ local function pickWeighted(cfg, list, profile, context, opts)
         weights[i] = exploration * invN + (1 - exploration) * p
     end
 
-    -- 异常标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
-    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（从其他候选按比例扣除）
+    -- 异常标签技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
+    -- 在最终出招概率上绝对 +micro_burn_prob_bonus（默认 0.03，从其他候选按比例扣除）
     local taggedCount, taggedSum = 0, 0
     for i = 1, n do
         if (tonumber(list[i].entry.burn_weight) or 0) > 0 then
@@ -544,7 +544,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
             taggedSum = taggedSum + weights[i]
         end
     end
-    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.05
+    local probBonus = tonumber(cfg.micro_burn_prob_bonus) or 0.03
     local dotActive = context and context.dot_active == true
     if taggedCount > 0 and taggedCount < n and probBonus > 0 and not dotActive then
         local otherSum = 1 - taggedSum

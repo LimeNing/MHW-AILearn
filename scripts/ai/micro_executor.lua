@@ -409,7 +409,7 @@ end
 
 -- A 门控统一检查：攻击/待机门 + 方向门，两组各自独立解除：
 --   攻击/待机权重都封顶（攻51+待50）→ 只取消攻击/待机门；
---   方向权重都封顶（前50+后51）→ 只取消方向门，并返回 dirReleased=true 供调用方取消方向模糊边界。
+--   方向权重都封顶（前50+后51）→ 取消方向门并返回 dirReleased=true 供范围技能判断（前后仍按正常方向权重出招，左右/未知近距离额外 +0.05）。
 -- 返回 ok, failGate, dirReleased（failGate 为 "attack" 或 "direction"）
 function Micro:checkAGates(pool, mon_id, a_fsm, direction)
     if not pool or type(a_fsm) ~= "number" then return true, nil, false end
@@ -432,7 +432,7 @@ function Micro:checkAGates(pool, mon_id, a_fsm, direction)
 end
 
 -- 范围技能（方向权重前/后都封顶）额外出招权重：
--- 玩家不在前/后方位（左右或未知方向）且距离 <= micro_a_aoe_distance 时生效，补足左右方位代理空缺。
+-- 仅玩家不在前/后方位（左右或未知方向）且距离 <= micro_a_aoe_distance 时 +micro_a_aoe_weight_bonus（0.05）；前后方位按正常方向权重出招，不额外加成。
 function Micro:rangeSkillBonus(mon, context, dirReleased)
     if not dirReleased then return 0 end
     local direction = context and context.direction
@@ -1090,16 +1090,12 @@ function Micro:update(mon, player, now, allowNew)
     end
 
     local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
-    -- 方向权重模糊出招：当前玩家方向对应的方向权重越高越倾向代理，反向权重越高越抑制
-    -- 方向权重前/后都封顶后取消方向模糊边界（dirReleased）
-    local dirBias = 0
-    if not dirReleased then
-        dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
-    end
+    -- 方向模糊加权：前后方位始终按正常方向权重出招（范围技能标签也不取消方向偏差）
+    local dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
     if dirBias ~= 0 then
-        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.15), 0, 1)
+        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.05), 0, 1)
     end
-    -- 范围技能：玩家在左右/未知方位且近距离时额外增加出招权重（前后方向正常可代理，不额外加成）
+    -- 范围技能（前后方向权重都封顶）：玩家在左右/未知方位且近距离时额外 +0.05；前后方位按正常方向权重出招
     local aoeBonus = self:rangeSkillBonus(mon, context, dirReleased)
     if aoeBonus > 0 then
         chance = self.core.clamp(chance + aoeBonus, 0, 1)
