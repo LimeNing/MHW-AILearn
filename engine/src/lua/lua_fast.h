@@ -60,6 +60,44 @@ struct PlayerPtrCacheEntry {
     ULONGLONG stamp = 0;
 };
 
+// 帧快照增量写入缓存：快照表复用，字段值未变化时跳过 lua_setfield，减少每帧 Lua C API 调用
+struct MonsterSnapshotWritten {
+    uintptr_t ptr = 0;
+    int fsm = 0;
+    float hp = 0.0f;
+    float hpMax = 0.0f;
+    bool hpValid = false;
+    bool dead = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float frame = 0.0f;
+    float frameEnd = 0.0f;
+    float progress = 0.0f;
+    bool valid = false;
+    ULONGLONG stamp = 0;
+};
+
+struct PlayerSnapshotWritten {
+    uintptr_t ptr = 0;
+    uintptr_t hpPtr = 0;
+    int fsm = 0;
+    int lmt = 0;
+    float hp = 0.0f;
+    float hpMax = 0.0f;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    bool hpValid = false;
+    bool dead = false;
+    bool actionValid = false;
+    bool valid = false;
+};
+
+static constexpr int kMonsterWrittenSlots = 16;
+static thread_local MonsterSnapshotWritten g_monsterWritten[kMonsterWrittenSlots];
+static thread_local PlayerSnapshotWritten g_playerWritten;
+
 // 固定游戏版本下的指针缓存：fsm 变化或超过 1 秒才重新解析指针。
 // 热路径通常只有 1~3 只怪/1 个玩家：用固定大小槽位数组替代 unordered_map，
 // 避免每帧哈希查找、节点分配与过期清理。
@@ -289,8 +327,6 @@ static void SetMonsterSnapshotTable(lua_State* L, int idx, const MonsterSnapshot
     lua_setfield(L, idx, "ptr");
     lua_pushinteger(L, s.fsm);
     lua_setfield(L, idx, "fsm");
-    lua_pushboolean(L, true);
-    lua_setfield(L, idx, "fsm_valid");
     lua_pushnumber(L, (lua_Number)s.hp);
     lua_setfield(L, idx, "hp");
     lua_pushnumber(L, (lua_Number)s.hpMax);
@@ -338,6 +374,98 @@ static void SetPlayerSnapshotTable(lua_State* L, int idx, const PlayerSnapshot& 
     lua_setfield(L, idx, "lmt");
     lua_pushboolean(L, s.actionValid);
     lua_setfield(L, idx, "action_valid");
+}
+
+// 复用快照表的增量写入：仅写变化字段；newTable=true 时全量写入并刷新缓存
+static void SetMonsterSnapshotTableIncremental(lua_State* L, int idx, const MonsterSnapshot& s, bool newTable, ULONGLONG now) {
+    const float progress = s.frameEnd > 0.001f ? Clamp01(s.frame / s.frameEnd) : 0.0f;
+    const bool dead = s.hpValid && s.hp <= 0.01f;
+    auto& cache = g_monsterWritten;
+    int slot = -1;
+    if (!newTable) {
+        for (int i = 0; i < kMonsterWrittenSlots; ++i) {
+            if (cache[i].valid && cache[i].ptr == s.ptr) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (newTable || slot < 0) {
+        lua_pushinteger(L, (lua_Integer)s.ptr);
+        lua_setfield(L, idx, "ptr");
+        lua_pushinteger(L, s.fsm);
+        lua_setfield(L, idx, "fsm");
+        lua_pushnumber(L, (lua_Number)s.hp);
+        lua_setfield(L, idx, "hp");
+        lua_pushnumber(L, (lua_Number)s.hpMax);
+        lua_setfield(L, idx, "hp_max");
+        lua_pushboolean(L, s.hpValid);
+        lua_setfield(L, idx, "hp_valid");
+        lua_pushboolean(L, dead);
+        lua_setfield(L, idx, "dead");
+        lua_pushnumber(L, (lua_Number)s.x);
+        lua_setfield(L, idx, "x");
+        lua_pushnumber(L, (lua_Number)s.y);
+        lua_setfield(L, idx, "y");
+        lua_pushnumber(L, (lua_Number)s.z);
+        lua_setfield(L, idx, "z");
+        lua_pushnumber(L, (lua_Number)s.frame);
+        lua_setfield(L, idx, "frame");
+        lua_pushnumber(L, (lua_Number)s.frameEnd);
+        lua_setfield(L, idx, "frame_end");
+        lua_pushnumber(L, (lua_Number)progress);
+        lua_setfield(L, idx, "progress");
+        // 记录本次全量写入值
+        if (slot < 0) {
+            slot = 0;
+            ULONGLONG oldest = ~0ULL;
+            for (int i = 0; i < kMonsterWrittenSlots; ++i) {
+                if (!cache[i].valid) { slot = i; break; }
+                if (cache[i].stamp < oldest) { oldest = cache[i].stamp; slot = i; }
+            }
+        }
+        cache[slot] = MonsterSnapshotWritten{
+            s.ptr, s.fsm, s.hp, s.hpMax, s.hpValid, dead,
+            s.x, s.y, s.z, s.frame, s.frameEnd, progress, true, now
+        };
+        return;
+    }
+    auto& c = cache[slot];
+    if (s.fsm != c.fsm) { lua_pushinteger(L, s.fsm); lua_setfield(L, idx, "fsm"); c.fsm = s.fsm; }
+    if (s.hp != c.hp) { lua_pushnumber(L, (lua_Number)s.hp); lua_setfield(L, idx, "hp"); c.hp = s.hp; }
+    if (s.hpMax != c.hpMax) { lua_pushnumber(L, (lua_Number)s.hpMax); lua_setfield(L, idx, "hp_max"); c.hpMax = s.hpMax; }
+    if (s.hpValid != c.hpValid) { lua_pushboolean(L, s.hpValid); lua_setfield(L, idx, "hp_valid"); c.hpValid = s.hpValid; }
+    if (dead != c.dead) { lua_pushboolean(L, dead); lua_setfield(L, idx, "dead"); c.dead = dead; }
+    if (s.x != c.x) { lua_pushnumber(L, (lua_Number)s.x); lua_setfield(L, idx, "x"); c.x = s.x; }
+    if (s.y != c.y) { lua_pushnumber(L, (lua_Number)s.y); lua_setfield(L, idx, "y"); c.y = s.y; }
+    if (s.z != c.z) { lua_pushnumber(L, (lua_Number)s.z); lua_setfield(L, idx, "z"); c.z = s.z; }
+    if (s.frame != c.frame) { lua_pushnumber(L, (lua_Number)s.frame); lua_setfield(L, idx, "frame"); c.frame = s.frame; }
+    if (s.frameEnd != c.frameEnd) { lua_pushnumber(L, (lua_Number)s.frameEnd); lua_setfield(L, idx, "frame_end"); c.frameEnd = s.frameEnd; }
+    if (progress != c.progress) { lua_pushnumber(L, (lua_Number)progress); lua_setfield(L, idx, "progress"); c.progress = progress; }
+    c.stamp = now;
+}
+
+static void SetPlayerSnapshotTableIncremental(lua_State* L, int idx, const PlayerSnapshot& s) {
+    auto& c = g_playerWritten;
+    const bool force = !c.valid || c.ptr != s.ptr;
+    const bool dead = s.hpValid && s.hp <= 0.01f;
+    if (force) {
+        lua_pushinteger(L, (lua_Integer)s.ptr);
+        lua_setfield(L, idx, "ptr");
+        c.ptr = s.ptr;
+    }
+    if (force || s.hp != c.hp) { lua_pushnumber(L, (lua_Number)s.hp); lua_setfield(L, idx, "hp"); c.hp = s.hp; }
+    if (force || s.hpMax != c.hpMax) { lua_pushnumber(L, (lua_Number)s.hpMax); lua_setfield(L, idx, "hp_max"); c.hpMax = s.hpMax; }
+    if (force || s.hpValid != c.hpValid) { lua_pushboolean(L, s.hpValid); lua_setfield(L, idx, "hp_valid"); c.hpValid = s.hpValid; }
+    if (force || dead != c.dead) { lua_pushboolean(L, dead); lua_setfield(L, idx, "dead"); c.dead = dead; }
+    if (force || s.x != c.x) { lua_pushnumber(L, (lua_Number)s.x); lua_setfield(L, idx, "x"); c.x = s.x; }
+    if (force || s.y != c.y) { lua_pushnumber(L, (lua_Number)s.y); lua_setfield(L, idx, "y"); c.y = s.y; }
+    if (force || s.z != c.z) { lua_pushnumber(L, (lua_Number)s.z); lua_setfield(L, idx, "z"); c.z = s.z; }
+    if (force || s.hpPtr != c.hpPtr) { lua_pushinteger(L, (lua_Integer)s.hpPtr); lua_setfield(L, idx, "hp_ptr"); c.hpPtr = s.hpPtr; }
+    if (force || s.fsm != c.fsm) { lua_pushinteger(L, s.fsm); lua_setfield(L, idx, "fsm"); c.fsm = s.fsm; }
+    if (force || s.lmt != c.lmt) { lua_pushinteger(L, s.lmt); lua_setfield(L, idx, "lmt"); c.lmt = s.lmt; }
+    if (force || s.actionValid != c.actionValid) { lua_pushboolean(L, s.actionValid); lua_setfield(L, idx, "action_valid"); c.actionValid = s.actionValid; }
+    c.valid = true;
 }
 
 static int PushRegistryTable(lua_State* L, const char* key) {
@@ -488,7 +616,7 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
     const ULONGLONG now = GetTickCount64();
     LuaFast::PlayerSnapshot playerSnap;
     if (playerPtr != 0 && LuaFast::ReadPlayerSnapshot(playerPtr, playerSnap, now)) {
-        LuaFast::SetPlayerSnapshotTable(pL, playerIdx, playerSnap);
+        LuaFast::SetPlayerSnapshotTableIncremental(pL, playerIdx, playerSnap);
         lua_pushvalue(pL, playerIdx);
     } else {
         lua_pushnil(pL);
@@ -510,14 +638,16 @@ static int System_Fast_GetFrameSnapshot(lua_State* pL) {
 
             lua_pushinteger(pL, (lua_Integer)ptr);
             lua_rawget(pL, monTablesIdx);
+            bool newTable = false;
             if (!lua_istable(pL, -1)) {
                 lua_pop(pL, 1);
                 lua_newtable(pL);
+                newTable = true;
                 lua_pushinteger(pL, (lua_Integer)ptr);
                 lua_pushvalue(pL, -2);
                 lua_rawset(pL, monTablesIdx);
             }
-            LuaFast::SetMonsterSnapshotTable(pL, lua_gettop(pL), monSnap);
+            LuaFast::SetMonsterSnapshotTableIncremental(pL, lua_gettop(pL), monSnap, newTable, now);
             lua_pushvalue(pL, -1);
             lua_rawseti(pL, monstersIdx, outIndex++);
             lua_pop(pL, 1);

@@ -55,6 +55,8 @@ long long g_monster_ctor_count = 0;
 long long g_monster_ctor_added = 0;
 long long g_monster_launch_added = 0;
 long long g_monster_dtor_count = 0;
+bool g_monster_hook_attempted = false;
+ULONGLONG g_monster_hook_last_log = 0;
 
 // 读怪物 id/sub（SEH 保护，避免无效指针崩溃）
 static bool ReadMonsterIntSafe(const void* addr, int& value) {
@@ -253,55 +255,74 @@ int script_get_monster_hook_stats(lua_State* L) {
     lua_setfield(L, -2, "launch_added");
     lua_pushinteger(L, static_cast<lua_Integer>(g_monster_dtor_count));
     lua_setfield(L, -2, "dtor");
+    lua_pushboolean(L, static_cast<bool>(g_monster_ctor_hook));
+    lua_setfield(L, -2, "hook_ctor");
+    lua_pushboolean(L, static_cast<bool>(g_monster_dtor_hook));
+    lua_setfield(L, -2, "hook_dtor");
+    lua_pushboolean(L, static_cast<bool>(g_monster_launch_hook));
+    lua_setfield(L, -2, "hook_launch");
     return 1;
 }
 
 void install_monster_hooks() {
-    g_monster_ctor_hook = safetyhook::create_inline(MH::Monster::ctor,
-        reinterpret_cast<void*>(+[](void* monster, int id, int subId) {
-            try {
-                const int result = g_monster_ctor_hook.call<int>(monster, id, subId);
-                ++g_monster_ctor_count;
-                if (g_monsters.find(monster) == g_monsters.end()) ++g_monster_ctor_added;
-                g_monsters[monster] = MonsterInfo{ id, subId };
-                return result;
-            } catch (...) {
-                return 0;
-            }
-        }));
-    g_monster_dtor_hook = safetyhook::create_inline(MH::Monster::dtor,
-        reinterpret_cast<void*>(+[](void* monster) {
-            try {
-                ++g_monster_dtor_count;
-                g_monsters.erase(monster);
-            } catch (...) {
-            }
-            return g_monster_dtor_hook.call<int>(monster);
-        }));
-    // 兜底：从怪物动作启动处捕获未被构造钩子覆盖的怪物（例如特殊生成/克隆路径）
-    g_monster_launch_hook = safetyhook::create_inline(MH::Monster::LaunchAction,
-        reinterpret_cast<void*>(+[](void* monster, unsigned int actionId) {
-            try {
-                if (monster != nullptr && g_monsters.find(monster) == g_monsters.end()) {
-                    int id = 0, sub = 0;
-                    const unsigned char* base = reinterpret_cast<const unsigned char*>(monster);
-                    if (ReadMonsterIntSafe(base + 0x12280, id)
-                        && ReadMonsterIntSafe(base + 0x12288, sub)
-                        && id >= 0 && id <= 99999) {
-                        g_monsters[monster] = MonsterInfo{ id, sub };
-                        ++g_monster_launch_added;
-                    }
+    // 只补装缺失的钩子：已安装成功的钩子不再重建，避免覆盖有效钩子导致全部失效
+    if (!g_monster_ctor_hook) {
+        g_monster_ctor_hook = safetyhook::create_inline(MH::Monster::ctor,
+            reinterpret_cast<void*>(+[](void* monster, int id, int subId) {
+                try {
+                    const int result = g_monster_ctor_hook.call<int>(monster, id, subId);
+                    ++g_monster_ctor_count;
+                    if (g_monsters.find(monster) == g_monsters.end()) ++g_monster_ctor_added;
+                    g_monsters[monster] = MonsterInfo{ id, subId };
+                    return result;
+                } catch (...) {
+                    return 0;
                 }
-            } catch (...) {
-            }
-            return g_monster_launch_hook.call<bool>(monster, actionId);
-        }));
-    if (g_monster_ctor_hook) core::diag_log("怪物构造钩子已安装");
-    else core::diag_log("怪物构造钩子安装失败");
-    if (g_monster_dtor_hook) core::diag_log("怪物析构钩子已安装");
-    else core::diag_log("怪物析构钩子安装失败");
-    if (g_monster_launch_hook) core::diag_log("怪物动作兜底钩子已安装");
-    else core::diag_log("怪物动作兜底钩子安装失败");
+            }));
+    }
+    if (!g_monster_dtor_hook) {
+        g_monster_dtor_hook = safetyhook::create_inline(MH::Monster::dtor,
+            reinterpret_cast<void*>(+[](void* monster) {
+                try {
+                    ++g_monster_dtor_count;
+                    g_monsters.erase(monster);
+                } catch (...) {
+                }
+                return g_monster_dtor_hook.call<int>(monster);
+            }));
+    }
+    // 兜底：从怪物动作启动处捕获未被构造钩子覆盖的怪物（例如特殊生成/克隆路径）
+    if (!g_monster_launch_hook) {
+        g_monster_launch_hook = safetyhook::create_inline(MH::Monster::LaunchAction,
+            reinterpret_cast<void*>(+[](void* monster, unsigned int actionId) {
+                try {
+                    if (monster != nullptr && g_monsters.find(monster) == g_monsters.end()) {
+                        int id = 0, sub = 0;
+                        const unsigned char* base = reinterpret_cast<const unsigned char*>(monster);
+                        if (ReadMonsterIntSafe(base + 0x12280, id)
+                            && ReadMonsterIntSafe(base + 0x12288, sub)
+                            && id >= 0 && id <= 99999) {
+                            g_monsters[monster] = MonsterInfo{ id, sub };
+                            ++g_monster_launch_added;
+                        }
+                    }
+                } catch (...) {
+                }
+                return g_monster_launch_hook.call<bool>(monster, actionId);
+            }));
+    }
+    const bool allOk = static_cast<bool>(g_monster_ctor_hook)
+        && static_cast<bool>(g_monster_dtor_hook)
+        && static_cast<bool>(g_monster_launch_hook);
+    const ULONGLONG nowTick = GetTickCount64();
+    // 首次尝试 / 全部成功 / 失败时每 10 秒最多记录一次，避免重试刷屏
+    if (!g_monster_hook_attempted || allOk || (nowTick - g_monster_hook_last_log) >= 10000) {
+        g_monster_hook_attempted = true;
+        g_monster_hook_last_log = nowTick;
+        core::diag_log(g_monster_ctor_hook ? "怪物构造钩子已安装" : "怪物构造钩子安装失败");
+        core::diag_log(g_monster_dtor_hook ? "怪物析构钩子已安装" : "怪物析构钩子安装失败");
+        core::diag_log(g_monster_launch_hook ? "怪物动作兜底钩子已安装" : "怪物动作兜底钩子安装失败");
+    }
 }
 
 int lua_global_int_get(lua_State* L) {
@@ -564,6 +585,15 @@ void install_time_hook() {
             try {
                 std::unique_lock<std::recursive_mutex> lock(g_lua_mutex, std::try_to_lock);
                 if (lock.owns_lock() && g_state) {
+                    // 怪物钩子曾安装失败时每秒重试（覆盖加载时序/其它 mod 冲突的临时失败）
+                    if (!g_monster_ctor_hook || !g_monster_dtor_hook || !g_monster_launch_hook) {
+                        static ULONGLONG lastMonsterHookRetry = 0;
+                        const ULONGLONG nowTick = GetTickCount64();
+                        if (nowTick - lastMonsterHookRetry >= 1000) {
+                            lastMonsterHookRetry = nowTick;
+                            install_monster_hooks();
+                        }
+                    }
                     // Only the update needed by the AI runtime; no chat/scene logic.
                     XboxPad::Updata();
                     run_on_time(g_state);

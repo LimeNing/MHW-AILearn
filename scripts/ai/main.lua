@@ -11,7 +11,7 @@
 --   Insert  开始学习/暂停
 --   Delete  原生学习=代理出招；代理出招=迭代出招
 --   Home    代理退出→原生学习
---   F5      热重载 ai_config
+--   F5      一键自动化学习并代理开关（默认关闭）
 --   F6      显示/隐藏 MHW-AILearn 日志面板
 --   F7      面板/日志中文与英文切换
 --   F12     连招/单招模式切换
@@ -505,10 +505,16 @@ function Main:applyPartyDamageTarget(mon, partyDmg, victims)
     end
     mon.party_p_loss = partyDmg
     mon.party_distance = minD
+    local d = mon.party_distances
+    if not d then
+        d = {}
+        mon.party_distances = d
+    end
+    d[1] = minD
     if maxD and maxD > minD + 0.001 then
-        mon.party_distances = { minD, maxD }
+        d[2] = maxD
     else
-        mon.party_distances = { minD }
+        d[2] = nil
     end
 end
 
@@ -818,7 +824,7 @@ function Main:sample(now)
                 self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
                 self.pendingInsertAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
+                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
                     self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
             else
                 self.pendingInsertAt = nil
@@ -847,6 +853,7 @@ function Main:sample(now)
 
     self.alive = {}
     self.last_monsters = frame.monsters
+    self:logRawMonsterIds(self.last_monsters)
 
     -- 多人：只归给一只离受击队友最近的怪；距离按“怪物→最近/最远受击队友”分别记录对应池；
     -- 只使用直接伤害（排除中毒/灼烧等 DoT）
@@ -971,7 +978,7 @@ function Main:microFrame(now, allowNew)
         player.dot_p_loss = dot > 0 and dot or 0
     else
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
-        player.p_loss = tonumber(player.direct_p_loss) or 0
+        player.p_loss = player.direct_p_loss or 0
     end
     local monsters = self._micro_monsters
     local n = 0
@@ -1149,6 +1156,9 @@ function Main:logNoMonsters(now)
                 tonumber(st.size) or 0, tonumber(st.ctor) or 0,
                 tonumber(st.ctor_added) or 0, tonumber(st.launch_added) or 0,
                 tonumber(st.dtor) or 0)
+            self.log:info("guard_no_monster_hookstate",
+                "[代理] 怪物钩子安装状态：构造=%d 析构=%d 动作=%d",
+                st.hook_ctor and 1 or 0, st.hook_dtor and 1 or 0, st.hook_launch and 1 or 0)
         end
     end
 end
@@ -1466,6 +1476,59 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
+-- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）
+function Main:hasLearnedDataForMonsters(monsters)
+    for _, mon in ipairs(monsters or {}) do
+        local id = mon and mon.mon_id
+        if type(id) == "string" and id ~= "" then
+            local d = self.data and self.data[id]
+            if d and type(d.combos) == "table" and next(d.combos) ~= nil then
+                return true
+            end
+            if (not d) and self.store and self.store.exists and self.store:exists(id) then
+                return true
+            end
+            local pool = self.micro_pool
+            if pool then
+                local cached = pool.cache and pool.cache[id]
+                if cached and type(cached.entries) == "table" and next(cached.entries) ~= nil then
+                    return true
+                end
+                local f = io.open(pool:path(id), "r")
+                if f then
+                    f:close()
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
+function Main:logRawMonsterIds(monsters)
+    local seen = self._raw_id_seen
+    if not seen then
+        seen = {}
+        self._raw_id_seen = seen
+    end
+    local idCache = self.adapter and self.adapter.id_cache
+    for _, mon in ipairs(monsters or {}) do
+        local ptr = mon and mon.ptr
+        local info = idCache and idCache[ptr]
+        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
+            local sub = type(info.sub) == "number" and info.sub or 0
+            local key = ptr .. ":" .. info.id .. ":" .. sub
+            if not seen[key] then
+                seen[key] = true
+                self.log:info("monster_raw_id",
+                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
+                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
+            end
+        end
+    end
+end
+
 -- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
 function Main:autoStartLearning(now)
     if self.mode ~= "learning" then
@@ -1771,18 +1834,22 @@ function Main:tick()
     -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
-        self.last_key = now
-        self:onDelete(now)
-        -- 自动 Del 已先结算保存并切换代理模式，这里再清理换图残留的运行缓存
-        if self.flying_trace then self.flying_trace:resetAll() end
-        self.repeat_seen = {}
-        self.alive = {}
-        self.last_monsters = {}
-        self.guard_log = {}
-        self.policy_logged = {}
-        self.micro_seed_cache = {}
-        self.last_status = 0
-        collectgarbage("collect")
+        if self:hasLearnedDataForMonsters(self.last_monsters or {}) then
+            self.last_key = now
+            self:onDelete(now)
+            -- 自动 Del 已先结算保存并切换代理模式，这里再清理换图残留的运行缓存
+            if self.flying_trace then self.flying_trace:resetAll() end
+            self.repeat_seen = {}
+            self.alive = {}
+            self.last_monsters = {}
+            self.guard_log = {}
+            self.policy_logged = {}
+            self.micro_seed_cache = {}
+            self.last_status = 0
+            collectgarbage("collect")
+        else
+            self.log:info("map", "地图切换后无怪物学习数据，跳过自动 Del（保持学习模式）")
+        end
     end
 
     if self.mode == "off" then return end

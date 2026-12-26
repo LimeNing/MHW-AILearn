@@ -291,6 +291,27 @@ function Micro:bridge(mon, player, a_fsm, now)
         and SkillUtil.isForbiddenTHK(self.config, a_fsm) then
         return nil
     end
+    -- 大招不接管：A 已判定为大招，或本帧同时命中 >=N 名玩家各 >= 比例直接伤害且怪物自身未掉血
+    if self.config.micro_big_move_guard ~= false then
+        local curState = self.states and self.states[mon.ptr]
+        if curState and curState.big_move then return nil end
+        local victims = self.adapter and self.adapter.party_victims
+        local minVictims = self.config.micro_big_move_min_victims or 4
+        if type(victims) == "table" and #victims >= minVictims then
+            local need = self.config.micro_big_move_victim_loss or 0.5
+            local count = 0
+            for i = 1, #victims do
+                local v = victims[i]
+                local d = v and v.direct or 0
+                if d >= need then count = count + 1 end
+            end
+            local noSelfLoss = (self.config.micro_big_move_require_no_self_loss == false)
+                or (mon.m_loss or 0) <= 1e-4
+            if count >= minVictims and noSelfLoss then
+                return nil
+            end
+        end
+    end
     if not self:canAct(mon, player) then return nil end
     -- [隔离：空伤害池] 桥梁不再按 no_damage 池排除 A（回退旧逻辑）
     -- if self.config.micro_skip_nonattack ~= false
@@ -393,6 +414,17 @@ function Micro:trackTransition(mon, player, state, now)
         state.skip_fsm = nil
         state.a_p_acc = 0
         state.a_hit = false
+        -- 大招识别累计字段按招重置
+        state.a_m_acc = 0
+        state.big_move = false
+        state.a_party_seq = nil
+        state.a_victim_hit = 0
+        local av = state.a_victims
+        if av then
+            for k in pairs(av) do av[k] = nil end
+        else
+            state.a_victims = {}
+        end
         -- 缓存当前 A 的池归属，避免触发判定时每帧查过渡池
         local tp = self.transition_pool
         state.a_transition = (tp ~= nil and self.config.transition_pool_enabled ~= false
@@ -428,6 +460,48 @@ function Micro:trackTransition(mon, player, state, now)
                 -- 一旦造成伤害：过渡池永久移出，缓存同步失效
                 state.a_transition = false
             end
+        end
+    end
+    -- 怪物自身掉血累计（用于判定“自身无扣血”）
+    if mon.m_loss and mon.m_loss > 0 then
+        state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
+    end
+    -- 消费新的队伍受击样本：按玩家累计当前招窗口内的直接伤害（每个样本只消费一次）
+    local seq = self.adapter and self.adapter.party_loss_seq
+    if seq ~= nil and seq ~= state.a_party_seq then
+        state.a_party_seq = seq
+        local victims = self.adapter.party_victims
+        if type(victims) == "table" and #victims > 0 then
+            local av = state.a_victims
+            if not av then
+                av = {}
+                state.a_victims = av
+            end
+            for i = 1, #victims do
+                local v = victims[i]
+                local d = v and v.direct or 0
+                if d > 0 and type(v.ptr) == "number" then
+                    local old = av[v.ptr] or 0
+                    local new = old + d
+                    av[v.ptr] = new
+                    local need = self.config.micro_big_move_victim_loss or 0.5
+                    if old < need and new >= need then
+                        state.a_victim_hit = (state.a_victim_hit or 0) + 1
+                    end
+                end
+            end
+        end
+    end
+    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血
+    local guardCfg = self.config
+    if guardCfg.micro_big_move_guard ~= false and not state.big_move then
+        local minVictims = guardCfg.micro_big_move_min_victims or 4
+        local need = guardCfg.micro_big_move_victim_loss or 0.5
+        local count = state.a_victim_hit or 0
+        local noSelfLoss = (guardCfg.micro_big_move_require_no_self_loss == false)
+            or (state.a_m_acc or 0) <= 1e-4
+        if count >= minVictims and noSelfLoss then
+            state.big_move = true
         end
     end
 end
@@ -756,6 +830,14 @@ function Micro:update(mon, player, now, allowNew)
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
     local cfg = self.config
+    -- 大招不接管：仅跳过本次接管，学习/记录保持
+    if state.big_move then
+        self:diagnose(mon, "big_move", now,
+            "[单招] 跳过 A=%d：大招（≥%d 人各 ≥%.0f%% 伤害且怪物未掉血），不接管本次出招",
+            mon.fsm, cfg.micro_big_move_min_victims or 4,
+            (cfg.micro_big_move_victim_loss or 0.5) * 100)
+        return
+    end
     if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)

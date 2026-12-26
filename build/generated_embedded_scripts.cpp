@@ -375,6 +375,9 @@ function Adapter:prepareFrame(snaps)
     ff.player = data.player
     ff.monsters = monsters
     self.fast_frame = ff
+    local fp = data.player
+    self.fast_frame_px = fp and fp.x or 0
+    self.fast_frame_pz = fp and fp.z or 0
 end
 
 -- 只读飞行追踪帧：读取每只怪的 fsm/坐标与玩家坐标，不更新任何 HP/掉血基准
@@ -427,7 +430,7 @@ function Adapter:traceFrame(snaps)
         if type(ptr) == "number" and ptr >= 0x10000 then
             local s = ff and ff.monsters and ff.monsters[ptr] or nil
             local mon = nil
-            if s and s.fsm_valid == true then
+            if s and s.fsm ~= nil then
                 -- 直接复用 C++ 怪物快照表：FlyingTrace 只需要 ptr/mon_id/fsm/坐标/dead
                 s.mon_id = snap.mon_id or ""
                 mon = s
@@ -485,6 +488,7 @@ function Adapter.new(core, config, log, clock)
     self.local_heal_until = 0  -- 本地玩家回血保持截止时间
     self.local_heal_pos = nil  -- 本地玩家最近一次回血位置
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
+    self.party_loss_seq = 0 -- partyLoss 调用序号（供大招识别只消费一次新样本）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
     self.player_action_changed_at = nil -- 本地玩家最近一次动作变化时刻（命中但无伤判定）
@@ -887,6 +891,23 @@ function Adapter:partyLoss()
     self.party_slot_tick = tick
     local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
     if refreshSlots then self.party_slot_base = base end
+    -- 只在刷新槽位时重建“在场玩家槽位”列表，避免每次掉血读取都遍历 24 个空槽
+    local activeSlots = self.party_active_slots
+    if refreshSlots or not activeSlots then
+        activeSlots = {}
+        self.party_active_slots = activeSlots
+        for i = 0, PARTY_SLOTS - 1 do
+            local idx = i + 1
+            local ptr = slotPtrs[idx]
+            if refreshSlots or not ptr then
+                ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
+                slotPtrs[idx] = ptr
+            end
+            if ptr and ptr > 0 then
+                activeSlots[#activeSlots + 1] = i
+            end
+        end
+    end
 
     -- 复用临时表（每 2 帧调用一次，避免持续分配/回收 4~6 张表）
     local next_hp = self._party_next_hp
@@ -917,13 +938,10 @@ function Adapter:partyLoss()
         and self.fast_frame.player == freshSnap and freshSnap.valid == true) then
         freshSnap = nil
     end
-    for i = 0, PARTY_SLOTS - 1 do
+    for a = 1, #activeSlots do
+        local i = activeSlots[a]
         local idx = i + 1
         local ptr = slotPtrs[idx]
-        if refreshSlots or not ptr then
-            ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
-            slotPtrs[idx] = ptr
-        end
         if ptr > 0 and not seen[ptr] then
             seen[ptr] = true
             local hp_ptr = hpPtrs[ptr]
@@ -1025,6 +1043,7 @@ function Adapter:partyLoss()
     self.last_party_hp = next_hp
     self.party_actions = next_actions
     self.party_direct_loss = self.core.clamp(directLoss, 0, 1)
+    self.party_loss_seq = (self.party_loss_seq or 0) + 1
     if count == 0 then return nil end
     if not self.party_logged then
         self.party_logged = true
@@ -1085,11 +1104,17 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
         if type(s) == "table" then snap = s end
     end
 
-    local player = self.frame_player or self.player
-    local px = player and player.x or 0
-    local pz = player and player.z or 0
+    local px, pz
+    if self.fast_frame and self.fast_frame_id == fid then
+        px = self.fast_frame_px or 0
+        pz = self.fast_frame_pz or 0
+    else
+        local player = self.frame_player or self.player
+        px = player and player.x or 0
+        pz = player and player.z or 0
+    end
 
-    if snap and snap.fsm_valid == true then
+    if snap and snap.fsm ~= nil then
         -- 直接复用 C++ 每帧复用的怪物快照表（按 ptr 缓存，跨帧稳定），不再逐字段拷贝到视图表
         local mon = snap
         mon.mon_id = snapshot and snapshot.mon_id or ""
@@ -1637,6 +1662,12 @@ Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变
 Config.micro_heal_hold = 2.0           -- 检测到玩家回血后保持“回血中”状态的秒数（用于优先按最近回血玩家距离池选招）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
+-- 大招不接管：同一招窗口内同时命中 >= N 名玩家，且每人直接伤害 >= 最大生命比例，
+-- 并且怪物自身未掉血（m_loss 累计为 0）时，判定为大招；仅跳过本次接管，学习/记录保持
+Config.micro_big_move_guard = true
+Config.micro_big_move_min_victims = 4
+Config.micro_big_move_victim_loss = 0.5
+Config.micro_big_move_require_no_self_loss = true
 Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理
 Config.micro_a_min_samples = 5       -- A 明确样本（伤害动作+待机动作）达到该值才判定白名单
 Config.micro_a_ratio_threshold = 0.5 -- 伤害动作 / (伤害动作+待机动作) >= 该值才允许代理
@@ -1893,7 +1924,7 @@ Config.ForbiddenTHK = {
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
 -- 换图自动化（F5 热开关：运行时切换，不写盘）
-Config.auto_proxy_learning = true    -- 默认开启：非据点地图换图后自动学习并在延迟后自动 Del 进入代理
+Config.auto_proxy_learning = true    -- 默认开启：非据点换图自动学习；到点仅在存在怪物学习数据时才自动 Del 进入代理
 Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
 
 return Config
@@ -1905,7 +1936,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.4"
+Core.VERSION = "6.3.9"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -3634,14 +3665,18 @@ return {
     ["配置已重载（模式保持 %s）"] = "Config reloaded (mode kept as %s)",
     ["配置重载失败: %s"] = "Config reload failed: %s",
     ["地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习"] = "Map changed %d -> %d: town map; config hot-reloaded, memory cleared and states reset, learning force-disabled",
-    ["地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式"] = "Map changed %d -> %d: non-town; memory kept, learning auto-started, auto Del in %.1f s to enter control mode",
+    ["地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式"] = "Map changed %d -> %d: non-town; memory kept, learning auto-started; auto Del after %.1f s only if monster learning data exists",
     ["地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: non-town; memory kept (one-key automation is off; no auto learning/control)",
+    ["地图切换后无怪物学习数据，跳过自动 Del（保持学习模式）"] = "No monster learning data after map change; skipped auto Del (staying in learning mode)",
     ["一键自动化学习并代理：开"] = "One-key auto learning & proxy: ON",
     ["一键自动化学习并代理：关"] = "One-key auto learning & proxy: OFF",
     ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
     ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
     ["[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）"] = "[Control] Not controlling: no monsters in view (raw=%d failed=%d)",
     ["[代理] 怪物钩子统计：表内=%d 构造=%d 构造新增=%d 动作捕获=%d 销毁=%d"] = "[Control] Monster hook stats: table=%d ctor=%d ctorAdded=%d launchCaptured=%d dtor=%d",
+    ["[代理] 怪物钩子安装状态：构造=%d 析构=%d 动作=%d"] = "[Control] Monster hook install state: ctor=%d dtor=%d launch=%d",
+    ["[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s"] = "[Control] Monster raw values: ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
+    ["[单招] 跳过 A=%d：大招（≥%d 人各 ≥%.0f%% 伤害且怪物未掉血），不接管本次出招"] = "[Single] Skip A=%d: ultimate move (>=%d players each >=%.0f%% damage and monster took no HP loss); not taking over this move",
     ["[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）"] = "[Single] Not controlling current=%d: guard failed (%s)",
     ["[单招] 暂未代理 当前招=%d：属于过渡动作"] = "[Single] Not controlling current=%d: transition action",
     ["[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）"] = "[Single] Not controlling current=%d: no selectable next move (empty/filtered pool)",
@@ -3890,7 +3925,7 @@ static const char kFileData10[] = R"MHWS_10_END(-- ai/main.lua
 --   Insert  开始学习/暂停
 --   Delete  原生学习=代理出招；代理出招=迭代出招
 --   Home    代理退出→原生学习
---   F5      热重载 ai_config
+--   F5      一键自动化学习并代理开关（默认关闭）
 --   F6      显示/隐藏 MHW-AILearn 日志面板
 --   F7      面板/日志中文与英文切换
 --   F12     连招/单招模式切换
@@ -4384,10 +4419,16 @@ function Main:applyPartyDamageTarget(mon, partyDmg, victims)
     end
     mon.party_p_loss = partyDmg
     mon.party_distance = minD
+    local d = mon.party_distances
+    if not d then
+        d = {}
+        mon.party_distances = d
+    end
+    d[1] = minD
     if maxD and maxD > minD + 0.001 then
-        mon.party_distances = { minD, maxD }
+        d[2] = maxD
     else
-        mon.party_distances = { minD }
+        d[2] = nil
     end
 end
 
@@ -4697,7 +4738,7 @@ function Main:sample(now)
                 self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
                 self.pendingInsertAt = nil
                 self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式",
+                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
                     self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
             else
                 self.pendingInsertAt = nil
@@ -4726,6 +4767,7 @@ function Main:sample(now)
 
     self.alive = {}
     self.last_monsters = frame.monsters
+    self:logRawMonsterIds(self.last_monsters)
 
     -- 多人：只归给一只离受击队友最近的怪；距离按“怪物→最近/最远受击队友”分别记录对应池；
     -- 只使用直接伤害（排除中毒/灼烧等 DoT）
@@ -4850,7 +4892,7 @@ function Main:microFrame(now, allowNew)
         player.dot_p_loss = dot > 0 and dot or 0
     else
         -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
-        player.p_loss = tonumber(player.direct_p_loss) or 0
+        player.p_loss = player.direct_p_loss or 0
     end
     local monsters = self._micro_monsters
     local n = 0
@@ -5028,6 +5070,9 @@ function Main:logNoMonsters(now)
                 tonumber(st.size) or 0, tonumber(st.ctor) or 0,
                 tonumber(st.ctor_added) or 0, tonumber(st.launch_added) or 0,
                 tonumber(st.dtor) or 0)
+            self.log:info("guard_no_monster_hookstate",
+                "[代理] 怪物钩子安装状态：构造=%d 析构=%d 动作=%d",
+                st.hook_ctor and 1 or 0, st.hook_dtor and 1 or 0, st.hook_launch and 1 or 0)
         end
     end
 end
@@ -5345,6 +5390,59 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
+-- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）
+function Main:hasLearnedDataForMonsters(monsters)
+    for _, mon in ipairs(monsters or {}) do
+        local id = mon and mon.mon_id
+        if type(id) == "string" and id ~= "" then
+            local d = self.data and self.data[id]
+            if d and type(d.combos) == "table" and next(d.combos) ~= nil then
+                return true
+            end
+            if (not d) and self.store and self.store.exists and self.store:exists(id) then
+                return true
+            end
+            local pool = self.micro_pool
+            if pool then
+                local cached = pool.cache and pool.cache[id]
+                if cached and type(cached.entries) == "table" and next(cached.entries) ~= nil then
+                    return true
+                end
+                local f = io.open(pool:path(id), "r")
+                if f then
+                    f:close()
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
+function Main:logRawMonsterIds(monsters)
+    local seen = self._raw_id_seen
+    if not seen then
+        seen = {}
+        self._raw_id_seen = seen
+    end
+    local idCache = self.adapter and self.adapter.id_cache
+    for _, mon in ipairs(monsters or {}) do
+        local ptr = mon and mon.ptr
+        local info = idCache and idCache[ptr]
+        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
+            local sub = type(info.sub) == "number" and info.sub or 0
+            local key = ptr .. ":" .. info.id .. ":" .. sub
+            if not seen[key] then
+                seen[key] = true
+                self.log:info("monster_raw_id",
+                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
+                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
+            end
+        end
+    end
+end
+
 -- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
 function Main:autoStartLearning(now)
     if self.mode ~= "learning" then
@@ -5650,18 +5748,22 @@ function Main:tick()
     -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
-        self.last_key = now
-        self:onDelete(now)
-        -- 自动 Del 已先结算保存并切换代理模式，这里再清理换图残留的运行缓存
-        if self.flying_trace then self.flying_trace:resetAll() end
-        self.repeat_seen = {}
-        self.alive = {}
-        self.last_monsters = {}
-        self.guard_log = {}
-        self.policy_logged = {}
-        self.micro_seed_cache = {}
-        self.last_status = 0
-        collectgarbage("collect")
+        if self:hasLearnedDataForMonsters(self.last_monsters or {}) then
+            self.last_key = now
+            self:onDelete(now)
+            -- 自动 Del 已先结算保存并切换代理模式，这里再清理换图残留的运行缓存
+            if self.flying_trace then self.flying_trace:resetAll() end
+            self.repeat_seen = {}
+            self.alive = {}
+            self.last_monsters = {}
+            self.guard_log = {}
+            self.policy_logged = {}
+            self.micro_seed_cache = {}
+            self.last_status = 0
+            collectgarbage("collect")
+        else
+            self.log:info("map", "地图切换后无怪物学习数据，跳过自动 Del（保持学习模式）")
+        end
     end
 
     if self.mode == "off" then return end
@@ -6019,6 +6121,27 @@ function Micro:bridge(mon, player, a_fsm, now)
         and SkillUtil.isForbiddenTHK(self.config, a_fsm) then
         return nil
     end
+    -- 大招不接管：A 已判定为大招，或本帧同时命中 >=N 名玩家各 >= 比例直接伤害且怪物自身未掉血
+    if self.config.micro_big_move_guard ~= false then
+        local curState = self.states and self.states[mon.ptr]
+        if curState and curState.big_move then return nil end
+        local victims = self.adapter and self.adapter.party_victims
+        local minVictims = self.config.micro_big_move_min_victims or 4
+        if type(victims) == "table" and #victims >= minVictims then
+            local need = self.config.micro_big_move_victim_loss or 0.5
+            local count = 0
+            for i = 1, #victims do
+                local v = victims[i]
+                local d = v and v.direct or 0
+                if d >= need then count = count + 1 end
+            end
+            local noSelfLoss = (self.config.micro_big_move_require_no_self_loss == false)
+                or (mon.m_loss or 0) <= 1e-4
+            if count >= minVictims and noSelfLoss then
+                return nil
+            end
+        end
+    end
     if not self:canAct(mon, player) then return nil end
     -- [隔离：空伤害池] 桥梁不再按 no_damage 池排除 A（回退旧逻辑）
     -- if self.config.micro_skip_nonattack ~= false
@@ -6121,6 +6244,17 @@ function Micro:trackTransition(mon, player, state, now)
         state.skip_fsm = nil
         state.a_p_acc = 0
         state.a_hit = false
+        -- 大招识别累计字段按招重置
+        state.a_m_acc = 0
+        state.big_move = false
+        state.a_party_seq = nil
+        state.a_victim_hit = 0
+        local av = state.a_victims
+        if av then
+            for k in pairs(av) do av[k] = nil end
+        else
+            state.a_victims = {}
+        end
         -- 缓存当前 A 的池归属，避免触发判定时每帧查过渡池
         local tp = self.transition_pool
         state.a_transition = (tp ~= nil and self.config.transition_pool_enabled ~= false
@@ -6156,6 +6290,48 @@ function Micro:trackTransition(mon, player, state, now)
                 -- 一旦造成伤害：过渡池永久移出，缓存同步失效
                 state.a_transition = false
             end
+        end
+    end
+    -- 怪物自身掉血累计（用于判定“自身无扣血”）
+    if mon.m_loss and mon.m_loss > 0 then
+        state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
+    end
+    -- 消费新的队伍受击样本：按玩家累计当前招窗口内的直接伤害（每个样本只消费一次）
+    local seq = self.adapter and self.adapter.party_loss_seq
+    if seq ~= nil and seq ~= state.a_party_seq then
+        state.a_party_seq = seq
+        local victims = self.adapter.party_victims
+        if type(victims) == "table" and #victims > 0 then
+            local av = state.a_victims
+            if not av then
+                av = {}
+                state.a_victims = av
+            end
+            for i = 1, #victims do
+                local v = victims[i]
+                local d = v and v.direct or 0
+                if d > 0 and type(v.ptr) == "number" then
+                    local old = av[v.ptr] or 0
+                    local new = old + d
+                    av[v.ptr] = new
+                    local need = self.config.micro_big_move_victim_loss or 0.5
+                    if old < need and new >= need then
+                        state.a_victim_hit = (state.a_victim_hit or 0) + 1
+                    end
+                end
+            end
+        end
+    end
+    -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血
+    local guardCfg = self.config
+    if guardCfg.micro_big_move_guard ~= false and not state.big_move then
+        local minVictims = guardCfg.micro_big_move_min_victims or 4
+        local need = guardCfg.micro_big_move_victim_loss or 0.5
+        local count = state.a_victim_hit or 0
+        local noSelfLoss = (guardCfg.micro_big_move_require_no_self_loss == false)
+            or (state.a_m_acc or 0) <= 1e-4
+        if count >= minVictims and noSelfLoss then
+            state.big_move = true
         end
     end
 end
@@ -6484,6 +6660,14 @@ function Micro:update(mon, player, now, allowNew)
 
     if now < (self.cooldowns[mon.ptr] or 0) then return end
     local cfg = self.config
+    -- 大招不接管：仅跳过本次接管，学习/记录保持
+    if state.big_move then
+        self:diagnose(mon, "big_move", now,
+            "[单招] 跳过 A=%d：大招（≥%d 人各 ≥%.0f%% 伤害且怪物未掉血），不接管本次出招",
+            mon.fsm, cfg.micro_big_move_min_victims or 4,
+            (cfg.micro_big_move_victim_loss or 0.5) * 100)
+        return
+    end
     if SkillUtil.isForbidden(cfg, mon.fsm) then return end
 
     local elapsed = now - (state.a_since or now)
@@ -8403,6 +8587,8 @@ MonsterNames.names = {
     [97] = { "冥赤龙", "Safi'jiiva", "em104_00" }, -- 0x61 Monsters(boss)
     [98] = { "训练小车", "[s]Training Cart", "ems062_03" }, -- 0x62 Monsters(zako)
     [99] = { "战痕黑狼鸟", "Scarred Yian Garuga", "em018_05" }, -- 0x63 Monsters(boss)
+    -- 手动补充（Excel 只收录到 0x63）：黑龙游戏怪物 ID=101(0x65)，THK 思维表/解包目录为 em013_00 / em013_55
+    [101] = { "黑龙", "Fatalis", "em013_00/em013_55" },
 }
 
 local names = MonsterNames.names
@@ -8433,11 +8619,15 @@ local function makeReplacer(english)
     end
 end
 
+-- 预生成中/英替换闭包，避免每次日志替换都创建新函数
+local replacerZh = makeReplacer(false)
+local replacerEn = makeReplacer(true)
+
 -- 把显示文本中的 em000_00 / em063_00:64-87 等怪物 ID 前缀替换为当前语言怪物名；未收录的 ID 保持原样。
 function MonsterNames.localize(text, english)
     if type(text) ~= "string" or text == "" then return text end
     if not text:find("em%d%d%d") then return text end
-    local r = makeReplacer(english == true)
+    local r = english == true and replacerEn or replacerZh
     text = text:gsub("em(%d%d%d)_%d%d", function(d) return r(d) end)
     text = text:gsub("em(%d%d%d)", function(d) return r(d) end)
     return text
@@ -9949,6 +10139,7 @@ em096,96,60,猛爆碎龙,Raging Brachydios,em063_05,Monsters(boss)
 em097,97,61,冥赤龙,Safi'jiiva,em104_00,Monsters(boss)
 em098,98,62,训练小车,[s]Training Cart,ems062_03,Monsters(zako)
 em099,99,63,战痕黑狼鸟,Scarred Yian Garuga,em018_05,Monsters(boss)
+em101,101,65,黑龙,Fatalis,em013_00/em013_55,manual(THK em013_00/em013_55)
 )MHWS_24_END";
 static const char kFileData25[] = R"MHWS_25_END(-- 阶段 B.2 示例清单：em013_00.thk / main:n105:s1
 -- 由 tools/thk_instrument.py 生成；换目标表后需要重新生成覆盖本文件。

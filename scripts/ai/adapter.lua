@@ -149,6 +149,9 @@ function Adapter:prepareFrame(snaps)
     ff.player = data.player
     ff.monsters = monsters
     self.fast_frame = ff
+    local fp = data.player
+    self.fast_frame_px = fp and fp.x or 0
+    self.fast_frame_pz = fp and fp.z or 0
 end
 
 -- 只读飞行追踪帧：读取每只怪的 fsm/坐标与玩家坐标，不更新任何 HP/掉血基准
@@ -201,7 +204,7 @@ function Adapter:traceFrame(snaps)
         if type(ptr) == "number" and ptr >= 0x10000 then
             local s = ff and ff.monsters and ff.monsters[ptr] or nil
             local mon = nil
-            if s and s.fsm_valid == true then
+            if s and s.fsm ~= nil then
                 -- 直接复用 C++ 怪物快照表：FlyingTrace 只需要 ptr/mon_id/fsm/坐标/dead
                 s.mon_id = snap.mon_id or ""
                 mon = s
@@ -259,6 +262,7 @@ function Adapter.new(core, config, log, clock)
     self.local_heal_until = 0  -- 本地玩家回血保持截止时间
     self.local_heal_pos = nil  -- 本地玩家最近一次回血位置
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
+    self.party_loss_seq = 0 -- partyLoss 调用序号（供大招识别只消费一次新样本）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
     self.player_action_changed_at = nil -- 本地玩家最近一次动作变化时刻（命中但无伤判定）
@@ -661,6 +665,23 @@ function Adapter:partyLoss()
     self.party_slot_tick = tick
     local refreshSlots = (self.party_slot_base ~= base) or ((tick % 30) == 1)
     if refreshSlots then self.party_slot_base = base end
+    -- 只在刷新槽位时重建“在场玩家槽位”列表，避免每次掉血读取都遍历 24 个空槽
+    local activeSlots = self.party_active_slots
+    if refreshSlots or not activeSlots then
+        activeSlots = {}
+        self.party_active_slots = activeSlots
+        for i = 0, PARTY_SLOTS - 1 do
+            local idx = i + 1
+            local ptr = slotPtrs[idx]
+            if refreshSlots or not ptr then
+                ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
+                slotPtrs[idx] = ptr
+            end
+            if ptr and ptr > 0 then
+                activeSlots[#activeSlots + 1] = i
+            end
+        end
+    end
 
     -- 复用临时表（每 2 帧调用一次，避免持续分配/回收 4~6 张表）
     local next_hp = self._party_next_hp
@@ -691,13 +712,10 @@ function Adapter:partyLoss()
         and self.fast_frame.player == freshSnap and freshSnap.valid == true) then
         freshSnap = nil
     end
-    for i = 0, PARTY_SLOTS - 1 do
+    for a = 1, #activeSlots do
+        local i = activeSlots[a]
         local idx = i + 1
         local ptr = slotPtrs[idx]
-        if refreshSlots or not ptr then
-            ptr = readPtr(slotBase + i * PARTY_STRIDE, PARTY_PLAYER_OFFSET)
-            slotPtrs[idx] = ptr
-        end
         if ptr > 0 and not seen[ptr] then
             seen[ptr] = true
             local hp_ptr = hpPtrs[ptr]
@@ -799,6 +817,7 @@ function Adapter:partyLoss()
     self.last_party_hp = next_hp
     self.party_actions = next_actions
     self.party_direct_loss = self.core.clamp(directLoss, 0, 1)
+    self.party_loss_seq = (self.party_loss_seq or 0) + 1
     if count == 0 then return nil end
     if not self.party_logged then
         self.party_logged = true
@@ -859,11 +878,17 @@ function Adapter:readMonsterFrame(ptr, snapshot, needProgress)
         if type(s) == "table" then snap = s end
     end
 
-    local player = self.frame_player or self.player
-    local px = player and player.x or 0
-    local pz = player and player.z or 0
+    local px, pz
+    if self.fast_frame and self.fast_frame_id == fid then
+        px = self.fast_frame_px or 0
+        pz = self.fast_frame_pz or 0
+    else
+        local player = self.frame_player or self.player
+        px = player and player.x or 0
+        pz = player and player.z or 0
+    end
 
-    if snap and snap.fsm_valid == true then
+    if snap and snap.fsm ~= nil then
         -- 直接复用 C++ 每帧复用的怪物快照表（按 ptr 缓存，跨帧稳定），不再逐字段拷贝到视图表
         local mon = snap
         mon.mon_id = snapshot and snapshot.mon_id or ""

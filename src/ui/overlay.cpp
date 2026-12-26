@@ -52,7 +52,7 @@ const wchar_t* const kUsageLinesEn[] = {
     L"Note! Data path: Monster Hunter World\\MHW-AILearn\\data\\...",
 };
 
-const wchar_t* const kTitleZh = L"世界-智能代理";
+const wchar_t* const kTitleZh = L"世界-怪物代理";
 const wchar_t* const kTitleEn = L"MHW-AILearn";
 
 constexpr char kVsSource[] = R"(

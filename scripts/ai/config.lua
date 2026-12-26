@@ -116,6 +116,12 @@ Config.micro_read_delay = 0.8         -- 接管写入 B 后延迟读取动作变
 Config.micro_heal_hold = 2.0           -- 检测到玩家回血后保持“回血中”状态的秒数（用于优先按最近回血玩家距离池选招）
 Config.micro_min_action_time = 0.2   -- 动作开始后的最小观察时间（秒）
 Config.micro_skip_nonattack = true   -- 开关：A 为 ForbiddenTHK 状态时不代理（原空伤害池/无伤害过滤已注释隔离）
+-- 大招不接管：同一招窗口内同时命中 >= N 名玩家，且每人直接伤害 >= 最大生命比例，
+-- 并且怪物自身未掉血（m_loss 累计为 0）时，判定为大招；仅跳过本次接管，学习/记录保持
+Config.micro_big_move_guard = true
+Config.micro_big_move_min_victims = 4
+Config.micro_big_move_victim_loss = 0.5
+Config.micro_big_move_require_no_self_loss = true
 Config.micro_a_weight_gate = true    -- A 比例白名单门：样本足够后按伤害动作占比判定是否允许代理
 Config.micro_a_min_samples = 5       -- A 明确样本（伤害动作+待机动作）达到该值才判定白名单
 Config.micro_a_ratio_threshold = 0.5 -- 伤害动作 / (伤害动作+待机动作) >= 该值才允许代理
@@ -372,7 +378,7 @@ Config.ForbiddenTHK = {
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
 -- 换图自动化（F5 热开关：运行时切换，不写盘）
-Config.auto_proxy_learning = true    -- 默认开启：非据点地图换图后自动学习并在延迟后自动 Del 进入代理
+Config.auto_proxy_learning = true    -- 默认开启：非据点换图自动学习；到点仅在存在怪物学习数据时才自动 Del 进入代理
 Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
 
 return Config

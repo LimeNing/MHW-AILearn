@@ -103,6 +103,8 @@ MonsterNames.names = {
     [97] = { "冥赤龙", "Safi'jiiva", "em104_00" }, -- 0x61 Monsters(boss)
     [98] = { "训练小车", "[s]Training Cart", "ems062_03" }, -- 0x62 Monsters(zako)
     [99] = { "战痕黑狼鸟", "Scarred Yian Garuga", "em018_05" }, -- 0x63 Monsters(boss)
+    -- 手动补充（Excel 只收录到 0x63）：黑龙游戏怪物 ID=101(0x65)，THK 思维表/解包目录为 em013_00 / em013_55
+    [101] = { "黑龙", "Fatalis", "em013_00/em013_55" },
 }
 
 local names = MonsterNames.names
@@ -133,11 +135,15 @@ local function makeReplacer(english)
     end
 end
 
+-- 预生成中/英替换闭包，避免每次日志替换都创建新函数
+local replacerZh = makeReplacer(false)
+local replacerEn = makeReplacer(true)
+
 -- 把显示文本中的 em000_00 / em063_00:64-87 等怪物 ID 前缀替换为当前语言怪物名；未收录的 ID 保持原样。
 function MonsterNames.localize(text, english)
     if type(text) ~= "string" or text == "" then return text end
     if not text:find("em%d%d%d") then return text end
-    local r = makeReplacer(english == true)
+    local r = english == true and replacerEn or replacerZh
     text = text:gsub("em(%d%d%d)_%d%d", function(d) return r(d) end)
     text = text:gsub("em(%d%d%d)", function(d) return r(d) end)
     return text

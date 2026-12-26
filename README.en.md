@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-A **monster behavior learning and move-acting** mod (v6.3.4) for *Monster Hunter: World*.
+A **monster behavior learning and move-acting** mod (v6.3.9) for *Monster Hunter: World*.
 
 MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin (DLL) with an embedded Lua runtime. It continuously observes monster behavior and damage data during combat, learns single moves and combos that are effective against the player, and then **acts out monster moves** in later fights so that monsters gradually adapt to the player's playstyle.
 
@@ -18,7 +18,7 @@ MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin
 - **Dangerous-action isolation**: `RiskActionPool` / `ForbiddenFSM` / `ForbiddenTHK` filter out moves and states that could soft-lock a monster, enter invincibility frames, or leave combat.
 - **Lightweight persistence**: in-memory only by default; when `persist_to_disk` is explicitly enabled, data is stored per monster ID as versioned Lua files with backup rotation.
 - **In-game log panel**: a D3D11 hook overlay with no external UI library, with Chinese/English switching.
-- **Auto proxy learning**: non-town map changes keep memory and auto-start learning, then auto-run Del after 2 seconds to enter move acting; `F5` toggles one-key auto learning & proxy and prints "One-key auto learning & proxy: ON/OFF" (when off, map changes do not auto-start learning/acting). The four town maps still force-disable learning, clear memory and hot-reload config.
+- **Auto proxy learning**: `F5` toggles one-key auto learning & proxy (**on by default**); non-town map changes keep memory and auto-start learning, and after 2 seconds auto-run Del to enter move acting **only if the current monsters already have learning data** (otherwise stays in learning mode); prints "One-key auto learning & proxy: ON/OFF" (when off, map changes do not auto-start learning/acting). The four town maps still force-disable learning, clear memory and hot-reload config.
 
 ## Modes and Hotkeys
 
@@ -63,7 +63,7 @@ Runtime logs are written to `MHW-AILearn.log` next to the DLL.
 
 ## Configuration
 
-All tunable parameters live in [`scripts/ai/config.lua`](scripts/ai/config.lua): sampling frequency, combo segmentation thresholds, scoring weights, bandit parameters, single-move interception probability, phase profiles, safety guards, data directory and logging. Changes hot-reload when switching to the four town maps (`F5` is now the one-key automation toggle).
+All tunable parameters live in [`scripts/ai/config.lua`](scripts/ai/config.lua): sampling frequency, combo segmentation thresholds, scoring weights, bandit parameters, single-move interception probability, phase profiles, safety guards, data directory and logging. Changes hot-reload when switching to the four town maps (`F5` is the one-key automation toggle, on by default).
 
 Note: runtime scripts are **embedded in the DLL**. After editing anything under `scripts/`, you must regenerate the embedded source and rebuild the DLL for the change to take effect (see "Building from Source" below).
 
