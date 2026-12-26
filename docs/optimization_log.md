@@ -480,6 +480,28 @@
 - 备注：已同步本地三处并提交推送 GitHub。
 - 后续修复（仍 6.6.1）：`System_Fast_ReadParty` 原误用 `MH::Player::PlayerBasePlot`（玩家基址符号）当队伍基址，导致 24 槽读错误内存、SEH 反复异常 → 游戏卡到约 1 秒一帧；已改为 `LuaFast::Read((uintptr_t)0x14500ECA0, base)`（与 `adapter.lua` 的 `PARTY_BASE` 一致）。
 
+## v6.6.2（2026-12-26）
+
+### 高伤复读延迟 3.5s + 按血量阶段递减概率（所有阶段基础 0.52）
+- `scripts/ai/config.lua`：
+  - `micro_repeat_chance_initial = 0.52`（所有阶段初始概率）；
+  - 递减值按四阶段：`micro_repeat_step_benevolent = 0.26`（阶段1）、`wounded = 0.20`（阶段2）、`low_hp = 0.16`（阶段3）、`critical = 0.13`（阶段4）；
+  - `micro_repeat_delay = 3.5`（高伤复读延迟秒数）；
+  - 移除旧的 `micro_repeat_chance_high/low`、`micro_repeat_chance_step_high/low`。
+- `scripts/ai/micro_executor.lua`：`repeatOrRelease` 概率公式改为 `0.52 - repeatCount * step[phase]`（概率 <0 归 0）；触发复读时不再立即写 B，而是设置 `repeat_pending`/`repeat_delay_until = now + 3.5`、释放 busy 并返回；`Micro:update` 空闲路径最前检查等待状态，到点由 `Micro:fireRepeat` 写入 B 并开启新的 B 窗口（等待期间不触发新代理/学习）；复读次数、日志与 `stats.repeats` 在真正执行时更新。
+- 版本：6.6.1 → **6.6.2**（`core.lua`、`CMakeLists.txt`、`README.md`、`README.en.md`）；同步本地三处并推送 GitHub。
+- 检测：全量 Lua 语法检查；离线自检 21/21；临时测试（延迟等待到点执行/等待期间不写 B、阶段递减公式、配置值）；重新生成内嵌脚本并编译 DLL。
+
+## v6.6.3（2026-12-26）
+
+### 异常技能（原灼烧）判定与标签 + 连招复读冷却 2s + 方向门取消
+- 改名：所有用户可见“灼烧”文本/注释改为“异常”（`micro_pool:logBurn` 日志、`log_en.lua` 映射、配置注释）。
+- 异常技能判定：`config.micro_burn_min_duration = 5.0`；`Micro:trackBurn` 记录首次 DoT 时间 `first_dot` 与首次 A→B 候选，只有持续伤害持续达到 5s 才 `noteBurnOnset` 贴标签；延迟二段等短时伤害不再判异常；中断超 `micro_burn_dot_hold`（3s）重置持续计时；`Main:observeCombos` 在持续伤害期间每帧通知 `trackBurn`。
+- 异常技能只打标签不叠加：`burn_weight` 只记 0/1（`noteBurnOnset` / pending 归属 / 池合并均不再 +1/+2/+count 累加）；日志去掉 `+权重`。
+- 连招复读冷却：`Config.repeat_cooldown = 2.0`；`Executor:advance` 复读需满足 `now >= st.repeat_ready_at`，复读后设 `repeat_ready_at = now + 2.0`。
+- 方向权重：`Config.micro_a_dir_weight_gate = false`（取消前/后方向门阈值，不再因方向权重不足跳过/暂停探索）；`micro_a_dir_weight_bonus` 0.15 → 0.05（方向权重仅叠权判断前/后向技能，概率 ±0.05）；前后方向权重都封顶仍由 `aCappedGates` 判为范围技能（左右/未知方位近距离加成保留）。
+- 版本 6.6.2 → 6.6.3；检测：全量 Lua 语法检查、离线自检 21/21、临时测试（5s 判定/延迟二段不判/标签 0-1/配置值/连招复读冷却）、重新生成内嵌脚本并编译 DLL。
+
 ## 历史优化摘要（6.0–6.3.2，简录）
 
 - 日志热路径：复用参数/映射缓冲，去掉格式化 `pcall`，缓存 `LogText`；怪物名 `MonsterNames.localize` 在文本无 `em%d%d%d` 时直接返回。

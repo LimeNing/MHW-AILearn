@@ -5,7 +5,7 @@
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.6.1"
+Core.VERSION = "6.6.3"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。

@@ -27,7 +27,7 @@ return {
     ["[单招] %s 高伤复读 %d"] = "[Single] %s high-damage repeat %d",
     ["[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）"] = "[Single] %s high-damage repeat comboID=%s next=%d (attempt %d, chance=%.2f)",
     ["[单招] 伤害数据异常 当前招=%s→接续招=%s：%d 次命中中 %d 次偏差>%.0f%%（基准=%.3f），重新视为过渡动作"] = "[Single] Damage data error current=%s -> next=%s: %d of %d hits deviate >%.0f%% (baseline=%.3f), reclassified as transition action",
-    ["[单招] 灼烧技能 +%d 连招段ID=%s 当前招=%s→接续招=%s 距离=%s"] = "[Single] DoT skill +%d comboID=%s current=%s -> next=%s distance=%s",
+    ["[单招] 异常技能 连招段ID=%s 当前招=%s→接续招=%s 距离=%s"] = "[Single] Abnormal skill comboID=%s current=%s -> next=%s distance=%s",
     ["[单招] %s 连续成功代理 %d 次，交还 AI %.1fs"] = "[Single] %s controlled %d times in a row, returning to AI for %.1fs",
     ["[单招] 空伤害池加入 当前招=%d（%s）"] = "[Single] Added to no-damage pool current=%d (%s)",
     ["[单招] 空伤害池移除 当前招=%d（%s）"] = "[Single] Removed from no-damage pool current=%d (%s)",

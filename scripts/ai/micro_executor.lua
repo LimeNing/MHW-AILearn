@@ -50,7 +50,7 @@ function Micro:setConfig(config)
     -- 模式选择由启动配置/F12 决定；F9 只更新参数，不覆盖运行时 enabled/paused
 end
 
--- 灼烧/DoT 阈值缓存（配置重载时清空重建），避免每帧 tonumber/配置表查询
+-- 异常/DoT 阈值缓存（配置重载时清空重建），避免每帧 tonumber/配置表查询
 function Micro:burnConfig()
     local c = self._burnConfig
     if c then return c end
@@ -59,6 +59,7 @@ function Micro:burnConfig()
         threshold = tonumber(cfg.micro_burn_threshold) or 0.005,
         dotHold = tonumber(cfg.micro_burn_dot_hold) or 3.0,
         hold = tonumber(cfg.micro_burn_hold) or 10.0,
+        minDuration = tonumber(cfg.micro_burn_min_duration) or 5.0,
     }
     self._burnConfig = c
     return c
@@ -285,7 +286,7 @@ end
 -- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
 function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
     pool = pool or self:pickPool(flying, context)
-    -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升灼烧标签技能概率）
+    -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升异常标签技能概率）
     if type(context) == "table" then
         local bs = self.burn_states and self.burn_states[mon.ptr]
         context.dot_active = bs ~= nil and bs.dot_active == true
@@ -526,7 +527,7 @@ function Micro:trackTransition(mon, player, state, now)
     end
     -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
     -- 多人模式下的 mon.party_p_loss 是已过滤 DoT 的队伍直接伤害，同样算命中；
-    -- 中毒/灼烧等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
+    -- 中毒/异常等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
     local direct = player and player.direct_p_loss
     local localLoss
     if direct ~= nil then
@@ -625,6 +626,34 @@ function Micro:settleTransition(mon, a_fsm, state, now, takeover)
     if tpOn then tp:markNoHit(mon.mon_id, a_fsm) end
 end
 
+-- 高伤复读延迟到点执行：写入 B 并开启新的 B 窗口（等待期间 state.busy=false，不触发新代理）
+function Micro:fireRepeat(state, mon, now)
+    local cfg = self.config
+    if not self:write(mon, state.b) then return false end
+    state.repeat_pending = nil
+    state.repeat_delay_until = nil
+    local chance = state.repeat_pending_chance or 0
+    state.repeat_pending_chance = nil
+    self:setBusy(state, true)
+    state.expected = state.b
+    state.start = now
+    state.read_after = now + (cfg.micro_read_delay or 2.3)
+    state.learn_until = now + (cfg.micro_learn_window or 2.6)
+    state.p_acc = 0
+    state.m_acc = 0
+    state.party_acc = 0
+    state.party_distances = nil
+    state.seen_b = false
+    local repeatCount = state.repeat_count or 0
+    state.repeat_count = repeatCount + 1
+    self.stats.repeats = self.stats.repeats + 1
+    self.log:info("micro_repeat_" .. tostring(mon.mon_id),
+        "[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）",
+        tostring(mon.mon_id), SkillUtil.comboId(mon.mon_id, state.a, state.b),
+        state.b, state.repeat_count, chance)
+    return true
+end
+
 function Micro:repeatOrRelease(state, mon, now)
     local cfg = self.config
     local p = self.core.clamp(state.p_acc or 0, 0, 1)
@@ -675,20 +704,21 @@ function Micro:repeatOrRelease(state, mon, now)
         self:recordKindHit(mon, state, now)
     end
 
-    -- 高伤复读概率递减（按血量阶段分两组）：
-    --   前两档（benevolent/wounded，血量 >55%）：基础 0.30，每复读一次 -0.10；
-    --   后两档（low_hp/critical，血量 <=55%）：基础 0.45，每复读一次 -0.15；
+    -- 高伤复读概率：所有阶段初始 0.52，仅递减值按血量阶段不同
+    --   阶段1 benevolent -0.26 / 阶段2 wounded -0.20 / 阶段3 low_hp -0.16 / 阶段4 critical -0.13
     -- 移除次数上限，概率降到 0 即停止
     local repeatCount = state.repeat_count or 0
     local phaseName = self:phaseOf(mon)
-    local lowHp = (phaseName == "low_hp" or phaseName == "critical")
-    local baseChance, stepChance
-    if lowHp then
-        baseChance = tonumber(cfg.micro_repeat_chance_low) or 0.45
-        stepChance = tonumber(cfg.micro_repeat_chance_step_low) or 0.15
+    local baseChance = tonumber(cfg.micro_repeat_chance_initial) or 0.52
+    local stepChance
+    if phaseName == "wounded" then
+        stepChance = tonumber(cfg.micro_repeat_step_wounded) or 0.20
+    elseif phaseName == "low_hp" then
+        stepChance = tonumber(cfg.micro_repeat_step_low_hp) or 0.16
+    elseif phaseName == "critical" then
+        stepChance = tonumber(cfg.micro_repeat_step_critical) or 0.13
     else
-        baseChance = tonumber(cfg.micro_repeat_chance_high) or 0.30
-        stepChance = tonumber(cfg.micro_repeat_chance_step_high) or 0.10
+        stepChance = tonumber(cfg.micro_repeat_step_benevolent) or 0.26
     end
     local repeatChance = baseChance - repeatCount * stepChance
     if repeatChance < 0 then repeatChance = 0 end
@@ -699,24 +729,13 @@ function Micro:repeatOrRelease(state, mon, now)
         and p >= (cfg.micro_repeat_damage or 0.25)
         and repeatChance > 0
         and not state.is_bridge
-        and math.random() < repeatChance
-        and self:write(mon, state.b) then
-        self:setBusy(state, true)
-        state.expected = state.b
-        state.start = now
-        state.read_after = now + (cfg.micro_read_delay or 2.3)
-        state.learn_until = now + (cfg.micro_learn_window or 2.6)
-        state.p_acc = 0
-        state.m_acc = 0
-        state.party_acc = 0
-        state.party_distances = nil
-        state.seen_b = false
-        state.repeat_count = repeatCount + 1
-        self.stats.repeats = self.stats.repeats + 1
-        self.log:info("micro_repeat_" .. tostring(mon.mon_id),
-            "[单招] %s 高伤复读 连招段ID=%s 接续招=%d（第%d次，本次概率=%.2f）",
-            tostring(mon.mon_id), SkillUtil.comboId(mon.mon_id, state.a, state.b),
-            state.b, state.repeat_count, repeatChance)
+        and math.random() < repeatChance then
+        -- 高伤复读延迟：delay 秒后再写入 B 复读（等待期间释放 busy、不触发新代理/学习）
+        self:setBusy(state, false)
+        state.expected = nil
+        state.repeat_pending = true
+        state.repeat_delay_until = now + (cfg.micro_repeat_delay or 3.5)
+        state.repeat_pending_chance = repeatChance
         return
     end
 
@@ -792,8 +811,8 @@ function Micro:hasBusy()
     return (self._busy_count or 0) > 0
 end
 
--- 灼烧/中毒等持续伤害（DoT）标签：
---   玩家原本不处于持续掉血状态 -> 首次检测到 DoT 时给当时第一招（A→B）贴灼烧标签（+burn_weight）；
+-- 异常/中毒等持续伤害（DoT）标签：
+--   玩家原本不处于持续掉血状态 -> 首次检测到 DoT 时给当时第一招（A→B）贴异常标签（+burn_weight）；
 --   持续掉血期间后续不再增加；退出异常后标签学习冷却 micro_burn_hold（10s）才重新识别，避免数据污染。
 --   dot_active 表示当前仍有持续掉血异常（micro_burn_dot_hold 窗口），供 +0.05 概率加成判定。
 function Micro:trackBurn(mon, player, state, now)
@@ -806,13 +825,13 @@ function Micro:trackBurn(mon, player, state, now)
     local bs = burnStates[mon.ptr]
     if not bs and dot <= 0 then return end
     local c = self:burnConfig()
-    -- 高频快速路径：无 DoT 且此前没有任何异常状态记录时直接返回
     if dot < c.threshold then
         if not bs or (not bs.active and not bs.dot_active) then return end
-        -- 不处于持续掉血状态：短窗口后视为退出异常（概率加成条件）；冷却到期后才允许重新学习标签
         local idle = now - (bs.last_dot or 0)
         if bs.dot_active and idle >= c.dotHold then
             bs.dot_active = false
+            bs.first_dot = nil
+            bs.cand_a, bs.cand_b = nil, nil
         end
         if bs.active and idle >= c.hold then
             bs.active = false
@@ -826,23 +845,29 @@ function Micro:trackBurn(mon, player, state, now)
     bs.last_dot = now
     bs.dot_active = true
     if bs.active then return end
-    -- 当前第一招：优先代理窗口的 A→B；空闲/观察期用上一招→当前招
-    local a, b
-    if state and state.busy then
-        a, b = state.a, state.b or state.expected
-    elseif state then
-        a, b = state.last_fsm, mon.fsm
+    -- 首次出现 DoT：记录起始时间与首次 A→B 候选；候选缺失时在后续掉血帧补取
+    if not bs.first_dot then bs.first_dot = now end
+    if not bs.cand_a or not bs.cand_b then
+        local a, b
+        if state and state.busy then
+            a, b = state.a, state.b or state.expected
+        elseif state then
+            a, b = state.last_fsm, mon.fsm
+        end
+        if type(a) == "number" and type(b) == "number" and a ~= b then
+            bs.cand_a, bs.cand_b = a, b
+        end
     end
-    if type(a) ~= "number" or type(b) ~= "number" or a == b then
-        return -- 尚未形成 A→B 段，不占用本次识别机会
-    end
+    -- 只有持续伤害持续达到 micro_burn_min_duration（默认 5s）才判定为异常技能；延迟二段等短时伤害不判
+    if (now - bs.first_dot) < c.minDuration then return end
+    if type(bs.cand_a) ~= "number" or type(bs.cand_b) ~= "number" then return end
     bs.active = true
     local flying = self:flyingNow(mon)
     local context = self:contextOf(mon, player, now)
     self:applyHealFocus(mon, context)
     local pool = self:pickPool(flying, context)
     if pool and pool.noteBurnOnset then
-        pool:noteBurnOnset(mon.mon_id, a, b, context)
+        pool:noteBurnOnset(mon.mon_id, bs.cand_a, bs.cand_b, context)
     end
 end
 
@@ -857,7 +882,7 @@ function Micro:update(mon, player, now, allowNew)
     end
 
     local state = self.states[mon.ptr]
-    -- 灼烧/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
+    -- 异常/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
     local burnState = self.burn_states and self.burn_states[mon.ptr]
     if mon.is_target ~= false
         and ((player and (player.dot_p_loss or 0) > 0)
@@ -917,6 +942,14 @@ function Micro:update(mon, player, now, allowNew)
     if mon.is_target == false then return end
 
     if not self.enabled or self.paused then return end
+
+    -- 高伤复读延迟等待：到点后再写入 B 并开启新的 B 窗口；等待期间不触发新代理/学习
+    if state and state.repeat_pending then
+        if now >= (state.repeat_delay_until or 0) then
+            self:fireRepeat(state, mon, now)
+        end
+        return
+    end
 
     -- 过渡动作池：空闲阶段跟踪当前 A 的完整出招（无命中无伤害入池；造成伤害移出）
     if not state then

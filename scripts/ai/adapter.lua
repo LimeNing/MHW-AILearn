@@ -506,7 +506,7 @@ function Adapter:playerActionChanged(ptr, now, snap)
 end
 
 -- 本地玩家掉血处理：只有伴随受击/代理动作切入（或仍在受击保持窗口内）的掉血才算直接伤害
--- DoT（中毒/灼烧等）通常不改变玩家动作状态，因此不会进入 direct_p_loss
+-- DoT（中毒/异常等）通常不改变玩家动作状态，因此不会进入 direct_p_loss
 function Adapter:applyDirectPlayerLoss(out, delta, actionChanged, now)
     if not delta or delta <= 0 then return end
     out.p_loss = self.core.clamp(delta, 0, 1)

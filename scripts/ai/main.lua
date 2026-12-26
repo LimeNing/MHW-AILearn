@@ -660,13 +660,12 @@ function Main:observeCombos(mon, player, now)
         return
     end
 
-    -- 灼烧/中毒 DoT 首次招式识别（学习观察路径）：只认“无持续掉血→有”的首次 A→B 段；
+    -- 异常/中毒 DoT 首次招式识别（学习观察路径）：只认“无持续掉血→有”的首次 A→B 段；
     -- 无 DoT 时也通知，用于在保持时间后复位持续掉血状态
     local dot = tonumber(player and player.dot_p_loss) or 0
     if dot >= (self.config.micro_burn_threshold or 0.005) then
-        if s.prev and s.cur and s.prev ~= s.cur then
-            self.micro:trackBurn(mon, player, { last_fsm = s.prev }, now)
-        end
+        -- 异常技能判定：持续伤害期间每帧通知 trackBurn（累计持续时长，≥5s 才贴标签）
+        self.micro:trackBurn(mon, player, { last_fsm = s.prev or s.cur }, now)
     elseif self.micro.burn_states and self.micro.burn_states[mon.ptr] then
         -- 无 DoT 时只在存在异常状态记录时通知，用于冷却/复位
         self.micro:trackBurn(mon, player, nil, now)
@@ -892,7 +891,7 @@ function Main:sample(now)
     self:logRawMonsterIds(self.last_monsters)
 
     -- 多人：只归给一只离受击队友最近的怪；距离按“怪物→最近/最远受击队友”分别记录对应池；
-    -- 只使用直接伤害（排除中毒/灼烧等 DoT）
+    -- 只使用直接伤害（排除中毒/异常等 DoT）
     local partyLoss, partyDirect = self:partyLossForSample()
     local partyDmg = tonumber(partyDirect) or 0
     if partyLoss ~= nil then
@@ -1036,7 +1035,7 @@ function Main:microFrame(now, allowNew)
         local dot = (partyLoss or 0) - (partyDirect or 0)
         player.dot_p_loss = dot > 0 and dot or 0
     else
-        -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/灼烧 DoT）
+        -- 非队伍/读不到队伍：本地路径同样只使用直接受击伤害（排除中毒/异常 DoT）
         player.p_loss = player.direct_p_loss or 0
     end
     local monsters = self._micro_monsters

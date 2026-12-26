@@ -98,7 +98,7 @@ local function mergeLegacyPool(dst, src)
             cur.observe_samples = (cur.observe_samples or 0) + (tonumber(entry.observe_samples) or 0)
             cur.observe_hits = (cur.observe_hits or 0) + (tonumber(entry.observe_hits) or 0)
             cur.observe_p = (cur.observe_p or 0) + (tonumber(entry.observe_p) or 0)
-            cur.burn_weight = (cur.burn_weight or 0) + (tonumber(entry.burn_weight) or 0)
+            if (tonumber(entry.burn_weight) or 0) > 0 then cur.burn_weight = 1 end
             if type(entry.dir_weights) == "table" then
                 cur.dir_weights = cur.dir_weights or {}
                 for dk, dv in pairs(entry.dir_weights) do
@@ -503,7 +503,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
             if context and context.player_react then
                 mult = mult * (cfg.micro_damage_react_mult or 1.2)
             end
-            -- 灼烧类技能只记为特殊技能权重（burn_weight），不参与出招评分；
+            -- 异常类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
             damageBonus = damageBonus * mult
             -- 本阶段招式优先：恶意标签 +micro_kind_weight；善良标签模糊加权 +micro_kind_cross_weight（0.6）
@@ -535,7 +535,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
         weights[i] = exploration * invN + (1 - exploration) * p
     end
 
-    -- 灼烧标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
+    -- 异常标签特殊技能：不改评分权重；仅当玩家当前没有持续掉血异常状态时，
     -- 在最终出招概率上绝对 +micro_burn_prob_bonus（从其他候选按比例扣除）
     local taggedCount, taggedSum = 0, 0
     for i = 1, n do
@@ -646,7 +646,7 @@ local function mergeInto(dst, src)
     dst.player_loss = (dst.player_loss or 0) + (tonumber(src.player_loss) or 0)
     dst.monster_loss = (dst.monster_loss or 0) + (tonumber(src.monster_loss) or 0)
     dst.bursts = (dst.bursts or 0) + (tonumber(src.bursts) or 0)
-    dst.burn_weight = (dst.burn_weight or 0) + (tonumber(src.burn_weight) or 0)
+    if (tonumber(src.burn_weight) or 0) > 0 then dst.burn_weight = 1 end
     local maxHit = tonumber(src.max_hit) or 0
     if maxHit > (tonumber(dst.max_hit) or 0) then dst.max_hit = maxHit end
 
@@ -1235,13 +1235,12 @@ function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
     return true
 end
 
--- 灼烧/中毒等持续伤害（DoT）识别记录：只登记“首次出现的第一招”。
+-- 异常/中毒等持续伤害（DoT）识别记录：只登记“首次出现的第一招”。
 -- 当前距离池已有该 A→B 条目则立即 +burn_weight；否则暂存，等该条目下次学习写入时归属。
 function Pool:logBurn(mon_id, a_fsm, b_fsm, entry, context)
     if not self.log then return end
     self.log:info("micro_burn_" .. tostring(mon_id) .. "_" .. tostring(a_fsm) .. "_" .. tostring(b_fsm),
-        "[单招] 灼烧技能 +%d 连招段ID=%s 当前招=%s→接续招=%s 距离=%s",
-        tonumber(entry.burn_weight) or 0,
+        "[单招] 异常技能 连招段ID=%s 当前招=%s→接续招=%s 距离=%s",
         tostring(entry.id or SkillUtil.comboId(mon_id, a_fsm, b_fsm)),
         tostring(a_fsm), tostring(b_fsm),
         context and context.distance or "?")
@@ -1255,7 +1254,7 @@ function Pool:noteBurnOnset(mon_id, a_fsm, b_fsm, context)
     local pool = type(row) == "table" and row[dist] or nil
     local entry = type(pool) == "table" and pool[b_fsm] or nil
     if type(entry) == "table" then
-        entry.burn_weight = (tonumber(entry.burn_weight) or 0) + 1
+        entry.burn_weight = 1
         data.version = (data.version or 0) + 1
         data.dirty = true
         self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
@@ -1274,10 +1273,10 @@ function Pool:noteBurnOnset(mon_id, a_fsm, b_fsm, context)
     local key = tostring(a_fsm) .. "-" .. tostring(b_fsm)
     local item = list[key]
     if not item then
-        item = { a = a_fsm, b = b_fsm, count = 0, dist = dist }
+        item = { a = a_fsm, b = b_fsm, tag = true, dist = dist }
         list[key] = item
     end
-    item.count = item.count + 1
+    item.tag = true
     item.dist = dist
 end
 
@@ -1334,7 +1333,7 @@ function Pool:observe(mon_id, a_fsm, b_fsm, player_loss, monster_loss, confidenc
             local pkey = tostring(a_fsm) .. "-" .. tostring(b_fsm)
             local item = list[pkey]
             if item then
-                entry.burn_weight = (tonumber(entry.burn_weight) or 0) + (tonumber(item.count) or 1)
+                entry.burn_weight = 1
                 list[pkey] = nil
                 self:logBurn(mon_id, a_fsm, b_fsm, entry, context)
             end

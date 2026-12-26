@@ -88,6 +88,7 @@ Config.fixed_sample_every_n_frames = 10 -- 固定模式边学时的采样间隔�
 Config.repeat_chance = 0            -- 普通命中后复读上一招的概率（严格连招默认关闭）
 Config.repeat_high_damage = 0.25    -- 单招累计打掉玩家该比例即视为高伤
 Config.repeat_high_damage_chance = 0.5 -- 高伤后复读该招的概率（每招最多一次）
+Config.repeat_cooldown = 2.0        -- 连招复读冷却（秒）：复读后需等待该时长才能再次复读
 Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理的概率
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
@@ -131,22 +132,24 @@ Config.micro_a_idle_step = 1         -- A 自然出招未命中一次增加的�
 Config.micro_a_damage_cap = 51       -- A 攻击（伤害动作）权重上限（0-51）
 Config.micro_a_idle_cap = 50         -- A 待机动作权重上限（0-50）
 -- A 方向权重（仅前/后两个方向）：仿攻击/待机两个权重计数；前方 20-160°，后方 210-310°
-Config.micro_a_dir_weight_gate = true -- 方向权重门：当前玩家方向（前/后）对应方向权重占比达标才允许代理
+Config.micro_a_dir_weight_gate = false -- 方向权重门：关闭（前后方向权重不设门阈值/不因此跳过探索，只叠权判断前/后向技能）
 Config.micro_a_dir_min_samples = 5    -- 方向明确样本（前方+后方）达到该值才判定方向权重门
 Config.micro_a_dir_ratio_threshold = 0.5 -- 当前方向权重 / (前方+后方) >= 该值才允许代理
 Config.micro_a_dir_unknown_allow = false -- 方向样本不足时是否允许代理（同攻击/待机未知门）
 Config.micro_a_dir_step = 1           -- 每个 A 在玩家对应方向出招一次，对应方向权重增加量
 Config.micro_a_front_cap = 50         -- 前方权重上限（0-50）
 Config.micro_a_back_cap = 51          -- 后方权重上限（0-51）
-Config.micro_a_dir_weight_bonus = 0.15 -- 方向权重对代理概率的模糊加权强度（±）
+Config.micro_a_dir_weight_bonus = 0.05 -- 方向权重对代理概率的模糊加权强度（±0.05；只叠权判断前/后向，不做门阈值）
 Config.micro_a_aoe_distance = 1000    -- 范围技能额外出招权重生效距离上限（0-1000）
 Config.micro_a_aoe_weight_bonus = 0.15 -- 玩家不在前/后方位且近距离时，范围技能出招概率加成
 Config.micro_learn_window = 2.6      -- 写入 B 后的学习窗口/超时结算（秒；须大于 micro_read_delay，给延迟读取留余量）
 Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
-Config.micro_repeat_chance_high = 0.30      -- 高血量阶段（benevolent/wounded）B 高伤后复读初始概率
-Config.micro_repeat_chance_step_high = 0.10 -- 高血量阶段每复读一次概率递减量
-Config.micro_repeat_chance_low = 0.45       -- 低血量阶段（low_hp/critical）B 高伤后复读初始概率
-Config.micro_repeat_chance_step_low = 0.15  -- 低血量阶段每复读一次概率递减量
+Config.micro_repeat_chance_initial = 0.52  -- 所有血量阶段高伤复读初始概率（阶段只影响递减值）
+Config.micro_repeat_step_benevolent = 0.26 -- 阶段1（benevolent，>70%）每复读一次递减量
+Config.micro_repeat_step_wounded = 0.20    -- 阶段2（wounded，<=70%）每复读一次递减量
+Config.micro_repeat_step_low_hp = 0.16     -- 阶段3（low_hp，<=55%）每复读一次递减量
+Config.micro_repeat_step_critical = 0.13   -- 阶段4（critical，<=25%）每复读一次递减量
+Config.micro_repeat_delay = 3.5      -- 高伤复读延迟（秒）：到点后再写入 B 复读
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
 -- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
 -- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
@@ -191,12 +194,13 @@ Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加�
 Config.micro_kind_weight = 1.0        -- 本阶段标签招式（善良/恶意）的出招优先加成
 Config.micro_kind_cross_weight = 0.6  -- 恶意阶段给善良标签招式的模糊加权
 Config.micro_kind_evil_cross_weight = 0.3 -- 善良阶段给恶意标签招式的模糊加权
--- 灼烧/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
+-- 异常/中毒等持续伤害（DoT）技能：首次出现时只识别当时的第一招并计入特殊技能权重 burn_weight，同一持续期间后续不算；
 -- 该权重仅记录，不参与出招评分
 Config.micro_burn_threshold = 0.005   -- 非直接掉血达到该值视为 DoT 出现
+Config.micro_burn_min_duration = 5.0  -- 持续伤害持续达到该时长（秒）才判定为异常技能（延迟二段等短时伤害不算）
 Config.micro_burn_dot_hold = 3.0      -- 最近一次 DoT 掉血后超过该时长视为已退出持续掉血异常（用于 +0.05 概率加成判定）
 Config.micro_burn_hold = 10.0         -- 退出持续掉血异常后的标签学习冷却（秒），冷却结束后再进入才重新识别起始招
-Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：灼烧标签技能最终出招概率绝对 +0.05（不影响评分权重）
+Config.micro_burn_prob_bonus = 0.05   -- 玩家无持续掉血异常状态时：异常标签技能最终出招概率绝对 +0.05（不影响评分权重）
 Config.micro_kind_good_step = 2       -- 命中但无直接伤害：善良竞速权重 +2
 Config.micro_kind_evil_step = 1       -- 造成直接伤害：恶意竞速权重 +1
 Config.micro_kind_good_cap = 51       -- 善良竞速权重封顶（先到者标记为善良招式）
