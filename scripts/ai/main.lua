@@ -28,6 +28,7 @@ local Adapter = require("ai.adapter")
 local Report = require("ai.report")
 local SkillUtil = require("ai.skill_util")
 local LogText = require("ai.log_text")
+local MonsterNames = require("ai.monster_names")
 
 local Main = {}
 Main.VERSION = Core.VERSION
@@ -1207,14 +1208,14 @@ function Main:fixedStatus(now)
             local ctx = self.micro:contextOf(mon, p, now)
             zh[#zh + 1] = string.format(
                 "  %s | 阶段=%s 方向=%s 距离=%d(%s) | 招式状态=%d 进度=%.2f | 池=%d键/%d候选/%.0f样本 | %s",
-                tostring(snap.mon_id), LogText.phaseName(phase, false),
+                MonsterNames.display(snap.mon_id, false), LogText.phaseName(phase, false),
                 LogText.directionName(ctx and ctx.direction, false),
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
                 ps.keys, ps.candidates, ps.samples, stateZh)
             en[#en + 1] = string.format(
                 "  %s | phase=%s direction=%s distance=%d(%s) | move state=%d progress=%.2f | pool=%d keys/%d candidates/%.0f samples | %s",
-                tostring(snap.mon_id), LogText.phaseName(phase, true),
+                MonsterNames.display(snap.mon_id, true), LogText.phaseName(phase, true),
                 LogText.directionName(ctx and ctx.direction, true),
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
@@ -1271,14 +1272,14 @@ function Main:fixedStatus(now)
         local starter = policy and policy.starter_map and policy.starter_map[mon.fsm] ~= nil
         zh[#zh + 1] = string.format(
             "  %s | 招式状态=%d 距离=%d | 连招=%d | %s%s",
-            tostring(mon.mon_id), mon.fsm, math.floor(mon.distance or 0),
+            MonsterNames.display(mon.mon_id, false), mon.fsm, math.floor(mon.distance or 0),
             policy and #policy.combos or 0,
             stateZh,
             starter and "  [当前招可起手]" or ""
         )
         en[#en + 1] = string.format(
             "  %s | move state=%d distance=%d | combos=%d | %s%s",
-            tostring(mon.mon_id), mon.fsm, math.floor(mon.distance or 0),
+            MonsterNames.display(mon.mon_id, true), mon.fsm, math.floor(mon.distance or 0),
             policy and #policy.combos or 0,
             stateEn,
             starter and "  [current move can start]" or ""

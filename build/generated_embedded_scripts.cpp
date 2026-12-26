@@ -1254,7 +1254,8 @@ function Adapter:monsterId(ptr)
     -- 每次都重读：指针可能在同一帧内被新怪物复用，缓存会串数据
     local id, idOk = read(ptr + 0x12280, "int")
     local sub = read(ptr + 0x12288, "int")
-    if not idOk or id <= 0 or id > 99999 then return nil end
+    -- 注意：游戏怪物 ID 可以为 0（如蛮颚龙 em100_00 的 ID=0），不能把 0 判为无效
+    if not idOk or id < 0 or id > 99999 then return nil end
 
     local info = { id = id, sub = sub or 0 }
     self.id_cache[ptr] = info
@@ -1885,8 +1886,9 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.1"
+Core.VERSION = "6.3.2"
 local LogEn = require("ai.log_en")
+local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
 Core.diskEnabled = false
 
@@ -2126,9 +2128,15 @@ function Log:emit(level, key, fmt, ...)
     local count = select("#", ...)
     local args = scratchArgs
     for i = 1, count do args[i] = select(i, ...) end
-    local bodyZh = formatLocalized(fmt, count, args, false)
+    local bodyZh = MonsterNames.localize(formatLocalized(fmt, count, args, false), false)
     local enFmt = LogEn[fmt]
-    local bodyEn = enFmt and formatLocalized(enFmt, count, args, true) or bodyZh
+    local bodyEn
+    if enFmt then
+        bodyEn = MonsterNames.localize(formatLocalized(enFmt, count, args, true), true)
+    else
+        -- 没有英文模板时：格式文本保持原样，但 LogText 参数与怪物名仍按英文输出
+        bodyEn = MonsterNames.localize(formatLocalized(fmt, count, args, true), true)
+    end
     local tagZh, tagEn = "", ""
     if level == 1 then
         tagZh, tagEn = "[错误] ", "[Error] "
@@ -3876,6 +3884,7 @@ local Adapter = require("ai.adapter")
 local Report = require("ai.report")
 local SkillUtil = require("ai.skill_util")
 local LogText = require("ai.log_text")
+local MonsterNames = require("ai.monster_names")
 
 local Main = {}
 Main.VERSION = Core.VERSION
@@ -5055,14 +5064,14 @@ function Main:fixedStatus(now)
             local ctx = self.micro:contextOf(mon, p, now)
             zh[#zh + 1] = string.format(
                 "  %s | 阶段=%s 方向=%s 距离=%d(%s) | 招式状态=%d 进度=%.2f | 池=%d键/%d候选/%.0f样本 | %s",
-                tostring(snap.mon_id), LogText.phaseName(phase, false),
+                MonsterNames.display(snap.mon_id, false), LogText.phaseName(phase, false),
                 LogText.directionName(ctx and ctx.direction, false),
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
                 ps.keys, ps.candidates, ps.samples, stateZh)
             en[#en + 1] = string.format(
                 "  %s | phase=%s direction=%s distance=%d(%s) | move state=%d progress=%.2f | pool=%d keys/%d candidates/%.0f samples | %s",
-                tostring(snap.mon_id), LogText.phaseName(phase, true),
+                MonsterNames.display(snap.mon_id, true), LogText.phaseName(phase, true),
                 LogText.directionName(ctx and ctx.direction, true),
                 math.floor(mon.distance or 0), ctx and ctx.distance or "?",
                 mon.fsm or 0, tonumber(mon.progress) or 0,
@@ -5119,14 +5128,14 @@ function Main:fixedStatus(now)
         local starter = policy and policy.starter_map and policy.starter_map[mon.fsm] ~= nil
         zh[#zh + 1] = string.format(
             "  %s | 招式状态=%d 距离=%d | 连招=%d | %s%s",
-            tostring(mon.mon_id), mon.fsm, math.floor(mon.distance or 0),
+            MonsterNames.display(mon.mon_id, false), mon.fsm, math.floor(mon.distance or 0),
             policy and #policy.combos or 0,
             stateZh,
             starter and "  [当前招可起手]" or ""
         )
         en[#en + 1] = string.format(
             "  %s | move state=%d distance=%d | combos=%d | %s%s",
-            tostring(mon.mon_id), mon.fsm, math.floor(mon.distance or 0),
+            MonsterNames.display(mon.mon_id, true), mon.fsm, math.floor(mon.distance or 0),
             policy and #policy.combos or 0,
             stateEn,
             starter and "  [current move can start]" or ""
@@ -8239,7 +8248,154 @@ end
 
 return Miner
 )MHWS_13_END";
-static const char kFileData14[] = R"MHWS_14_END(-- ai/policy.lua
+static const char kFileData14[] = R"MHWS_14_END(-- ai/monster_names.lua
+-- 怪物名称对照表：由 MHWI任务相关数据表 by 白猫.xlsx 的 Monsters(boss) / Monsters(zako) 生成。
+-- key = 游戏怪物 ID（十进制；日志 mon_id 中 em 后的三位数值，等于 Excel "Hex值" 的十六进制转十进制）
+-- value = { 中文名, 英文名, 解包目录(参考) }
+local MonsterNames = {}
+
+MonsterNames.names = {
+    [0] = { "蛮颚龙", "Anjanath", "em100_00" }, -- 0x00 Monsters(boss)
+    [1] = { "火龙", "Rathalos", "em002_00" }, -- 0x01 Monsters(boss)
+    [2] = { "草食龙", "[s] Aptonoth", "ems001_00" }, -- 0x02 Monsters(zako)
+    [3] = { "贼龙", "[s] Jagras", "ems049_00" }, -- 0x03 Monsters(zako)
+    [4] = { "熔山龙", "Zorah Magdaros", "em106_00" }, -- 0x04 Monsters(boss)
+    [5] = { "香菇猪", "[s] Mosswine", "ems004_00" }, -- 0x05 Monsters(zako)
+    [6] = { "咬鱼", "[s] Gajau", "ems029_00" }, -- 0x06 Monsters(zako)
+    [7] = { "大贼龙", "Great Jagras", "em101_00" }, -- 0x07 Monsters(boss)
+    [8] = { "冠突龙♂", "[s] Kestodon M", "ems051_00" }, -- 0x08 Monsters(zako)
+    [9] = { "雌火龙", "Rathian", "em001_00" }, -- 0x09 Monsters(boss)
+    [10] = { "樱火龙", "Pink Rathian", "em001_01" }, -- 0x0A Monsters(boss)
+    [11] = { "苍火龙", "Azure Rathalos", "em002_01" }, -- 0x0B Monsters(boss)
+    [12] = { "角龙", "Diablos", "em007_00" }, -- 0x0C Monsters(boss)
+    [13] = { "黑角龙", "Black Diablos", "em007_01" }, -- 0x0D Monsters(boss)
+    [14] = { "麒麟", "Kirin", "em011_00" }, -- 0x0E Monsters(boss)
+    [15] = { "贝希摩斯", "Behemoth", "em121_00" }, -- 0x0F Monsters(boss)
+    [16] = { "钢龙", "Kushala Daora", "em024_00" }, -- 0x10 Monsters(boss)
+    [17] = { "炎妃龙", "Lunastra", "em026_00" }, -- 0x11 Monsters(boss)
+    [18] = { "炎王龙", "Teostra", "em027_00" }, -- 0x12 Monsters(boss)
+    [19] = { "熔岩龙", "Lavasioth", "em036_00" }, -- 0x13 Monsters(boss)
+    [20] = { "恐暴龙", "Deviljho", "em043_00" }, -- 0x14 Monsters(boss)
+    [21] = { "土砂龙", "Barroth", "em044_00" }, -- 0x15 Monsters(boss)
+    [22] = { "爆锤龙", "Uragaan", "em045_00" }, -- 0x16 Monsters(boss)
+    [23] = { "鹿首精", "Leshen", "em127_00" }, -- 0x17 Monsters(boss)
+    [24] = { "毒妖鸟", "Pukei-Pukei", "em102_00" }, -- 0x18 Monsters(boss)
+    [25] = { "灭尽龙", "Nergigante", "em103_00" }, -- 0x19 Monsters(boss)
+    [26] = { "冥灯龙", "Xeno'Jiiva", "em105_00" }, -- 0x1A Monsters(boss)
+    [27] = { "骚鸟", "Kulu-Ya-Ku", "em107_00" }, -- 0x1B Monsters(boss)
+    [28] = { "眩鸟", "Tzitzi-Ya-Ku", "em120_00" }, -- 0x1C Monsters(boss)
+    [29] = { "泥鱼龙", "Jyuratodus", "em108_00" }, -- 0x1D Monsters(boss)
+    [30] = { "飞雷龙", "Tobi-Kadachi", "em109_00" }, -- 0x1E Monsters(boss)
+    [31] = { "浮空龙", "Paolumu", "em110_00" }, -- 0x1F Monsters(boss)
+    [32] = { "风漂龙", "Legiana", "em111_00" }, -- 0x20 Monsters(boss)
+    [33] = { "大痹贼龙", "Great Girros", "em112_00" }, -- 0x21 Monsters(boss)
+    [34] = { "惨爪龙", "Odogaron", "em113_00" }, -- 0x22 Monsters(boss)
+    [35] = { "骨锤龙", "Radobaan", "em114_00" }, -- 0x23 Monsters(boss)
+    [36] = { "尸套龙", "Vaal Hazak", "em115_00" }, -- 0x24 Monsters(boss)
+    [37] = { "岩贼龙", "Dodogama", "em116_00" }, -- 0x25 Monsters(boss)
+    [38] = { "绚辉龙", "Kulve Taroth", "em117_00" }, -- 0x26 Monsters(boss)
+    [39] = { "爆鳞龙", "Bazelgeuse", "em118_00" }, -- 0x27 Monsters(boss)
+    [40] = { "甲壳草食龙", "[s] Apceros", "ems002_00" }, -- 0x28 Monsters(zako)
+    [41] = { "精灵鹿", "[s] Kelbi M", "ems003_00" }, -- 0x29 Monsters(zako)
+    [42] = { "精灵鹿", "[s[ Kelbi F", "ems003_05" }, -- 0x2A Monsters(zako)
+    [43] = { "巨甲虫", "[s] Hornetaur", "ems005_00" }, -- 0x2B Monsters(zako)
+    [44] = { "巨峰", "[s] Vespoid", "ems006_00" }, -- 0x2C Monsters(zako)
+    [45] = { "行翼龙", "[s] Mernos", "ems050_00" }, -- 0x2D Monsters(zako)
+    [46] = { "冠突龙♀", "[s] Kestodon F", "ems051_05" }, -- 0x2E Monsters(zako)
+    [47] = { "芳翼龙", "[s] Raphinos", "ems053_00" }, -- 0x2F Monsters(zako)
+    [48] = { "猫蜥龙", "[s] Shamos", "ems054_00" }, -- 0x30 Monsters(zako)
+    [49] = { "酸翼龙", "[s] Barnos", "ems055_00" }, -- 0x31 Monsters(zako)
+    [50] = { "痹贼龙", "[s] Girros", "ems056_00" }, -- 0x32 Monsters(zako)
+    [51] = { "古代鹿首精", "Ancient Leshen", "em127_01" }, -- 0x33 Monsters(boss)
+    [52] = { "突击龙", "[s] Gastodon", "ems058_00" }, -- 0x34 Monsters(zako)
+    [53] = { "响翼龙", "[s] Noios", "ems059_00" }, -- 0x35 Monsters(zako)
+    [54] = { "散热器官", "[s] Magmacore 1", "ems060_00" }, -- 0x36 Monsters(zako)
+    [55] = { "×副散热器官", "[s] Magmacore 2", "ems060_01" }, -- 0x37 Monsters(zako)
+    [56] = { "奇面族", "[s] Gajalaka", "ems061_00" }, -- 0x38 Monsters(zako)
+    [57] = { "小木桶", "[s]Small Barrel", "ems062_00" }, -- 0x39 Monsters(zako)
+    [58] = { "大木桶", "[s]Large Barrel", "ems062_01" }, -- 0x3A Monsters(zako)
+    [59] = { "木桩", "[s]Training Pole", "ems062_02" }, -- 0x3B Monsters(zako)
+    [61] = { "轰龙", "Tigrex", "em032_00" }, -- 0x3D Monsters(boss)
+    [62] = { "迅龙", "Nargacuga", "em037_00" }, -- 0x3E Monsters(boss)
+    [63] = { "冰牙龙", "Barioth", "em042_00" }, -- 0x3F Monsters(boss)
+    [64] = { "煌怒恐暴龙", "Savage Deviljho", "em043_05" }, -- 0x40 Monsters(boss)
+    [65] = { "碎龙", "Brachydios", "em063_00" }, -- 0x41 Monsters(boss)
+    [66] = { "斩龙", "Glavenus", "em080_00" }, -- 0x42 Monsters(boss)
+    [67] = { "硫斩龙", "Acidic Glavenus", "em080_01" }, -- 0x43 Monsters(boss)
+    [68] = { "雷颚龙", "Fulgur Anjanath", "em100_01" }, -- 0x44 Monsters(boss)
+    [69] = { "水妖鸟", "Coral Pukei-Pukei", "em102_01" }, -- 0x45 Monsters(boss)
+    [70] = { "歼世灭尽龙", "Ruiner Nergigante", "em103_05" }, -- 0x46 Monsters(boss)
+    [71] = { "痹毒龙", "Viper Tobi-Kadachi", "em109_01" }, -- 0x47 Monsters(boss)
+    [72] = { "浮眠龙", "Nightshade Paolumu", "em110_01" }, -- 0x48 Monsters(boss)
+    [73] = { "霜翼风漂龙", "Shrieking Legiana", "em111_05" }, -- 0x49 Monsters(boss)
+    [74] = { "凶爪龙", "Ebody Odogaron", "em113_01" }, -- 0x4A Monsters(boss)
+    [75] = { "雾瘴尸套龙", "Blackveil Vaal Hazak", "em115_05" }, -- 0x4B Monsters(boss)
+    [76] = { "红莲爆鳞龙", "Seething Bazelgeuse", "em118_05" }, -- 0x4C Monsters(boss)
+    [77] = { "冰鱼龙", "Beotodus", "em122_00" }, -- 0x4D Monsters(boss)
+    [78] = { "猛牛龙", "Banbaro", "em123_00" }, -- 0x4E Monsters(boss)
+    [79] = { "冰呪龙", "Velkhana", "em124_00" }, -- 0x4F Monsters(boss)
+    [80] = { "溟波龙", "Namielle", "em125_00" }, -- 0x50 Monsters(boss)
+    [81] = { "天地煌啼龙", "Shara Ishvalda", "em126_00" }, -- 0x51 Monsters(boss)
+    [82] = { "波波", "[s] Popo", "ems014_00" }, -- 0x52 Monsters(zako)
+    [83] = { "雪鹿", "[s] Anteka", "ems016_00" }, -- 0x53 Monsters(zako)
+    [84] = { "冰豺狼", "[s] Wulg", "ems063_00" }, -- 0x54 Monsters(zako)
+    [85] = { "冬翼龙", "[s] Cortos", "ems064_00" }, -- 0x55 Monsters(zako)
+    [86] = { "兽缠族", "[s] Boaboa", "ems061_01" }, -- 0x56 Monsters(zako)
+    [88] = { "金火龙", "Gold Rathian", "em001_02" }, -- 0x58 Monsters(boss)
+    [89] = { "银火龙", "Silver Rathalos", "em002_02" }, -- 0x59 Monsters(boss)
+    [90] = { "黑狼鸟", "Yian Garuga", "em018_00" }, -- 0x5A Monsters(boss)
+    [91] = { "金狮子", "Rajang", "em023_00" }, -- 0x5B Monsters(boss)
+    [92] = { "激昂金狮子", "Furious Rajang", "em023_05" }, -- 0x5C Monsters(boss)
+    [93] = { "黑轰龙", "Brute Tigrex", "em032_01" }, -- 0x5D Monsters(boss)
+    [94] = { "雷狼龙", "Zinogre", "em057_00" }, -- 0x5E Monsters(boss)
+    [95] = { "狱狼龙", "Stygian Zinogre", "em057_01" }, -- 0x5F Monsters(boss)
+    [96] = { "猛爆碎龙", "Raging Brachydios", "em063_05" }, -- 0x60 Monsters(boss)
+    [97] = { "冥赤龙", "Safi'jiiva", "em104_00" }, -- 0x61 Monsters(boss)
+    [98] = { "训练小车", "[s]Training Cart", "ems062_03" }, -- 0x62 Monsters(zako)
+    [99] = { "战痕黑狼鸟", "Scarred Yian Garuga", "em018_05" }, -- 0x63 Monsters(boss)
+}
+
+local names = MonsterNames.names
+
+-- 解析 mon_id（em000_00 / 连招段ID em063_00:64-87）中的游戏怪物 ID 并返回名称；未收录返回 nil。
+function MonsterNames.name(monId, english)
+    if type(monId) ~= "string" then return nil end
+    local id = tonumber(monId:match("^em(%d%d%d)"))
+    if not id then id = tonumber(monId) end
+    local e = id and names[id]
+    if not e then return nil end
+    return english and e[2] or e[1]
+end
+
+function MonsterNames.display(monId, english)
+    local n = MonsterNames.name(monId, english)
+    if n and n ~= "" then return n end
+    return tostring(monId or "")
+end
+
+local function makeReplacer(english)
+    return function(digits)
+        local e = names[tonumber(digits)]
+        if not e then return nil end
+        local n = english and e[2] or e[1]
+        if not n or n == "" then return nil end
+        return n
+    end
+end
+
+-- 把显示文本中的 em000_00 / em063_00:64-87 等怪物 ID 前缀替换为当前语言怪物名；未收录的 ID 保持原样。
+function MonsterNames.localize(text, english)
+    if type(text) ~= "string" or text == "" then return text end
+    if not text:find("em%d%d%d") then return text end
+    local r = makeReplacer(english == true)
+    text = text:gsub("em(%d%d%d)_%d%d", function(d) return r(d) end)
+    text = text:gsub("em(%d%d%d)", function(d) return r(d) end)
+    return text
+end
+
+return MonsterNames
+)MHWS_14_END";
+static const char kFileData15[] = R"MHWS_15_END(-- ai/policy.lua
 -- =============================================================================
 -- 策略构建：把「持久化连招库」编译成执行器可用的策略对象
 --
@@ -8447,8 +8603,8 @@ function Policy.summary(policy, limit)
 end
 
 return Policy
-)MHWS_14_END";
-static const char kFileData15[] = R"MHWS_15_END(-- ai/register_learner.lua
+)MHWS_15_END";
+static const char kFileData16[] = R"MHWS_16_END(-- ai/register_learner.lua
 -- =============================================================================
 -- 阶段 B.3：寄存器事件窗口 -> 学习事件 journal（只记录，不改 THK、不写权重）
 --
@@ -8625,8 +8781,8 @@ function Learner:prune(seen)
 end
 
 return Learner
-)MHWS_15_END";
-static const char kFileData16[] = R"MHWS_16_END(-- ai/register_probe.lua
+)MHWS_16_END";
+static const char kFileData17[] = R"MHWS_17_END(-- ai/register_probe.lua
 -- =============================================================================
 -- 阶段 B.2/B.3：只读寄存器探测 + 可选事件窗口学习（不改权重、不写内存）
 --
@@ -8860,8 +9016,8 @@ function Probe:tick(monsters, now)
 end
 
 return Probe
-)MHWS_16_END";
-static const char kFileData17[] = R"MHWS_17_END(-- ai/report.lua
+)MHWS_17_END";
+static const char kFileData18[] = R"MHWS_18_END(-- ai/report.lua
 -- =============================================================================
 -- 报告与导出
 --   * 代理台可读的战报摘要
@@ -9044,8 +9200,8 @@ function Report:exportAll(dataMap, path)
 end
 
 return Report
-)MHWS_17_END";
-static const char kFileData18[] = R"MHWS_18_END(-- ai/scoring.lua
+)MHWS_18_END";
+static const char kFileData19[] = R"MHWS_19_END(-- ai/scoring.lua
 -- =============================================================================
 -- 连招评分：把「一次观测到的动作序列」折算成可比较的分数
 --
@@ -9185,8 +9341,8 @@ function Scoring.describe(combo, config)
 end
 
 return Scoring
-)MHWS_18_END";
-static const char kFileData19[] = R"MHWS_19_END(-- ai/skill_util.lua
+)MHWS_19_END";
+static const char kFileData20[] = R"MHWS_20_END(-- ai/skill_util.lua
 -- =============================================================================
 -- 招式通用工具（学习技能/检测重复技能/合法判断）
 --   * isForbidden(cfg, fsm)：统一判断 ForbiddenFSM
@@ -9285,8 +9441,8 @@ function SkillUtil.addDamage(dst, p, m, hitThreshold)
 end
 
 return SkillUtil
-)MHWS_19_END";
-static const char kFileData20[] = R"MHWS_20_END(-- ai/store.lua
+)MHWS_20_END";
+static const char kFileData21[] = R"MHWS_21_END(-- ai/store.lua
 -- =============================================================================
 -- 持久化层：每只怪物一个版本化数据文件
 --   <data_dir>/monsters/em090_00.lua
@@ -9582,8 +9738,8 @@ function Store:listMonsters()
 end
 
 return Store
-)MHWS_20_END";
-static const char kFileData21[] = R"MHWS_21_END(-- ai_main.lua  (v6 入口)
+)MHWS_21_END";
+static const char kFileData22[] = R"MHWS_22_END(-- ai_main.lua  (v6 入口)
 -- =============================================================================
 -- 保持与原版相同的入口文件名，旧引擎 加载本文件后：
 --   on_init() 装配一次
@@ -9640,11 +9796,111 @@ function on_time()
         end
     end
 end
-)MHWS_21_END";
-static const char kFileData22[] = R"MHWS_22_END(-- MHW-AILearn v6 索引
-return {}
 )MHWS_22_END";
-static const char kFileData23[] = R"MHWS_23_END(-- 阶段 B.2 示例清单：em013_00.thk / main:n105:s1
+static const char kFileData23[] = R"MHWS_23_END(-- MHW-AILearn v6 索引
+return {}
+)MHWS_23_END";
+static const char kFileData24[] = R"MHWS_24_END(log_id_prefix_dec,game_id_dec,game_id_hex,zh,en,unpack_dir,source_sheet
+em000,0,00,蛮颚龙,Anjanath,em100_00,Monsters(boss)
+em001,1,01,火龙,Rathalos,em002_00,Monsters(boss)
+em002,2,02,草食龙,[s] Aptonoth,ems001_00,Monsters(zako)
+em003,3,03,贼龙,[s] Jagras,ems049_00,Monsters(zako)
+em004,4,04,熔山龙,Zorah Magdaros,em106_00,Monsters(boss)
+em005,5,05,香菇猪,[s] Mosswine,ems004_00,Monsters(zako)
+em006,6,06,咬鱼,[s] Gajau,ems029_00,Monsters(zako)
+em007,7,07,大贼龙,Great Jagras,em101_00,Monsters(boss)
+em008,8,08,冠突龙♂,[s] Kestodon M,ems051_00,Monsters(zako)
+em009,9,09,雌火龙,Rathian,em001_00,Monsters(boss)
+em010,10,0A,樱火龙,Pink Rathian,em001_01,Monsters(boss)
+em011,11,0B,苍火龙,Azure Rathalos,em002_01,Monsters(boss)
+em012,12,0C,角龙,Diablos,em007_00,Monsters(boss)
+em013,13,0D,黑角龙,Black Diablos,em007_01,Monsters(boss)
+em014,14,0E,麒麟,Kirin,em011_00,Monsters(boss)
+em015,15,0F,贝希摩斯,Behemoth,em121_00,Monsters(boss)
+em016,16,10,钢龙,Kushala Daora,em024_00,Monsters(boss)
+em017,17,11,炎妃龙,Lunastra,em026_00,Monsters(boss)
+em018,18,12,炎王龙,Teostra,em027_00,Monsters(boss)
+em019,19,13,熔岩龙,Lavasioth,em036_00,Monsters(boss)
+em020,20,14,恐暴龙,Deviljho,em043_00,Monsters(boss)
+em021,21,15,土砂龙,Barroth,em044_00,Monsters(boss)
+em022,22,16,爆锤龙,Uragaan,em045_00,Monsters(boss)
+em023,23,17,鹿首精,Leshen,em127_00,Monsters(boss)
+em024,24,18,毒妖鸟,Pukei-Pukei,em102_00,Monsters(boss)
+em025,25,19,灭尽龙,Nergigante,em103_00,Monsters(boss)
+em026,26,1A,冥灯龙,Xeno'Jiiva,em105_00,Monsters(boss)
+em027,27,1B,骚鸟,Kulu-Ya-Ku,em107_00,Monsters(boss)
+em028,28,1C,眩鸟,Tzitzi-Ya-Ku,em120_00,Monsters(boss)
+em029,29,1D,泥鱼龙,Jyuratodus,em108_00,Monsters(boss)
+em030,30,1E,飞雷龙,Tobi-Kadachi,em109_00,Monsters(boss)
+em031,31,1F,浮空龙,Paolumu,em110_00,Monsters(boss)
+em032,32,20,风漂龙,Legiana,em111_00,Monsters(boss)
+em033,33,21,大痹贼龙,Great Girros,em112_00,Monsters(boss)
+em034,34,22,惨爪龙,Odogaron,em113_00,Monsters(boss)
+em035,35,23,骨锤龙,Radobaan,em114_00,Monsters(boss)
+em036,36,24,尸套龙,Vaal Hazak,em115_00,Monsters(boss)
+em037,37,25,岩贼龙,Dodogama,em116_00,Monsters(boss)
+em038,38,26,绚辉龙,Kulve Taroth,em117_00,Monsters(boss)
+em039,39,27,爆鳞龙,Bazelgeuse,em118_00,Monsters(boss)
+em040,40,28,甲壳草食龙,[s] Apceros,ems002_00,Monsters(zako)
+em041,41,29,精灵鹿,[s] Kelbi M,ems003_00,Monsters(zako)
+em042,42,2A,精灵鹿,[s[ Kelbi F,ems003_05,Monsters(zako)
+em043,43,2B,巨甲虫,[s] Hornetaur,ems005_00,Monsters(zako)
+em044,44,2C,巨峰,[s] Vespoid,ems006_00,Monsters(zako)
+em045,45,2D,行翼龙,[s] Mernos,ems050_00,Monsters(zako)
+em046,46,2E,冠突龙♀,[s] Kestodon F,ems051_05,Monsters(zako)
+em047,47,2F,芳翼龙,[s] Raphinos,ems053_00,Monsters(zako)
+em048,48,30,猫蜥龙,[s] Shamos,ems054_00,Monsters(zako)
+em049,49,31,酸翼龙,[s] Barnos,ems055_00,Monsters(zako)
+em050,50,32,痹贼龙,[s] Girros,ems056_00,Monsters(zako)
+em051,51,33,古代鹿首精,Ancient Leshen,em127_01,Monsters(boss)
+em052,52,34,突击龙,[s] Gastodon,ems058_00,Monsters(zako)
+em053,53,35,响翼龙,[s] Noios,ems059_00,Monsters(zako)
+em054,54,36,散热器官,[s] Magmacore 1,ems060_00,Monsters(zako)
+em055,55,37,×副散热器官,[s] Magmacore 2,ems060_01,Monsters(zako)
+em056,56,38,奇面族,[s] Gajalaka,ems061_00,Monsters(zako)
+em057,57,39,小木桶,[s]Small Barrel,ems062_00,Monsters(zako)
+em058,58,3A,大木桶,[s]Large Barrel,ems062_01,Monsters(zako)
+em059,59,3B,木桩,[s]Training Pole,ems062_02,Monsters(zako)
+em061,61,3D,轰龙,Tigrex,em032_00,Monsters(boss)
+em062,62,3E,迅龙,Nargacuga,em037_00,Monsters(boss)
+em063,63,3F,冰牙龙,Barioth,em042_00,Monsters(boss)
+em064,64,40,煌怒恐暴龙,Savage Deviljho,em043_05,Monsters(boss)
+em065,65,41,碎龙,Brachydios,em063_00,Monsters(boss)
+em066,66,42,斩龙,Glavenus,em080_00,Monsters(boss)
+em067,67,43,硫斩龙,Acidic Glavenus,em080_01,Monsters(boss)
+em068,68,44,雷颚龙,Fulgur Anjanath,em100_01,Monsters(boss)
+em069,69,45,水妖鸟,Coral Pukei-Pukei,em102_01,Monsters(boss)
+em070,70,46,歼世灭尽龙,Ruiner Nergigante,em103_05,Monsters(boss)
+em071,71,47,痹毒龙,Viper Tobi-Kadachi,em109_01,Monsters(boss)
+em072,72,48,浮眠龙,Nightshade Paolumu,em110_01,Monsters(boss)
+em073,73,49,霜翼风漂龙,Shrieking Legiana,em111_05,Monsters(boss)
+em074,74,4A,凶爪龙,Ebody Odogaron,em113_01,Monsters(boss)
+em075,75,4B,雾瘴尸套龙,Blackveil Vaal Hazak,em115_05,Monsters(boss)
+em076,76,4C,红莲爆鳞龙,Seething Bazelgeuse,em118_05,Monsters(boss)
+em077,77,4D,冰鱼龙,Beotodus,em122_00,Monsters(boss)
+em078,78,4E,猛牛龙,Banbaro,em123_00,Monsters(boss)
+em079,79,4F,冰呪龙,Velkhana,em124_00,Monsters(boss)
+em080,80,50,溟波龙,Namielle,em125_00,Monsters(boss)
+em081,81,51,天地煌啼龙,Shara Ishvalda,em126_00,Monsters(boss)
+em082,82,52,波波,[s] Popo,ems014_00,Monsters(zako)
+em083,83,53,雪鹿,[s] Anteka,ems016_00,Monsters(zako)
+em084,84,54,冰豺狼,[s] Wulg,ems063_00,Monsters(zako)
+em085,85,55,冬翼龙,[s] Cortos,ems064_00,Monsters(zako)
+em086,86,56,兽缠族,[s] Boaboa,ems061_01,Monsters(zako)
+em088,88,58,金火龙,Gold Rathian,em001_02,Monsters(boss)
+em089,89,59,银火龙,Silver Rathalos,em002_02,Monsters(boss)
+em090,90,5A,黑狼鸟,Yian Garuga,em018_00,Monsters(boss)
+em091,91,5B,金狮子,Rajang,em023_00,Monsters(boss)
+em092,92,5C,激昂金狮子,Furious Rajang,em023_05,Monsters(boss)
+em093,93,5D,黑轰龙,Brute Tigrex,em032_01,Monsters(boss)
+em094,94,5E,雷狼龙,Zinogre,em057_00,Monsters(boss)
+em095,95,5F,狱狼龙,Stygian Zinogre,em057_01,Monsters(boss)
+em096,96,60,猛爆碎龙,Raging Brachydios,em063_05,Monsters(boss)
+em097,97,61,冥赤龙,Safi'jiiva,em104_00,Monsters(boss)
+em098,98,62,训练小车,[s]Training Cart,ems062_03,Monsters(zako)
+em099,99,63,战痕黑狼鸟,Scarred Yian Garuga,em018_05,Monsters(boss)
+)MHWS_24_END";
+static const char kFileData25[] = R"MHWS_25_END(-- 阶段 B.2 示例清单：em013_00.thk / main:n105:s1
 -- 由 tools/thk_instrument.py 生成；换目标表后需要重新生成覆盖本文件。
 return {
     [0] = { table_id = 'main:n105:s1', exit_index = 0, table_code = 0 },
@@ -9653,7 +9909,7 @@ return {
     [5] = { table_id = 'main:n105:s1', exit_index = 5, table_code = 0 },
     [6] = { table_id = 'main:n105:s1', exit_index = 6, table_code = 0 },
 }
-)MHWS_23_END";
+)MHWS_25_END";
 const EmbeddedScriptFile kEntries[] = {
     { "ai/action_pool.lua", kFileData0, sizeof(kFileData0) - 1 },
     { "ai/adapter.lua", kFileData1, sizeof(kFileData1) - 1 },
@@ -9669,16 +9925,18 @@ const EmbeddedScriptFile kEntries[] = {
     { "ai/micro_executor.lua", kFileData11, sizeof(kFileData11) - 1 },
     { "ai/micro_pool.lua", kFileData12, sizeof(kFileData12) - 1 },
     { "ai/miner.lua", kFileData13, sizeof(kFileData13) - 1 },
-    { "ai/policy.lua", kFileData14, sizeof(kFileData14) - 1 },
-    { "ai/register_learner.lua", kFileData15, sizeof(kFileData15) - 1 },
-    { "ai/register_probe.lua", kFileData16, sizeof(kFileData16) - 1 },
-    { "ai/report.lua", kFileData17, sizeof(kFileData17) - 1 },
-    { "ai/scoring.lua", kFileData18, sizeof(kFileData18) - 1 },
-    { "ai/skill_util.lua", kFileData19, sizeof(kFileData19) - 1 },
-    { "ai/store.lua", kFileData20, sizeof(kFileData20) - 1 },
-    { "ai_main.lua", kFileData21, sizeof(kFileData21) - 1 },
-    { "data/index.lua", kFileData22, sizeof(kFileData22) - 1 },
-    { "data/register_manifest.lua", kFileData23, sizeof(kFileData23) - 1 },
+    { "ai/monster_names.lua", kFileData14, sizeof(kFileData14) - 1 },
+    { "ai/policy.lua", kFileData15, sizeof(kFileData15) - 1 },
+    { "ai/register_learner.lua", kFileData16, sizeof(kFileData16) - 1 },
+    { "ai/register_probe.lua", kFileData17, sizeof(kFileData17) - 1 },
+    { "ai/report.lua", kFileData18, sizeof(kFileData18) - 1 },
+    { "ai/scoring.lua", kFileData19, sizeof(kFileData19) - 1 },
+    { "ai/skill_util.lua", kFileData20, sizeof(kFileData20) - 1 },
+    { "ai/store.lua", kFileData21, sizeof(kFileData21) - 1 },
+    { "ai_main.lua", kFileData22, sizeof(kFileData22) - 1 },
+    { "data/index.lua", kFileData23, sizeof(kFileData23) - 1 },
+    { "data/monster_id_map.csv", kFileData24, sizeof(kFileData24) - 1 },
+    { "data/register_manifest.lua", kFileData25, sizeof(kFileData25) - 1 },
 };
 } // namespace
 

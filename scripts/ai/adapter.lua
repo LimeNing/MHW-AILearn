@@ -1028,7 +1028,8 @@ function Adapter:monsterId(ptr)
     -- 每次都重读：指针可能在同一帧内被新怪物复用，缓存会串数据
     local id, idOk = read(ptr + 0x12280, "int")
     local sub = read(ptr + 0x12288, "int")
-    if not idOk or id <= 0 or id > 99999 then return nil end
+    -- 注意：游戏怪物 ID 可以为 0（如蛮颚龙 em100_00 的 ID=0），不能把 0 判为无效
+    if not idOk or id < 0 or id > 99999 then return nil end
 
     local info = { id = id, sub = sub or 0 }
     self.id_cache[ptr] = info

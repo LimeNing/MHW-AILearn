@@ -5,8 +5,9 @@
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.3.1"
+Core.VERSION = "6.3.2"
 local LogEn = require("ai.log_en")
+local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
 Core.diskEnabled = false
 
@@ -246,9 +247,15 @@ function Log:emit(level, key, fmt, ...)
     local count = select("#", ...)
     local args = scratchArgs
     for i = 1, count do args[i] = select(i, ...) end
-    local bodyZh = formatLocalized(fmt, count, args, false)
+    local bodyZh = MonsterNames.localize(formatLocalized(fmt, count, args, false), false)
     local enFmt = LogEn[fmt]
-    local bodyEn = enFmt and formatLocalized(enFmt, count, args, true) or bodyZh
+    local bodyEn
+    if enFmt then
+        bodyEn = MonsterNames.localize(formatLocalized(enFmt, count, args, true), true)
+    else
+        -- 没有英文模板时：格式文本保持原样，但 LogText 参数与怪物名仍按英文输出
+        bodyEn = MonsterNames.localize(formatLocalized(fmt, count, args, true), true)
+    end
     local tagZh, tagEn = "", ""
     if level == 1 then
         tagZh, tagEn = "[错误] ", "[Error] "
