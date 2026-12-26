@@ -1885,7 +1885,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.1.1"
+Core.VERSION = "6.4.0"
 local LogEn = require("ai.log_en")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
 Core.diskEnabled = false
