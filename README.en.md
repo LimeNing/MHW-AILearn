@@ -18,7 +18,7 @@ MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin
 - **Dangerous-action isolation**: `RiskActionPool` / `ForbiddenFSM` / `ForbiddenTHK` filter out moves and states that could soft-lock a monster, enter invincibility frames, or leave combat.
 - **Lightweight persistence**: in-memory only by default; when `persist_to_disk` is explicitly enabled, data is stored per monster ID as versioned Lua files with backup rotation.
 - **In-game log panel**: a D3D11 hook overlay with no external UI library, with Chinese/English switching.
-- **Auto proxy learning**: non-town map changes keep memory and auto-start learning, then auto-run Del after 2 seconds to enter move acting; `F5` toggles this automation and prints "One-key automation: ON/OFF" (when off, map changes do not auto-start learning/acting). The four town maps still force-disable learning, clear memory and hot-reload config.
+- **Auto proxy learning**: non-town map changes keep memory and auto-start learning, then auto-run Del after 2 seconds to enter move acting; `F5` toggles one-key auto learning & proxy and prints "One-key auto learning & proxy: ON/OFF" (when off, map changes do not auto-start learning/acting). The four town maps still force-disable learning, clear memory and hot-reload config.
 
 ## Modes and Hotkeys
 
@@ -33,9 +33,9 @@ The mode is set by `Config.mode`:
 | Hotkey | Function |
 | --- | --- |
 | `Insert` | Start / pause learning |
-| `Delete` | In learning mode: settle and enter move acting; in acting mode: iterate moves / update checkpoint |
-| `Home` | Exit acting → back to native learning |
-| `F5` | Enable / disable auto proxy learning |
+| `Delete` | In learning mode: settle and enter move acting; in acting mode: iterate moves / update checkpoint, learning enabled simultaneously |
+| `Home` | Exit acting and learning at the same time → back to native learning |
+| `F5` | One-key auto learning & proxy (on / off) |
 | `F6` | Show / hide the log panel |
 | `F7` | Switch panel/log between Chinese and English |
 | `F12` | Toggle combo mode / single-move mode |

@@ -136,6 +136,18 @@ function ActionPool:markHit(mon_id, fsm)
     st.dirty = true
 end
 
+-- 重新视为过渡动作（伤害数据错误时）：清空命中计数并记一次未命中，
+-- 后续由常规过渡逻辑重新判定（再次造成直接伤害则移出为攻击，否则保持为待机过渡）。
+function ActionPool:markTransition(mon_id, fsm)
+    if not self:isEnabled() then return end
+    local st, rec = self:record(mon_id, fsm)
+    if not st then return end
+    rec.samples = (rec.samples or 0) + 1
+    rec.no_hits = (rec.no_hits or 0) + 1
+    rec.hits = 0
+    st.dirty = true
+end
+
 -- 统一查询接口：A 是否在当前池中
 function ActionPool:isAction(mon_id, fsm)
     if not self:isEnabled() then return false end

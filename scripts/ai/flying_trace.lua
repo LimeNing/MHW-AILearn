@@ -5,7 +5,7 @@
 -- 每帧维护每只怪的 ground_y / 当前 fsm：
 --   * 供 Main:isFlyingMonster 判定飞行状态（dy 阈值 + 白名单灰区）；
 --   * 供飞行白名单权重学习（init / fsm 变化 / 每 flying_observe_interval 秒采样点调用 observe）；
---   * 观察距离门：dist > flying_trace_max_distance(6000) 关闭该怪观察学习，
+--   * 观察距离门：dist > flying_trace_max_distance(7000) 关闭该怪观察学习，
 --     关闭后必须 dist < flying_trace_restore_distance(2000) 才重新开启。
 -- 不再产生飞行追踪日志文件，也不打印 [飞行] 代理台行。
 -- =============================================================================
@@ -60,7 +60,7 @@ function FlyingTrace:update(mon, player, now, frame)
         return
     end
 
-    -- 观察距离门：> max_distance(6000) 关闭；关闭后必须 < restore_distance(2000) 才恢复
+    -- 观察距离门：> max_distance(7000) 关闭；关闭后必须 < restore_distance(2000) 才恢复
     local gate = self.gates[mon.ptr]
     if not gate or gate.mon_id ~= mon.mon_id then
         gate = { mon_id = mon.mon_id, active = true }
@@ -69,7 +69,7 @@ function FlyingTrace:update(mon, player, now, frame)
     local y = tonumber(mon.y) or 0
     if type(player) == "table" and (player.x or player.z) then
         local checkDist = self.core.dist2(mon, player)
-        local maxDist = self.config.flying_trace_max_distance or 6000
+        local maxDist = self.config.flying_trace_max_distance or 7000
         local restoreDist = self.config.flying_trace_restore_distance or 2000
         if gate.active then
             if checkDist > maxDist then

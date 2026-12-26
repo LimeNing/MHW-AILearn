@@ -157,7 +157,7 @@ function Micro:distanceOf(d)
     return "4000_plus"
 end
 
--- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向与玩家受击状态参与选招评分
+-- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向只记录不参与选招，玩家受击状态参与选招评分
 function Micro:contextOf(mon, player, now)
     -- 方向四元数读取较重：按怪缓存一小段时间，采样/触发时复用
     local ptr = mon and mon.ptr
@@ -434,9 +434,19 @@ function Micro:repeatOrRelease(state, mon, now)
     local cfg = self.config
     local p = self.core.clamp(state.p_acc or 0, 0, 1)
     local m = self.core.clamp(state.m_acc or 0, 0, 1)
+    local hitThreshold = cfg.micro_hit_threshold or 0.02
 
     local observePool = self:observePool(state, mon)
-    if observePool then
+    -- 伤害一致性校验：同一 A→B 连续命中伤害波动过大视为数据错误，
+    -- 该招重新视为过渡动作，并跳过本次复读与学习写入，避免异常高伤触发复读。
+    local damageError = false
+    if p >= hitThreshold then
+        local checkPool = observePool or self.pool
+        if checkPool and checkPool.noteHitDamage then
+            damageError = checkPool:noteHitDamage(mon.mon_id, state.a, state.b, p) == true
+        end
+    end
+    if observePool and not damageError then
         local partyP = self.core.clamp(state.party_acc or 0, 0, p)
         if partyP > 0 and state.party_distances and #state.party_distances > 0 then
             for _, d in ipairs(state.party_distances) do
@@ -457,11 +467,17 @@ function Micro:repeatOrRelease(state, mon, now)
     -- 只标记 dirty；写盘交给 saveAll（越界保留/手动/模式切换），避免每学完一个 B 就同步写盘
     self.stats.learnings = self.stats.learnings + 1
     if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
-    self:recordKindHit(mon, state, now)
+    if not damageError then
+        self:recordKindHit(mon, state, now)
+    end
 
     local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
     if maxRepeat < 0 then maxRepeat = 0 end
-    if p >= (cfg.micro_repeat_damage or 0.25)
+    -- 高伤复读必须命中（B 已实际执行且本次伤害达到命中阈值），异常数据不触发
+    if not damageError
+        and state.seen_b
+        and p >= hitThreshold
+        and p >= (cfg.micro_repeat_damage or 0.25)
         and (state.repeat_count or 0) < maxRepeat
         and not state.is_bridge
         and math.random() < (cfg.micro_repeat_chance or 0.5)
@@ -666,9 +682,12 @@ function Micro:update(mon, player, now, allowNew)
     -- 只有真的接近尾声、准备代理时才做安全闸门检查，减少每帧开销
     local canAct, actReason = self:canAct(mon, player)
     if not canAct then
-        self:diagnose(mon, "guard", now,
-            "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
-            mon.fsm, tostring(actReason))
+        -- 距离过远不打印日志（避免刷屏），只静默等待进入范围
+        if actReason ~= "too_far" then
+            self:diagnose(mon, "guard", now,
+                "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
+                mon.fsm, tostring(actReason))
+        end
         return
     end
 

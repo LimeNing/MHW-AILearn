@@ -3,9 +3,9 @@
 -- 飞行白名单在线推演（权重 + 比例双条件版）
 --
 -- 标签口径（来自飞行追踪的 dy = y - ground_y）：
---   dy >= flying_whitelist_air_dy    (默认 180) -> 权重 +air_step
+--   dy >= flying_whitelist_air_dy    (默认 201) -> 权重 +air_step
 --   dy <  flying_whitelist_ground_dy (默认 100) -> 权重 -ground_step
---   两者之间 (100~180)                          -> 忽略
+--   两者之间 (100~201)                          -> 忽略
 -- 权重范围 [0, max_weight(默认100)]；
 -- 进入条件（三项同时满足）：
 --   weight > 0、明确样本 air+ground >= min_samples(5)、air/(air+ground) >= air_ratio(0.5)；
@@ -63,6 +63,12 @@ function FlyingWhitelist:setConfig(config)
     for _, st in pairs(self.cache) do
         self:recomputeAll(st, true)
     end
+end
+
+-- 过渡动作池中的招式不计入飞行白名单（过渡/待机招式既不入样也不可作为飞行判定依据）
+function FlyingWhitelist:isTransition(mon_id, fsm)
+    local tp = self.transition_pool
+    return tp ~= nil and tp.isAction ~= nil and tp:isAction(mon_id, fsm) == true
 end
 
 function FlyingWhitelist:path(mon_id)
@@ -137,8 +143,10 @@ function FlyingWhitelist:recomputeFsm(st, fsm, rec, silent)
     local ratio = definite > 0 and (air / definite) or 0
     local minSamples = tonumber(cfg.flying_whitelist_min_samples) or 5
     local ratioTh = tonumber(cfg.flying_whitelist_air_ratio) or 0.5
-    -- 权重+比例双条件：weight>0（归零移除）且明确样本>=min_samples 且飞行占比>=air_ratio
+    -- 权重+比例双条件：weight>0（归零移除）且明确样本>=min_samples 且飞行占比>=air_ratio；
+    -- 过渡动作一律排除
     local inList = weight > 0 and definite >= minSamples and ratio >= ratioTh
+        and not self:isTransition(st.mon_id, fsm)
     local prev = rec.in_whitelist == true
     if inList ~= prev then
         rec.in_whitelist = inList
@@ -170,7 +178,8 @@ function FlyingWhitelist:observe(mon_id, fsm, dy, y, groundY)
     if cfg.flying_whitelist_enabled == false then return end
     if type(mon_id) ~= "string" or mon_id == "" then return end
     if type(fsm) ~= "number" or type(dy) ~= "number" then return end
-    local airDy = cfg.flying_whitelist_air_dy or 180
+    if self:isTransition(mon_id, fsm) then return end
+    local airDy = cfg.flying_whitelist_air_dy or 201
     local groundDy = cfg.flying_whitelist_ground_dy or 100
     local isAir = dy >= airDy
     local isGround = dy < groundDy
@@ -216,7 +225,9 @@ function FlyingWhitelist:getWhitelist(mon_id)
     if not st then return {} end
     local list = {}
     for fsm, rec in pairs(st.fsms) do
-        if rec.in_whitelist == true then list[#list + 1] = fsm end
+        if rec.in_whitelist == true and not self:isTransition(mon_id, fsm) then
+            list[#list + 1] = fsm
+        end
     end
     table.sort(list)
     return list
@@ -225,7 +236,8 @@ end
 function FlyingWhitelist:isWhitelisted(mon_id, fsm)
     local st = self.cache[mon_id]
     local rec = st and st.fsms[fsm]
-    return rec ~= nil and rec.in_whitelist == true
+    if rec == nil or rec.in_whitelist ~= true then return false end
+    return not self:isTransition(mon_id, fsm)
 end
 
 function FlyingWhitelist:getWeight(mon_id, fsm)
@@ -297,7 +309,7 @@ function FlyingWhitelist:save(mon_id, reason)
         schema = FlyingWhitelist.SCHEMA,
         mon_id = mon_id,
         updated_at = os.time(),
-        air_dy = cfg.flying_whitelist_air_dy or 180,
+        air_dy = cfg.flying_whitelist_air_dy or 201,
         ground_dy = cfg.flying_whitelist_ground_dy or 100,
         air_step = cfg.flying_whitelist_air_step or 1,
         ground_step = cfg.flying_whitelist_ground_step or 1,

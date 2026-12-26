@@ -39,16 +39,16 @@ constexpr UINT kPanelTimerMs = 16;
 constexpr BYTE kPanelWindowAlpha = 128; // 0 全透明 ~ 255 不透明（约 50% 不透明）
 
 const wchar_t* const kUsageLinesZh[] = {
-    L"本面板只显示日志与基础使用说明  学习已自动开启，对局期间按Del开启代理并迭代学习",
-    L"F5 开启自动代理学习   F6 显示/隐藏本面板，F7 中文/English Language切换   F12 连招/单招模式切换",
-    L"Insert 开始学习/暂停   Delete 代理出招/迭代出招   Home 代理退出→原生学习",
+    L"本面板只显示日志与基础使用说明  学习已自动开启，对局期间按 'Del' 开启代理并迭代学习",
+    L"'F5' 一键自动化学习并代理   'F6' 显示/隐藏本面板，'F7' 中文/English Language切换   'F12' 连招/单招模式切换",
+    L"'Insert' 开始学习/暂停   'Delete' 代理出招/迭代出招   'Home' 代理退出→原生学习",
     L"注意！学习路径在Monster Hunter World\\MHW-AILearn\\data\\...",
 };
 
 const wchar_t* const kUsageLinesEn[] = {
-    L"This panel only shows logs and basic usage instructions  Learning is auto-enabled; press Del during a quest to start proxy and learn iteratively",
-    L"F5 enable auto proxy learning   F6 show/hide this panel, F7 Chinese/English Language toggle   F12 combo/single-skill mode toggle",
-    L"Insert start/pause learning   Delete control attacks/iterate attacks   Home exit control -> native learning",
+    L"This panel only shows logs and basic usage instructions  Learning is auto-enabled; press 'Del' during a quest to start proxy and learn iteratively",
+    L"'F5' one-key auto learning & proxy   'F6' show/hide this panel, 'F7' Chinese/English Language toggle   'F12' combo/single-skill mode toggle",
+    L"'Insert' start/pause learning   'Delete' control attacks/iterate attacks   'Home' exit control -> native learning",
     L"Note! Data path: Monster Hunter World\\MHW-AILearn\\data\\...",
 };
 

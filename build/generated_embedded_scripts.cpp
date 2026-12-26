@@ -141,6 +141,18 @@ function ActionPool:markHit(mon_id, fsm)
     st.dirty = true
 end
 
+-- 重新视为过渡动作（伤害数据错误时）：清空命中计数并记一次未命中，
+-- 后续由常规过渡逻辑重新判定（再次造成直接伤害则移出为攻击，否则保持为待机过渡）。
+function ActionPool:markTransition(mon_id, fsm)
+    if not self:isEnabled() then return end
+    local st, rec = self:record(mon_id, fsm)
+    if not st then return end
+    rec.samples = (rec.samples or 0) + 1
+    rec.no_hits = (rec.no_hits or 0) + 1
+    rec.hits = 0
+    st.dirty = true
+end
+
 -- 统一查询接口：A 是否在当前池中
 function ActionPool:isAction(mon_id, fsm)
     if not self:isEnabled() then return false end
@@ -1518,8 +1530,8 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
-Config.max_observe_distance = 6000   -- 普通观察/连招学习距离：<=6000 开启，>6000 跳过；飞行模式另有 >6000 关闭 / <2000 恢复门
+Config.max_intercept_distance = 7000 -- 代理距离上限（7000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
+Config.max_observe_distance = 7000   -- 普通观察/连招学习距离：<=7000 开启，>7000 跳过；飞行模式另有 >7000 关闭 / <2000 恢复门
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
 
@@ -1554,6 +1566,12 @@ Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
 Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
 Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
+-- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
+-- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
+Config.micro_damage_consistency_enabled = true
+Config.micro_damage_consistency_samples = 5    -- 一致性统计窗口样本数
+Config.micro_damage_consistency_tolerance = 0.05 -- 允许的伤害上下浮动比例（5%）
+Config.micro_damage_consistency_bad = 3        -- 窗口内偏差超过 tolerance 达到该次数即判为数据错误
 Config.micro_prior_samples = 5       -- 黑龙学习机的先验样本数（平滑小样本，防止早期偶然高伤锁死）
 Config.micro_strength = 1.65         -- 黑龙学习机的强度（高分候选加权）
 Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
@@ -1587,7 +1605,6 @@ Config.micro_adaptive_boost = 0.2     -- 最近同招占比 100% 时的额外探
 Config.micro_exploration_min = 0.22   -- 所有阶段探索率的硬下限（含 critical）
 Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
-Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
@@ -1623,18 +1640,18 @@ Config.micro_damage_react_mult = 1.2       -- 玩家处于受击/硬直时伤害
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存，无日志写盘/代理台打印；供白名单与飞行判定使用）
-Config.flying_trace_max_distance = 6000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
-Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~6000 仍不学习
+Config.flying_trace_max_distance = 7000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
+Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~7000 仍不学习
 Config.flying_observe_interval = 0.2       -- 白名单定时观察间隔（秒；0.2 接近旧离线整文件采样密度，不写盘）
 Config.flying_trace_every_n_frames = 3     -- 高度状态追踪每 N 帧运行一次（1=每帧；越大越省，20Hz@60fps）
 
 -- 飞行白名单在线推演（只统计/保存白名单，不改学习/选招）
--- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~170) 忽略
+-- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~201) 忽略
 Config.flying_whitelist_enabled = true
-Config.flying_whitelist_air_dy = 180
+Config.flying_whitelist_air_dy = 201
 Config.flying_whitelist_ground_dy = 100
 Config.flying_whitelist_air_step = 1       -- dy>=air_dy 时飞行权重 +step
-Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~180) 忽略
+Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~201) 忽略
 Config.flying_whitelist_max_weight = 100   -- 权重封顶；weight>0 在飞行白名单/飞行技能池，降到 0 即移除
 Config.flying_whitelist_air_ratio = 0.5    -- 明确样本中飞行占比 >= 该值才进入白名单（权重+比例双条件）
 Config.flying_whitelist_min_samples = 5    -- 明确样本（air+ground）至少达到该值才进入白名单
@@ -1735,7 +1752,7 @@ Config.safe_guard = {
 -- 6. 数据持久化（Store）
 -- =============================================================================
 Config.data_dir = "MHW-AILearn/data" -- 数据根目录（连招、单招池、各学习池都在其下）
-Config.persist_to_disk = true        -- 启用磁盘持久化：Delete/Home/模式切换/超过6000距离时保存
+Config.persist_to_disk = true        -- 启用磁盘持久化：Delete/Home/模式切换/超过7000距离时保存
 Config.backup_count = 1              -- 保留的历史备份份数
 Config.export_json = false           -- 是否额外导出 lab.json 供外部分析
 Config.single_target_damage = true   -- 玩家掉血只归因给最近的一只怪（多怪场景）
@@ -2772,7 +2789,7 @@ static const char kFileData5[] = R"MHWS_5_END(-- ai/flying_trace.lua
 -- 每帧维护每只怪的 ground_y / 当前 fsm：
 --   * 供 Main:isFlyingMonster 判定飞行状态（dy 阈值 + 白名单灰区）；
 --   * 供飞行白名单权重学习（init / fsm 变化 / 每 flying_observe_interval 秒采样点调用 observe）；
---   * 观察距离门：dist > flying_trace_max_distance(6000) 关闭该怪观察学习，
+--   * 观察距离门：dist > flying_trace_max_distance(7000) 关闭该怪观察学习，
 --     关闭后必须 dist < flying_trace_restore_distance(2000) 才重新开启。
 -- 不再产生飞行追踪日志文件，也不打印 [飞行] 代理台行。
 -- =============================================================================
@@ -2827,7 +2844,7 @@ function FlyingTrace:update(mon, player, now, frame)
         return
     end
 
-    -- 观察距离门：> max_distance(6000) 关闭；关闭后必须 < restore_distance(2000) 才恢复
+    -- 观察距离门：> max_distance(7000) 关闭；关闭后必须 < restore_distance(2000) 才恢复
     local gate = self.gates[mon.ptr]
     if not gate or gate.mon_id ~= mon.mon_id then
         gate = { mon_id = mon.mon_id, active = true }
@@ -2836,7 +2853,7 @@ function FlyingTrace:update(mon, player, now, frame)
     local y = tonumber(mon.y) or 0
     if type(player) == "table" and (player.x or player.z) then
         local checkDist = self.core.dist2(mon, player)
-        local maxDist = self.config.flying_trace_max_distance or 6000
+        local maxDist = self.config.flying_trace_max_distance or 7000
         local restoreDist = self.config.flying_trace_restore_distance or 2000
         if gate.active then
             if checkDist > maxDist then
@@ -2885,9 +2902,9 @@ static const char kFileData6[] = R"MHWS_6_END(-- ai/flying_whitelist.lua
 -- 飞行白名单在线推演（权重 + 比例双条件版）
 --
 -- 标签口径（来自飞行追踪的 dy = y - ground_y）：
---   dy >= flying_whitelist_air_dy    (默认 180) -> 权重 +air_step
+--   dy >= flying_whitelist_air_dy    (默认 201) -> 权重 +air_step
 --   dy <  flying_whitelist_ground_dy (默认 100) -> 权重 -ground_step
---   两者之间 (100~180)                          -> 忽略
+--   两者之间 (100~201)                          -> 忽略
 -- 权重范围 [0, max_weight(默认100)]；
 -- 进入条件（三项同时满足）：
 --   weight > 0、明确样本 air+ground >= min_samples(5)、air/(air+ground) >= air_ratio(0.5)；
@@ -2945,6 +2962,12 @@ function FlyingWhitelist:setConfig(config)
     for _, st in pairs(self.cache) do
         self:recomputeAll(st, true)
     end
+end
+
+-- 过渡动作池中的招式不计入飞行白名单（过渡/待机招式既不入样也不可作为飞行判定依据）
+function FlyingWhitelist:isTransition(mon_id, fsm)
+    local tp = self.transition_pool
+    return tp ~= nil and tp.isAction ~= nil and tp:isAction(mon_id, fsm) == true
 end
 
 function FlyingWhitelist:path(mon_id)
@@ -3019,8 +3042,10 @@ function FlyingWhitelist:recomputeFsm(st, fsm, rec, silent)
     local ratio = definite > 0 and (air / definite) or 0
     local minSamples = tonumber(cfg.flying_whitelist_min_samples) or 5
     local ratioTh = tonumber(cfg.flying_whitelist_air_ratio) or 0.5
-    -- 权重+比例双条件：weight>0（归零移除）且明确样本>=min_samples 且飞行占比>=air_ratio
+    -- 权重+比例双条件：weight>0（归零移除）且明确样本>=min_samples 且飞行占比>=air_ratio；
+    -- 过渡动作一律排除
     local inList = weight > 0 and definite >= minSamples and ratio >= ratioTh
+        and not self:isTransition(st.mon_id, fsm)
     local prev = rec.in_whitelist == true
     if inList ~= prev then
         rec.in_whitelist = inList
@@ -3052,7 +3077,8 @@ function FlyingWhitelist:observe(mon_id, fsm, dy, y, groundY)
     if cfg.flying_whitelist_enabled == false then return end
     if type(mon_id) ~= "string" or mon_id == "" then return end
     if type(fsm) ~= "number" or type(dy) ~= "number" then return end
-    local airDy = cfg.flying_whitelist_air_dy or 180
+    if self:isTransition(mon_id, fsm) then return end
+    local airDy = cfg.flying_whitelist_air_dy or 201
     local groundDy = cfg.flying_whitelist_ground_dy or 100
     local isAir = dy >= airDy
     local isGround = dy < groundDy
@@ -3098,7 +3124,9 @@ function FlyingWhitelist:getWhitelist(mon_id)
     if not st then return {} end
     local list = {}
     for fsm, rec in pairs(st.fsms) do
-        if rec.in_whitelist == true then list[#list + 1] = fsm end
+        if rec.in_whitelist == true and not self:isTransition(mon_id, fsm) then
+            list[#list + 1] = fsm
+        end
     end
     table.sort(list)
     return list
@@ -3107,7 +3135,8 @@ end
 function FlyingWhitelist:isWhitelisted(mon_id, fsm)
     local st = self.cache[mon_id]
     local rec = st and st.fsms[fsm]
-    return rec ~= nil and rec.in_whitelist == true
+    if rec == nil or rec.in_whitelist ~= true then return false end
+    return not self:isTransition(mon_id, fsm)
 end
 
 function FlyingWhitelist:getWeight(mon_id, fsm)
@@ -3179,7 +3208,7 @@ function FlyingWhitelist:save(mon_id, reason)
         schema = FlyingWhitelist.SCHEMA,
         mon_id = mon_id,
         updated_at = os.time(),
-        air_dy = cfg.flying_whitelist_air_dy or 180,
+        air_dy = cfg.flying_whitelist_air_dy or 201,
         ground_dy = cfg.flying_whitelist_ground_dy or 100,
         air_step = cfg.flying_whitelist_air_step or 1,
         ground_step = cfg.flying_whitelist_ground_step or 1,
@@ -3437,6 +3466,8 @@ return {
     ["[%s] 暂无可用连招"] = "[%s] No combos available",
     ["[单招] %s 代理当前招=%d → 接续招=%d | 阶段=%s 方向=%s 距离=%s | 样本=%s"] = "[Single] %s control current=%d -> next=%d | phase=%s direction=%s distance=%s | samples=%s",
     ["[单招] %s 高伤复读 %d"] = "[Single] %s high-damage repeat %d",
+    ["[单招] %s 高伤复读 %d（%d/%d）"] = "[Single] %s high-damage repeat %d (%d/%d)",
+    ["[单招] 伤害数据异常 当前招=%s→接续招=%s：%d 次命中中 %d 次偏差>%.0f%%（基准=%.3f），重新视为过渡动作"] = "[Single] Damage data error current=%s -> next=%s: %d of %d hits deviate >%.0f%% (baseline=%.3f), reclassified as transition action",
     ["[单招] %s 连续成功代理 %d 次，交还 AI %.1fs"] = "[Single] %s controlled %d times in a row, returning to AI for %.1fs",
     ["[单招] 空伤害池加入 当前招=%d（%s）"] = "[Single] Added to no-damage pool current=%d (%s)",
     ["[单招] 空伤害池移除 当前招=%d（%s）"] = "[Single] Removed from no-damage pool current=%d (%s)",
@@ -3468,12 +3499,12 @@ return {
     ["学习已暂停，当前模式：%s"] = "Learning paused, current mode: %s",
     ["当前模式状态：%s"] = "Current mode state: %s",
     ["原生学习结束：结算 %d 条连招，当前模式状态：%s"] = "Native learning finished: settled %d combos, current mode state: %s",
-    ["退出代理，恢复原生模式"] = "Exited control, restored native mode",
+    ["退出代理并同时退出学习，恢复原生学习"] = "Exited control and learning, restored native learning",
     ["已切到独立单招模式"] = "Switched to independent single-skill mode",
     ["已切到连招模式"] = "Switched to combo mode",
     ["已退出代理，回到原生学习；按 Insert 开始学习"] = "Exited control and returned to native learning; press Insert to start learning",
     ["原生学习结束：结算 %d 条连招，切换为代理出招"] = "Native learning finished: settled %d combos, switching to control attacks",
-    ["迭代代理模式：迭代出招/检查点已更新"] = "Iterative control mode: iteration/checkpoint updated",
+    ["迭代代理模式：迭代出招/检查点已更新，同时开启学习"] = "Iterative control mode: iteration/checkpoint updated, learning enabled simultaneously",
     ["当前模式 → %s"] = "Current mode -> %s",
     ["当前已关闭"] = "Currently disabled",
     ["配置已重载（模式保持 %s）"] = "Config reloaded (mode kept as %s)",
@@ -3481,8 +3512,8 @@ return {
     ["地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习"] = "Map changed %d -> %d: town map; config hot-reloaded, memory cleared and states reset, learning force-disabled",
     ["地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后自动执行 Del 进入代理模式"] = "Map changed %d -> %d: non-town; memory kept, learning auto-started, auto Del in %.1f s to enter control mode",
     ["地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: non-town; memory kept (one-key automation is off; no auto learning/control)",
-    ["一键自动化切换：开（非营地换图后自动开启学习，%.1f 秒后自动 Del 进入代理）"] = "One-key automation: ON (non-town map change auto-starts learning, auto Del after %.1f s to enter control)",
-    ["一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）"] = "One-key automation: OFF (map changes do not auto-start learning/auto Del; the four town maps still disable learning, clear memory and hot-reload)",
+    ["一键自动化学习并代理：开"] = "One-key auto learning & proxy: ON",
+    ["一键自动化学习并代理：关"] = "One-key auto learning & proxy: OFF",
     ["[单招] 善良权重+%d 当前招=%s→接续招=%s（命中但无直接伤害） 距离=%s"] = "[Single] Benevolent weight +%d current=%s -> next=%s (hit without direct damage) distance=%s",
     ["[单招] 善良权重-%d 当前招=%s→接续招=%s（造成直接伤害） 距离=%s"] = "[Single] Benevolent weight -%d current=%s -> next=%s (direct damage dealt) distance=%s",
     ["[代理] 暂未代理：视野内没有怪物（接口原始=%d 解析失败=%d）"] = "[Control] Not controlling: no monsters in view (raw=%d failed=%d)",
@@ -3506,7 +3537,7 @@ return {
     ["未检测到 MHW_AILearn.Player / MHW_AILearn.Monster，AI 将保持待机"] = "MHW_AILearn.Player / MHW_AILearn.Monster not found; AI stays idle",
     ["MHW_AILearn.Player 缺失"] = "MHW_AILearn.Player missing",
     ["核心 v%s 已加载 | 模式=%s | 数据=%s"] = "Core v%s loaded | mode=%s | data=%s",
-    ["热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 开启自动代理学习 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招"] = "Hotkeys: Insert start/pause learning | Delete control attacks/iterate attacks | Home exit control -> native learning | F5 enable auto proxy learning | F6 log panel | F7 Chinese/English Language toggle | F12 combo/single-skill",
+    ["热键: 'Insert' 开始学习/暂停 | 'Delete' 代理出招/迭代出招 | 'Home' 代理退出→原生学习 | 'F5' 一键自动化学习并代理 | 'F6' 日志面板 | 'F7' 中文/英文 Language切换 | 'F12' 连招/单招"] = "Hotkeys: 'Insert' start/pause learning | 'Delete' control attacks/iterate attacks | 'Home' exit control -> native learning | 'F5' one-key auto learning & proxy | 'F6' log panel | 'F7' Chinese/English Language toggle | 'F12' combo/single-skill",
     ["已保存 %s（%d 条连招）"] = "Saved %s (%d combos)",
     ["已保存单招安全池 %s"] = "Saved single-skill safe pool %s",
     ["读取 %s 失败: %s"] = "Failed to load %s: %s",
@@ -3923,6 +3954,10 @@ function Main:doBoot()
         self.micro.flying_whitelist = self.flying_whitelist
         self.micro.transition_pool = self.transition_pool
     end
+    -- 飞行白名单与技能池共享过渡动作池：白名单排除过渡招式；伤害一致性异常时重置过渡状态
+    if self.flying_whitelist then self.flying_whitelist.transition_pool = self.transition_pool end
+    if self.micro_pool then self.micro_pool.transition_pool = self.transition_pool end
+    if self.flying_pool then self.flying_pool.transition_pool = self.transition_pool end
 
     if cfg.register_probe_enabled or cfg.register_learning_enabled then
         local ok, Probe = pcall(require, "ai.register_probe")
@@ -3935,7 +3970,7 @@ function Main:doBoot()
 
     self.log:info("boot", "核心 v%s 已加载 | 模式=%s | 数据=%s",
         tostring(Core.VERSION), LogText.modeName(self:modeStateKey()), tostring(cfg.data_dir))
-    self.log:info("boot", "热键: Insert 开始学习/暂停 | Delete 代理出招/迭代出招 | Home 代理退出→原生学习 | F5 开启自动代理学习 | F6 日志面板 | F7 中文/英文 Language切换 | F12 连招/单招")
+    self.log:info("boot", "热键: 'Insert' 开始学习/暂停 | 'Delete' 代理出招/迭代出招 | 'Home' 代理退出→原生学习 | 'F5' 一键自动化学习并代理 | 'F6' 日志面板 | 'F7' 中文/英文 Language切换 | 'F12' 连招/单招")
     if self.micro and self.micro.enabled then
         self.log:info("boot", "纯单招学习已启用：当前招→接续招 单步派生 | 安全池 %s/micro", tostring(cfg.data_dir))
     elseif self.micro then
@@ -4095,14 +4130,15 @@ end
 
 -- 单招学习模式：从原生/任意连招中提取命中过的 A->B
 -- 把一段观察到的 A->B 写入普通/飞行安全池（不负责清理滚动状态）
-function Main:recordObservedSegment(mon, a, b, p, m, ctx)
+function Main:recordObservedSegment(mon, a, b, p, m, ctx, flying, pool)
     if not (a and b and a ~= b and p and p > 0) then return false end
     -- B 也执行底层过滤，避免把禁止/特殊状态动作继续记入技能池
     if SkillUtil.isForbidden(self.config, b) or SkillUtil.isForbiddenTHK(self.config, b) then
         return false
     end
-    local flying = self:isFlyingMonster(mon)
-    local pool = self.micro_pool
+    -- 复用调用方已算好的飞行判定/池，避免每个距离段重复计算
+    if flying == nil then flying = self:isFlyingMonster(mon) end
+    pool = pool or self.micro_pool
     local skip = false
     if flying and self.flying_pool then
         if ctx and ctx.distance == "4000_plus" then
@@ -4197,39 +4233,48 @@ function Main:recordObservedState(mon, s)
     -- 学习/观察模式下按上一段 A（s.prev）累计权重（多距离也只记一次）：
     -- 段内有玩家伤害记一次伤害动作权重；无伤害且 A 持续够长记一次待机权重。
     local segA, segB = s.prev, s.cur
-    if segA and segB and segA ~= segB then
-        local minTime = self.config.micro_min_action_time or 0.2
-        local flying = self:isFlyingMonster(mon)
-        local pool = self.micro_pool
-        if flying and self.flying_pool then
-            if not (s.ctx and s.ctx.distance == "4000_plus") then
-                pool = self.flying_pool
-            else
-                pool = nil
-            end
+    -- 飞行判定只算一次，供 A 权重累计与各距离段记录复用
+    local flying = self:isFlyingMonster(mon)
+    local pool = self.micro_pool
+    if flying and self.flying_pool then
+        if s.ctx and s.ctx.distance == "4000_plus" then
+            pool = nil
+        else
+            pool = self.flying_pool
         end
+    end
+    local damageError = false
+    if segA and segB and segA ~= segB then
         if (s.p or 0) > 0 then
-            if pool and pool.addADamage then pool:addADamage(mon.mon_id, segA) end
-        elseif s.prev_duration and s.prev_duration >= minTime then
+            -- 同一 A→B 连续命中伤害波动过大视为数据错误：
+            -- 该招式重新视为过渡动作，本次脏样本不写入学习/观察池
+            if pool and pool.noteHitDamage then
+                damageError = pool:noteHitDamage(mon.mon_id, segA, segB, s.p) == true
+            end
+            if not damageError and pool and pool.addADamage then
+                pool:addADamage(mon.mon_id, segA)
+            end
+        elseif s.prev_duration and s.prev_duration >= (self.config.micro_min_action_time or 0.2) then
             if pool and pool.addAIdle then pool:addAIdle(mon.mon_id, segA) end
         end
     end
-    if (s.p or 0) <= 0 then
+    if damageError or (s.p or 0) <= 0 then
         return false
     end
     local wrote = false
+    local segPool = (flying and self.flying_pool) or self.micro_pool
     if s.party_distances and #s.party_distances > 0 then
         for _, d in ipairs(s.party_distances) do
             local ctx = {
                 direction = s.ctx and s.ctx.direction,
                 distance = self.micro:distanceOf(d),
             }
-            if self:recordObservedSegment(mon, s.prev, s.cur, s.p or 0, s.m or 0, ctx) then
+            if self:recordObservedSegment(mon, s.prev, s.cur, s.p or 0, s.m or 0, ctx, flying, segPool) then
                 wrote = true
             end
         end
     else
-        wrote = self:recordObservedSegment(mon, s.prev, s.cur, s.p or 0, s.m or 0, s.ctx)
+        wrote = self:recordObservedSegment(mon, s.prev, s.cur, s.p or 0, s.m or 0, s.ctx, flying, segPool)
     end
     return wrote
 end
@@ -4255,7 +4300,7 @@ function Main:observeCombos(mon, player, now)
         or (self.mode == "fixed" and self.learning_in_fixed))) then return end
     if type(mon) ~= "table" or type(mon.fsm) ~= "number" then return end
     local observeDist = mon.party_distance or mon.distance
-    if (tonumber(observeDist) or 0) > (self.config.max_observe_distance or 6000) then
+    if (tonumber(observeDist) or 0) > (self.config.max_observe_distance or 7000) then
         self.observe_states[mon.ptr] = nil
         return
     end
@@ -4322,11 +4367,11 @@ end
 -- 多人：单招路径的队伍受击
 -- -----------------------------------------------------------------------------
 
--- 飞行状态判定：dy < ground_dy 必为地面；dy >= air_dy 必为飞行；100~180 灰区查询飞行白名单
+-- 飞行状态判定：dy < ground_dy 必为地面；dy >= air_dy 必为飞行；100~201 灰区查询飞行白名单
 function Main:isFlyingMonster(mon)
     if type(mon) ~= "table" then return false end
     local cfg = self.config
-    local airDy = cfg.flying_whitelist_air_dy or 180
+    local airDy = cfg.flying_whitelist_air_dy or 201
     local groundDy = cfg.flying_whitelist_ground_dy or 100
     local trace = self.flying_trace
     -- 观察距离门关闭期间不做飞行判定（需回到 <2000 才恢复）
@@ -4526,9 +4571,9 @@ function Main:sample(now)
     for _, mon in ipairs(frame.monsters) do
         self.alive[mon.ptr] = true
         local observeDist = mon.party_distance or mon.distance
-        local inObserveRange = (tonumber(observeDist) or 0) <= (self.config.max_observe_distance or 6000)
+        local inObserveRange = (tonumber(observeDist) or 0) <= (self.config.max_observe_distance or 7000)
         if not inObserveRange then
-            -- 超出普通观察范围（6000）：先把当前未结算段结算进内存记录，
+            -- 超出普通观察范围（7000）：先把当前未结算段结算进内存记录，
             -- 随后 saveAll 写盘，再清除临时观察状态（写盘优先于清除）
             local pending = false
             local s = self.observe_states[mon.ptr]
@@ -4728,6 +4773,8 @@ end
 function Main:logGuard(mon, reason, now)
     if self.config.print_enabled == false then return end
     if self.config.fixed_verbose == false then return end
+    -- 距离过远不打印诊断日志（避免在远处刷屏）
+    if reason == "too_far" then return end
     if not mon or not mon.ptr then return end
 
     -- 用两级表缓存（ptr -> reason -> 时间），避免每帧拼接字符串
@@ -5157,7 +5204,8 @@ function Main:hotkeys(now)
             self.miner:reset()
             self:setMode("learning", now)
             self.learning = false
-            self.log:info("hotkey", "退出代理，恢复原生模式")
+            self.config.micro_observe_combos = false
+            self.log:info("hotkey", "退出代理并同时退出学习，恢复原生学习")
         end
         return
     end
@@ -5166,14 +5214,11 @@ function Main:hotkeys(now)
         self.last_key = now
         self.auto_proxy_learning = not self.auto_proxy_learning
         if self.auto_proxy_learning then
-            self.log:info("hotkey",
-                "一键自动化切换：开（非营地换图后自动开启学习，%.1f 秒后自动 Del 进入代理）",
-                self.config.map_auto_delete_delay or 2.0)
+            self.log:info("hotkey", "一键自动化学习并代理：开")
         else
             self.pendingDeleteAt = nil
             self.pendingInsertAt = nil
-            self.log:info("hotkey",
-                "一键自动化切换：关（换图不自动开启学习/不自动 Del；营地 4 图仍自动关闭学习、清空并热重载）")
+            self.log:info("hotkey", "一键自动化学习并代理：关")
         end
         return
     end
@@ -5229,7 +5274,11 @@ function Main:onDelete(now)
     elseif self.mode == "fixed" then
         self:saveAll("代理出招迭代保存")
         self:clearMemoryData()
-        self.log:info("mode", "迭代代理模式：迭代出招/检查点已更新")
+        -- 代理模式按 Delete 迭代出招时同时开启学习
+        self.learning_in_fixed = true
+        self.config.micro_observe_combos = true
+        if self.micro then self.micro:setPaused(false) end
+        self.log:info("mode", "迭代代理模式：迭代出招/检查点已更新，同时开启学习")
     else
         self.log:info("mode", "当前已关闭")
     end
@@ -5328,6 +5377,9 @@ function Main:reloadConfig()
         self.micro.transition_pool = self.transition_pool
         self.micro.flying_whitelist = self.flying_whitelist
     end
+    if self.flying_whitelist then self.flying_whitelist.transition_pool = self.transition_pool end
+    if self.micro_pool then self.micro_pool.transition_pool = self.transition_pool end
+    if self.flying_pool then self.flying_pool.transition_pool = self.transition_pool end
 
     if self.flying_trace then
         self.flying_trace:setConfig(cfg)
@@ -5616,7 +5668,7 @@ function Micro:distanceOf(d)
     return "4000_plus"
 end
 
--- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向与玩家受击状态参与选招评分
+-- 方向记录 + 距离池上下文：四向 + 四段距离 + plus；方向只记录不参与选招，玩家受击状态参与选招评分
 function Micro:contextOf(mon, player, now)
     -- 方向四元数读取较重：按怪缓存一小段时间，采样/触发时复用
     local ptr = mon and mon.ptr
@@ -5893,9 +5945,19 @@ function Micro:repeatOrRelease(state, mon, now)
     local cfg = self.config
     local p = self.core.clamp(state.p_acc or 0, 0, 1)
     local m = self.core.clamp(state.m_acc or 0, 0, 1)
+    local hitThreshold = cfg.micro_hit_threshold or 0.02
 
     local observePool = self:observePool(state, mon)
-    if observePool then
+    -- 伤害一致性校验：同一 A→B 连续命中伤害波动过大视为数据错误，
+    -- 该招重新视为过渡动作，并跳过本次复读与学习写入，避免异常高伤触发复读。
+    local damageError = false
+    if p >= hitThreshold then
+        local checkPool = observePool or self.pool
+        if checkPool and checkPool.noteHitDamage then
+            damageError = checkPool:noteHitDamage(mon.mon_id, state.a, state.b, p) == true
+        end
+    end
+    if observePool and not damageError then
         local partyP = self.core.clamp(state.party_acc or 0, 0, p)
         if partyP > 0 and state.party_distances and #state.party_distances > 0 then
             for _, d in ipairs(state.party_distances) do
@@ -5916,11 +5978,17 @@ function Micro:repeatOrRelease(state, mon, now)
     -- 只标记 dirty；写盘交给 saveAll（越界保留/手动/模式切换），避免每学完一个 B 就同步写盘
     self.stats.learnings = self.stats.learnings + 1
     if p > 0 then self.stats.hits = self.stats.hits + 1 else self.stats.misses = self.stats.misses + 1 end
-    self:recordKindHit(mon, state, now)
+    if not damageError then
+        self:recordKindHit(mon, state, now)
+    end
 
     local maxRepeat = tonumber(cfg.micro_repeat_max) or 1
     if maxRepeat < 0 then maxRepeat = 0 end
-    if p >= (cfg.micro_repeat_damage or 0.25)
+    -- 高伤复读必须命中（B 已实际执行且本次伤害达到命中阈值），异常数据不触发
+    if not damageError
+        and state.seen_b
+        and p >= hitThreshold
+        and p >= (cfg.micro_repeat_damage or 0.25)
         and (state.repeat_count or 0) < maxRepeat
         and not state.is_bridge
         and math.random() < (cfg.micro_repeat_chance or 0.5)
@@ -6125,9 +6193,12 @@ function Micro:update(mon, player, now, allowNew)
     -- 只有真的接近尾声、准备代理时才做安全闸门检查，减少每帧开销
     local canAct, actReason = self:canAct(mon, player)
     if not canAct then
-        self:diagnose(mon, "guard", now,
-            "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
-            mon.fsm, tostring(actReason))
+        -- 距离过远不打印日志（避免刷屏），只静默等待进入范围
+        if actReason ~= "too_far" then
+            self:diagnose(mon, "guard", now,
+                "[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）",
+                mon.fsm, tostring(actReason))
+        end
         return
     end
 
@@ -6371,6 +6442,8 @@ function Pool:setConfig(config)
     end
     -- F9 改参数（如 micro_fallback_min_damage）后候选缓存全部失效
     self._pick_cache = {}
+    -- 伤害一致性窗口只在内存中保留，参数重载后重新统计
+    self._damage_windows = {}
 end
 
 function Pool:path(mon_id)
@@ -6521,14 +6594,7 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
 
     local damage = p / (samples + prior)
     local taken = m / (samples + prior)
-    -- 方向匹配：历史 dir_weights 在当前玩家相对方向的命中偏好，归一到 [-1, 1]
-    local directionBonus = 0
-    local direction = context and context.direction
-    if direction and type(entry.dir_weights) == "table" then
-        local scale = ((tonumber(entry.dir_weights[direction]) or 0) * df) / (samples + prior)
-        if scale > 1 then scale = 1 elseif scale < -1 then scale = -1 end
-        directionBonus = (cfg.micro_direction_weight or 0) * scale
-    end
+    -- 方向只用于观察记录，不参与选招评分（怪物方向由游戏底层驱动）
     -- 玩家当前受击/硬直状态：玩家无法躲避时，优先命中率高的 B（方向由 orientation 决定）
     local reactBonus = 0
     if context and context.player_react then
@@ -6543,7 +6609,6 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
         + hitWeight * hitRate
         + (cfg.micro_distance_priority_bonus or 0) * (priority or 0)
         - deflectWeight * noHitRate
-        + directionBonus
         + reactBonus
     local cost = selfWeight * taken
     return benefit, cost
@@ -7165,6 +7230,101 @@ function Pool:pickGlobal(mon_id, exclude_fsm, profile, context, filter)
     local chosen = self:chooseFrom(mon_id, list, profile, context)
     if not chosen then return nil end
     return chosen.fsm, chosen.entry
+end
+
+-- 伤害一致性校验：同一 A→B 条目的直接命中伤害应稳定在 ±tolerance 内。
+-- 最近 samples 次命中中，若有 >=bad 次与窗口基准（首个样本）偏差超过 tolerance，判定为数据错误：
+--   * 清空该条目的校验窗口；
+--   * 将该 A 重新视为过渡动作（由过渡池逻辑重新判定攻击还是待机）；
+--   * 清零该 A 的攻击/待机权重。
+-- 返回 true 表示本次样本异常，调用方可跳过复读 / 不把脏样本写入学习池。
+function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
+    local cfg = self.config
+    if cfg.micro_damage_consistency_enabled == false then return false end
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return false end
+    rawP = tonumber(rawP) or 0
+    if rawP < (cfg.micro_hit_threshold or 0.02) then return false end
+    local n = tonumber(cfg.micro_damage_consistency_samples) or 5
+    if n < 2 then return false end
+
+    local perMon = self._damage_windows
+    if not perMon then
+        perMon = {}
+        self._damage_windows = perMon
+    end
+    local byA = perMon[mon_id]
+    if not byA then
+        byA = {}
+        perMon[mon_id] = byA
+    end
+    local byB = byA[a_fsm]
+    if not byB then
+        byB = {}
+        byA[a_fsm] = byB
+    end
+    local win = byB[b_fsm]
+    if not win then
+        win = { samples = {}, count = 0, pos = 0, ref = 0 }
+        byB[b_fsm] = win
+    end
+    local count = win.count
+    if count < n then
+        if count == 0 then win.ref = rawP end
+        count = count + 1
+        win.count = count
+        win.samples[count] = rawP
+    else
+        local pos = (win.pos % n) + 1
+        win.pos = pos
+        win.samples[pos] = rawP
+    end
+    if count < n then return false end
+
+    local vals = win.samples
+    -- 以本轮窗口首个命中伤害为固定基准，统计窗口内偏差超过 tolerance 的次数
+    local ref = win.ref
+    if ref <= 0 then return false end
+    local tol = tonumber(cfg.micro_damage_consistency_tolerance) or 0.05
+    local limit = ref * tol
+    local bad = 0
+    for i = 1, n do
+        local d = vals[i] - ref
+        if d < 0 then d = -d end
+        if d > limit then bad = bad + 1 end
+    end
+    local badNeeded = tonumber(cfg.micro_damage_consistency_bad) or 3
+    if bad < badNeeded then return false end
+
+    -- 数据异常：清空校验窗口，等待下一轮重新统计
+    win.count = 0
+    win.pos = 0
+    win.ref = 0
+
+    -- 重新视为过渡招式（先走过渡池，后续由其逻辑决定移出为攻击还是保留为待机）
+    local tp = self.transition_pool
+    if tp and tp.markTransition then
+        tp:markTransition(mon_id, a_fsm)
+    end
+    -- 清零该 A 的攻击/待机权重，重新判定攻击还是待机
+    local data = self:load(mon_id)
+    local aKey = tostring(a_fsm)
+    local changed = false
+    if data.a_damage and (tonumber(data.a_damage[aKey]) or 0) > 0 then
+        data.a_damage[aKey] = 0
+        changed = true
+    end
+    if data.a_idle and (tonumber(data.a_idle[aKey]) or 0) > 0 then
+        data.a_idle[aKey] = 0
+        changed = true
+    end
+    if changed then data.dirty = true end
+
+    if self.log then
+        self.log:info("micro_damage_error_" .. tostring(mon_id) .. "_" .. aKey,
+            "[单招] 伤害数据异常 当前招=%s→接续招=%s：%d 次命中中 %d 次偏差>%.0f%%（基准=%.3f），重新视为过渡动作",
+            aKey, tostring(b_fsm), n, bad, tol * 100, ref)
+    end
+    return true
 end
 
 -- 一次拦截窗口的奖惩：命中率 + 伤害 + 高爆发 + 范围/大伤害

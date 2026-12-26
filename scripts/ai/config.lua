@@ -92,8 +92,8 @@ Config.random_abort_chance = 0.1    -- 每次真正推进前随机退出代理�
 Config.random_jump_chance = 0       -- 随机跳转/脱离脚本的概率（严格连招默认关闭）
 Config.rest_time = 0.8              -- 一套结束后的休息时长（秒）
 Config.intercepts_per_minute = 6    -- 每分钟最多代理次数（降低可减少对自然动作的打断）
-Config.max_intercept_distance = 6000 -- 代理距离上限（6000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
-Config.max_observe_distance = 6000   -- 普通观察/连招学习距离：<=6000 开启，>6000 跳过；飞行模式另有 >6000 关闭 / <2000 恢复门
+Config.max_intercept_distance = 7000 -- 代理距离上限（7000；不影响观察学习范围；距离池仍四段，>4000 为 4000_plus）
+Config.max_observe_distance = 7000   -- 普通观察/连招学习距离：<=7000 开启，>7000 跳过；飞行模式另有 >7000 关闭 / <2000 恢复门
 Config.write_grace = 0.6            -- 写入后等待游戏切换的宽限（秒）
 Config.face_player_after_combo = false -- 实验性：连招结束后把怪物转向玩家（未验证，可能抖动）
 
@@ -128,6 +128,12 @@ Config.micro_cooldown = 2.0          -- 一次拦截结束后的冷却（秒）
 Config.micro_repeat_chance = 0.45    -- B 高伤后复读的概率
 Config.micro_repeat_max = 2          -- 同一 B 连续复读次数上限（原始一次之外最多复读该次数）
 Config.micro_repeat_damage = 0.25    -- 触发复读的玩家掉血比例
+-- 伤害一致性校验：同一招（A→B）连续 N 次直接命中，若其中 >=bad 次与基准偏差超过 tolerance，
+-- 视为其他招式伤害/读血误差导致的数据错误，该招重新视为过渡动作并跳过本次复读。
+Config.micro_damage_consistency_enabled = true
+Config.micro_damage_consistency_samples = 5    -- 一致性统计窗口样本数
+Config.micro_damage_consistency_tolerance = 0.05 -- 允许的伤害上下浮动比例（5%）
+Config.micro_damage_consistency_bad = 3        -- 窗口内偏差超过 tolerance 达到该次数即判为数据错误
 Config.micro_prior_samples = 5       -- 黑龙学习机的先验样本数（平滑小样本，防止早期偶然高伤锁死）
 Config.micro_strength = 1.65         -- 黑龙学习机的强度（高分候选加权）
 Config.micro_orientation = 1         -- +1 虐玩家，-1 帮玩家
@@ -161,7 +167,6 @@ Config.micro_adaptive_boost = 0.2     -- 最近同招占比 100% 时的额外探
 Config.micro_exploration_min = 0.22   -- 所有阶段探索率的硬下限（含 critical）
 Config.micro_exploration_max = 0.75   -- 自适应探索率上限
 Config.micro_unsampled_chance = 0.15  -- 跨距离池试招概率（取当前候选外的已知 B）
-Config.micro_direction_weight = 0.5   -- 方向匹配加分权重（dir_weights 参与选招）
 Config.micro_react_hit_bonus = 0.5    -- 玩家受击/硬直时命中率项加分权重
 Config.micro_kind_weight = 1.0        -- 善良阶段选招的“善良权重”加成系数（命中但无直接伤害累计）
 Config.micro_kind_hit_step = 1        -- 命中但无直接伤害时善良权重增加步长
@@ -197,18 +202,18 @@ Config.micro_damage_react_mult = 1.2       -- 玩家处于受击/硬直时伤害
 -- 飞行高度状态追踪（仅内存；不写 CSV/不打印 [飞行] 日志；供白名单与飞行判定使用）
 -- =============================================================================
 -- 飞行高度状态追踪（仅内存，无日志写盘/代理台打印；供白名单与飞行判定使用）
-Config.flying_trace_max_distance = 6000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
-Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~6000 仍不学习
+Config.flying_trace_max_distance = 7000    -- 超过该距离：关闭该怪飞行观察学习（死亡回营地/路途过远+坡度噪声）
+Config.flying_trace_restore_distance = 2000 -- 关闭后必须回到 < 该值（回战场）才恢复观察；关闭后 2000~7000 仍不学习
 Config.flying_observe_interval = 0.2       -- 白名单定时观察间隔（秒；0.2 接近旧离线整文件采样密度，不写盘）
 Config.flying_trace_every_n_frames = 3     -- 高度状态追踪每 N 帧运行一次（1=每帧；越大越省，20Hz@60fps）
 
 -- 飞行白名单在线推演（只统计/保存白名单，不改学习/选招）
--- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~170) 忽略
+-- dy >= air_dy 记飞行样本；dy < ground_dy 记地面样本；中间 (100~201) 忽略
 Config.flying_whitelist_enabled = true
-Config.flying_whitelist_air_dy = 180
+Config.flying_whitelist_air_dy = 201
 Config.flying_whitelist_ground_dy = 100
 Config.flying_whitelist_air_step = 1       -- dy>=air_dy 时飞行权重 +step
-Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~180) 忽略
+Config.flying_whitelist_ground_step = 1    -- dy<ground_dy 时飞行权重 -step；中间 (100~201) 忽略
 Config.flying_whitelist_max_weight = 100   -- 权重封顶；weight>0 在飞行白名单/飞行技能池，降到 0 即移除
 Config.flying_whitelist_air_ratio = 0.5    -- 明确样本中飞行占比 >= 该值才进入白名单（权重+比例双条件）
 Config.flying_whitelist_min_samples = 5    -- 明确样本（air+ground）至少达到该值才进入白名单
@@ -309,7 +314,7 @@ Config.safe_guard = {
 -- 6. 数据持久化（Store）
 -- =============================================================================
 Config.data_dir = "MHW-AILearn/data" -- 数据根目录（连招、单招池、各学习池都在其下）
-Config.persist_to_disk = true        -- 启用磁盘持久化：Delete/Home/模式切换/超过6000距离时保存
+Config.persist_to_disk = true        -- 启用磁盘持久化：Delete/Home/模式切换/超过7000距离时保存
 Config.backup_count = 1              -- 保留的历史备份份数
 Config.export_json = false           -- 是否额外导出 lab.json 供外部分析
 Config.single_target_damage = true   -- 玩家掉血只归因给最近的一只怪（多怪场景）

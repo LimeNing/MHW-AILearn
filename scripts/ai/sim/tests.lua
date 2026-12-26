@@ -69,7 +69,7 @@ local function newConfig()
         rest_time = 1.0,
         write_grace = 0.8,
         intercepts_per_minute = 0,
-        max_intercept_distance = 6000,
+        max_intercept_distance = 7000,
         -- store（仅 store 测试会使用临时 data_dir）
         backup_count = 0,
         single_target_damage = true,

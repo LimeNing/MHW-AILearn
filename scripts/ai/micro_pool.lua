@@ -122,6 +122,8 @@ function Pool:setConfig(config)
     end
     -- F9 改参数（如 micro_fallback_min_damage）后候选缓存全部失效
     self._pick_cache = {}
+    -- 伤害一致性窗口只在内存中保留，参数重载后重新统计
+    self._damage_windows = {}
 end
 
 function Pool:path(mon_id)
@@ -272,14 +274,7 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
 
     local damage = p / (samples + prior)
     local taken = m / (samples + prior)
-    -- 方向匹配：历史 dir_weights 在当前玩家相对方向的命中偏好，归一到 [-1, 1]
-    local directionBonus = 0
-    local direction = context and context.direction
-    if direction and type(entry.dir_weights) == "table" then
-        local scale = ((tonumber(entry.dir_weights[direction]) or 0) * df) / (samples + prior)
-        if scale > 1 then scale = 1 elseif scale < -1 then scale = -1 end
-        directionBonus = (cfg.micro_direction_weight or 0) * scale
-    end
+    -- 方向只用于观察记录，不参与选招评分（怪物方向由游戏底层驱动）
     -- 玩家当前受击/硬直状态：玩家无法躲避时，优先命中率高的 B（方向由 orientation 决定）
     local reactBonus = 0
     if context and context.player_react then
@@ -294,7 +289,6 @@ local function scoreOf(cfg, entry, profile, priority, context, now, df)
         + hitWeight * hitRate
         + (cfg.micro_distance_priority_bonus or 0) * (priority or 0)
         - deflectWeight * noHitRate
-        + directionBonus
         + reactBonus
     local cost = selfWeight * taken
     return benefit, cost
@@ -916,6 +910,101 @@ function Pool:pickGlobal(mon_id, exclude_fsm, profile, context, filter)
     local chosen = self:chooseFrom(mon_id, list, profile, context)
     if not chosen then return nil end
     return chosen.fsm, chosen.entry
+end
+
+-- 伤害一致性校验：同一 A→B 条目的直接命中伤害应稳定在 ±tolerance 内。
+-- 最近 samples 次命中中，若有 >=bad 次与窗口基准（首个样本）偏差超过 tolerance，判定为数据错误：
+--   * 清空该条目的校验窗口；
+--   * 将该 A 重新视为过渡动作（由过渡池逻辑重新判定攻击还是待机）；
+--   * 清零该 A 的攻击/待机权重。
+-- 返回 true 表示本次样本异常，调用方可跳过复读 / 不把脏样本写入学习池。
+function Pool:noteHitDamage(mon_id, a_fsm, b_fsm, rawP)
+    local cfg = self.config
+    if cfg.micro_damage_consistency_enabled == false then return false end
+    if type(a_fsm) ~= "number" or type(b_fsm) ~= "number" then return false end
+    rawP = tonumber(rawP) or 0
+    if rawP < (cfg.micro_hit_threshold or 0.02) then return false end
+    local n = tonumber(cfg.micro_damage_consistency_samples) or 5
+    if n < 2 then return false end
+
+    local perMon = self._damage_windows
+    if not perMon then
+        perMon = {}
+        self._damage_windows = perMon
+    end
+    local byA = perMon[mon_id]
+    if not byA then
+        byA = {}
+        perMon[mon_id] = byA
+    end
+    local byB = byA[a_fsm]
+    if not byB then
+        byB = {}
+        byA[a_fsm] = byB
+    end
+    local win = byB[b_fsm]
+    if not win then
+        win = { samples = {}, count = 0, pos = 0, ref = 0 }
+        byB[b_fsm] = win
+    end
+    local count = win.count
+    if count < n then
+        if count == 0 then win.ref = rawP end
+        count = count + 1
+        win.count = count
+        win.samples[count] = rawP
+    else
+        local pos = (win.pos % n) + 1
+        win.pos = pos
+        win.samples[pos] = rawP
+    end
+    if count < n then return false end
+
+    local vals = win.samples
+    -- 以本轮窗口首个命中伤害为固定基准，统计窗口内偏差超过 tolerance 的次数
+    local ref = win.ref
+    if ref <= 0 then return false end
+    local tol = tonumber(cfg.micro_damage_consistency_tolerance) or 0.05
+    local limit = ref * tol
+    local bad = 0
+    for i = 1, n do
+        local d = vals[i] - ref
+        if d < 0 then d = -d end
+        if d > limit then bad = bad + 1 end
+    end
+    local badNeeded = tonumber(cfg.micro_damage_consistency_bad) or 3
+    if bad < badNeeded then return false end
+
+    -- 数据异常：清空校验窗口，等待下一轮重新统计
+    win.count = 0
+    win.pos = 0
+    win.ref = 0
+
+    -- 重新视为过渡招式（先走过渡池，后续由其逻辑决定移出为攻击还是保留为待机）
+    local tp = self.transition_pool
+    if tp and tp.markTransition then
+        tp:markTransition(mon_id, a_fsm)
+    end
+    -- 清零该 A 的攻击/待机权重，重新判定攻击还是待机
+    local data = self:load(mon_id)
+    local aKey = tostring(a_fsm)
+    local changed = false
+    if data.a_damage and (tonumber(data.a_damage[aKey]) or 0) > 0 then
+        data.a_damage[aKey] = 0
+        changed = true
+    end
+    if data.a_idle and (tonumber(data.a_idle[aKey]) or 0) > 0 then
+        data.a_idle[aKey] = 0
+        changed = true
+    end
+    if changed then data.dirty = true end
+
+    if self.log then
+        self.log:info("micro_damage_error_" .. tostring(mon_id) .. "_" .. aKey,
+            "[单招] 伤害数据异常 当前招=%s→接续招=%s：%d 次命中中 %d 次偏差>%.0f%%（基准=%.3f），重新视为过渡动作",
+            aKey, tostring(b_fsm), n, bad, tol * 100, ref)
+    end
+    return true
 end
 
 -- 一次拦截窗口的奖惩：命中率 + 伤害 + 高爆发 + 范围/大伤害
