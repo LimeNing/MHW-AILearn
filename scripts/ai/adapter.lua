@@ -295,6 +295,7 @@ end
 
 function Adapter:setConfig(config)
     self.config = config
+    self._playerMinHpMax = nil -- 配置热重载后重新读取白名单 hp_max 阈值
 end
 
 function Adapter:setClock(clock)
@@ -690,8 +691,6 @@ function Adapter:partyLoss()
             self.party_logged = true
             self.log:info("party", "多人队伍生命值基址无效，连招回退本地玩家")
         end
-        -- 空队伍/基址无效时也输出探测诊断（联机采集需要看到“未进任务/未就绪”状态）
-        self:logPartyProbe(type(party) == "table" and party or {}, now)
         return nil
     end
     -- 复用临时表，避免每帧分配/回收 4~6 张表
@@ -726,7 +725,7 @@ function Adapter:partyLoss()
             local max, cur = item.hp_max, item.hp
             local hpOk = item.hp_valid == true
                 and max > 1 and max < 10000 and cur >= 0 and cur <= max * 1.2
-            if hpOk and not self:isPalicoSlot(item) then
+            if hpOk and self:isPlayerSlot(item) then
                 local fsm = item.fsm
                 if type(fsm) ~= "number" then fsm = 0 end
                 local lmt = item.lmt
@@ -811,7 +810,6 @@ function Adapter:partyLoss()
         self.party_logged = true
         self.log:info("party", "多人队伍生命值已启用：玩家数=%d", count)
     end
-    self:logPartyProbe(party, now)
     return self.core.clamp(loss, 0, 1)
 end
 
@@ -825,7 +823,11 @@ function Adapter:isPlayerSlot(item)
     local slot = item.slot
     if type(slot) ~= "number" or slot < 0 or slot >= PLAYER_SLOT_COUNT then return false end
     -- 真实玩家满血大概率 200hp：槽位 0..3 中 hp_max 过小的槽位（如随从猫）不按玩家处理
-    local minHpMax = tonumber(self.config and self.config.party_player_min_hp_max) or 150
+    local minHpMax = self._playerMinHpMax
+    if minHpMax == nil then
+        minHpMax = tonumber(self.config and self.config.party_player_min_hp_max) or 150
+        self._playerMinHpMax = minHpMax
+    end
     local hpMax = tonumber(item.hp_max)
     if minHpMax > 0 and hpMax and hpMax < minHpMax then return false end
     return true

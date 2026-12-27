@@ -1962,6 +1962,7 @@ function Main:hotConfig()
         sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
         fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
         mapDeleteDelay = tonumber(cfg.map_auto_delete_delay) or 2.0,
+        probe = cfg.party_probe_enabled == true,
     }
     self._hot = h
     return h
@@ -2050,11 +2051,11 @@ function Main:tickInner()
         pcall(function() self.adapter:init() end)
     end
 
-    -- 联机随从猫探测：独立于 AI 模式/战斗状态，每 10 秒落盘一次（受 party_probe_enabled/max 控制）
-    if self.adapter and self.adapter.probeTick and (frame % 30) == 0 then
+    local hot = self._hot or self:hotConfig()
+    -- 联机随从猫探测（默认关闭）：仅 party_probe_enabled=true 时每 30 帧尝试一次（内部 10 秒节流）
+    if hot.probe and self.adapter and self.adapter.probeTick and (frame % 30) == 0 then
         self.adapter:probeTick(now)
     end
-    local hot = self._hot or self:hotConfig()
     -- 每 30 帧检测地图切换（营地/非营地统一按 town_maps 白名单判断）
     if (frame % 30) == 0 then self:townCheck(now) end
     if perf then tSeg = self:perfSegment("town", tSeg) end

@@ -708,3 +708,9 @@
 - `scripts/ai/adapter.lua`：新增 `probeTick`（10 秒节流/上限检查后调用 `fastParty` + `logPartyProbe`）；`logPartyProbe` 扩展输出：全 24 槽原始指针 `全槽 ptrs=[...]`、玩家基址结构（PlayerBasePlot）前 0xD0 指针 `玩家基址 plot=... ptrs=[...]`、`MHW_AILearn_GetAllMonster` 实体列表（最多 16 项：ptr/id/fsm/坐标），便于定位随从猫地址。
 - `scripts/ai/log_en.lua`：新增三条英文映射。
 - 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 + 6/6 通过；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：关闭探测日志并清理探测热路径开销（不改版本号）
+- 探测采集已完成（单人/双人实测：`ReadParty` 24 槽仅玩家，猫不在槽位/PlayerBasePlot 指针/实体列表），`Config.party_probe_enabled` 默认 `true` → `false`（需要重新采集时改 `true`）。
+- 热路径清理：`Adapter:partyLoss` 移除每轮（每 3/15 帧）对 `logPartyProbe` 的调用；`Main:tickInner` 的独立探测调用改为受 `hot.probe`（`hotConfig` 派生缓存）控制，默认关闭时仅一次布尔判断；`partyLoss` 槽位过滤由 `not self:isPalicoSlot(item)` 改为直接 `self:isPlayerSlot(item)`（少一层方法调用）；`isPlayerSlot` 的 `hp_max` 阈值缓存到 `_playerMinHpMax`（`Adapter:setConfig` 热重载时清空重算）。
+- 日志：探测落盘/面板输出只在 `party_probe_enabled=true` 时执行，默认关闭后不再有探测日志开销；其它运行日志级别不变（`log_level=2`）。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 + 6/6 通过；重新生成内嵌脚本并编译 DLL。

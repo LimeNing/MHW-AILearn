@@ -266,8 +266,8 @@ Config.transition_min_action_time = 0.2    -- A 动作持续达到该时长才�
 -- 关闭或读不到队伍时回退本地玩家掉血
 Config.party_hp_enabled = true
 Config.party_every_n_frames = 3      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
--- 随从猫识别探测（临时诊断）：低频打印槽位布局与槽位/实体原始内存，联机对比 1~2 人（有随从猫）与 3~4 人（无随从猫）后确定猫特征，确认后可关闭
-Config.party_probe_enabled = true
+-- 随从猫识别探测（临时诊断）：默认关闭（已采集完成）；需要重新采集时改 true（低频打印槽位布局/槽位/实体原始内存并落盘）
+Config.party_probe_enabled = false
 Config.party_probe_interval = 10.0    -- 探测日志最小间隔（秒）
 Config.party_probe_max = 120          -- 最多输出探测次数
 Config.party_player_min_hp_max = 150 -- 真实玩家最小血量上限（满血大概率 200hp）：槽位 0..3 中 hp_max 低于该值的按非玩家处理（<=0 关闭）

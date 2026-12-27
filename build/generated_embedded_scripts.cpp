@@ -521,6 +521,7 @@ end
 
 function Adapter:setConfig(config)
     self.config = config
+    self._playerMinHpMax = nil -- 配置热重载后重新读取白名单 hp_max 阈值
 end
 
 function Adapter:setClock(clock)
@@ -916,8 +917,6 @@ function Adapter:partyLoss()
             self.party_logged = true
             self.log:info("party", "多人队伍生命值基址无效，连招回退本地玩家")
         end
-        -- 空队伍/基址无效时也输出探测诊断（联机采集需要看到“未进任务/未就绪”状态）
-        self:logPartyProbe(type(party) == "table" and party or {}, now)
         return nil
     end
     -- 复用临时表，避免每帧分配/回收 4~6 张表
@@ -952,7 +951,7 @@ function Adapter:partyLoss()
             local max, cur = item.hp_max, item.hp
             local hpOk = item.hp_valid == true
                 and max > 1 and max < 10000 and cur >= 0 and cur <= max * 1.2
-            if hpOk and not self:isPalicoSlot(item) then
+            if hpOk and self:isPlayerSlot(item) then
                 local fsm = item.fsm
                 if type(fsm) ~= "number" then fsm = 0 end
                 local lmt = item.lmt
@@ -1037,7 +1036,6 @@ function Adapter:partyLoss()
         self.party_logged = true
         self.log:info("party", "多人队伍生命值已启用：玩家数=%d", count)
     end
-    self:logPartyProbe(party, now)
     return self.core.clamp(loss, 0, 1)
 end
 
@@ -1051,7 +1049,11 @@ function Adapter:isPlayerSlot(item)
     local slot = item.slot
     if type(slot) ~= "number" or slot < 0 or slot >= PLAYER_SLOT_COUNT then return false end
     -- 真实玩家满血大概率 200hp：槽位 0..3 中 hp_max 过小的槽位（如随从猫）不按玩家处理
-    local minHpMax = tonumber(self.config and self.config.party_player_min_hp_max) or 150
+    local minHpMax = self._playerMinHpMax
+    if minHpMax == nil then
+        minHpMax = tonumber(self.config and self.config.party_player_min_hp_max) or 150
+        self._playerMinHpMax = minHpMax
+    end
     local hpMax = tonumber(item.hp_max)
     if minHpMax > 0 and hpMax and hpMax < minHpMax then return false end
     return true
@@ -2062,8 +2064,8 @@ Config.transition_min_action_time = 0.2    -- A 动作持续达到该时长才�
 -- 关闭或读不到队伍时回退本地玩家掉血
 Config.party_hp_enabled = true
 Config.party_every_n_frames = 3      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
--- 随从猫识别探测（临时诊断）：低频打印槽位布局与槽位/实体原始内存，联机对比 1~2 人（有随从猫）与 3~4 人（无随从猫）后确定猫特征，确认后可关闭
-Config.party_probe_enabled = true
+-- 随从猫识别探测（临时诊断）：默认关闭（已采集完成）；需要重新采集时改 true（低频打印槽位布局/槽位/实体原始内存并落盘）
+Config.party_probe_enabled = false
 Config.party_probe_interval = 10.0    -- 探测日志最小间隔（秒）
 Config.party_probe_max = 120          -- 最多输出探测次数
 Config.party_player_min_hp_max = 150 -- 真实玩家最小血量上限（满血大概率 200hp）：槽位 0..3 中 hp_max 低于该值的按非玩家处理（<=0 关闭）
@@ -6326,6 +6328,7 @@ function Main:hotConfig()
         sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
         fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
         mapDeleteDelay = tonumber(cfg.map_auto_delete_delay) or 2.0,
+        probe = cfg.party_probe_enabled == true,
     }
     self._hot = h
     return h
@@ -6414,11 +6417,11 @@ function Main:tickInner()
         pcall(function() self.adapter:init() end)
     end
 
-    -- 联机随从猫探测：独立于 AI 模式/战斗状态，每 10 秒落盘一次（受 party_probe_enabled/max 控制）
-    if self.adapter and self.adapter.probeTick and (frame % 30) == 0 then
+    local hot = self._hot or self:hotConfig()
+    -- 联机随从猫探测（默认关闭）：仅 party_probe_enabled=true 时每 30 帧尝试一次（内部 10 秒节流）
+    if hot.probe and self.adapter and self.adapter.probeTick and (frame % 30) == 0 then
         self.adapter:probeTick(now)
     end
-    local hot = self._hot or self:hotConfig()
     -- 每 30 帧检测地图切换（营地/非营地统一按 town_maps 白名单判断）
     if (frame % 30) == 0 then self:townCheck(now) end
     if perf then tSeg = self:perfSegment("town", tSeg) end
