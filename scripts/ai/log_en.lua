@@ -3,6 +3,12 @@
 -- 占位符顺序与中文格式严格一致；未收录的格式回退中文。
 
 return {
+    ["[队伍探测] 基址无效（未进任务或队伍数组未就绪）"] = "[Party probe] base invalid (not in quest or party array not ready)",
+    ["[队伍探测] 全槽 ptrs=[%s]"] = "[Party probe] all-slot ptrs=[%s]",
+    ["[队伍探测] 玩家基址 plot=0x%X ptrs=[%s]"] = "[Party probe] player base plot=0x%X ptrs=[%s]",
+    ["[队伍探测] 实体列表 n=%d [%s]"] = "[Party probe] entity list n=%d [%s]",
+    ["[队伍探测] 布局 map=%s slots=[%s] players=%d local=0x%X localpos=(%.0f,%.0f)"] = "[Party probe] layout map=%s slots=[%s] players=%d local=0x%X localpos=(%.0f,%.0f)",
+    ["[队伍探测] slot=%s slotBase=0x%X ptr=0x%X local=0x%X player=%s hp=%.0f/%.0f hp_valid=%s fsm=%s lmt=%s pos=(%.0f,%.0f) slot32=[%s] ent32=[%s] fsm32=[%s]"] = "[Party probe] slot=%s slotBase=0x%X ptr=0x%X local=0x%X player=%s hp=%.0f/%.0f hp_valid=%s fsm=%s lmt=%s pos=(%.0f,%.0f) slot32=[%s] ent32=[%s] fsm32=[%s]",
     ["[%s] 安全池过渡: %d"] = "[%s] Safe-pool transition: %d",
     ["[%s] 策略就绪：%d 组连招 / %d 个起手动作 / 安全池 %d 招"] = "[%s] Policy ready: %d combos / %d starters / %d safe-pool actions",
     ["[%s] 策略生成: %d 组连招，安全池 %d 招，候选组1 分数 %.2f"] = "[%s] Policy built: %d combos, %d safe-pool actions, candidate group 1 score %.2f",

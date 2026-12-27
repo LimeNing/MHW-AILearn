@@ -2050,6 +2050,10 @@ function Main:tickInner()
         pcall(function() self.adapter:init() end)
     end
 
+    -- 联机随从猫探测：独立于 AI 模式/战斗状态，每 10 秒落盘一次（受 party_probe_enabled/max 控制）
+    if self.adapter and self.adapter.probeTick and (frame % 30) == 0 then
+        self.adapter:probeTick(now)
+    end
     local hot = self._hot or self:hotConfig()
     -- 每 30 帧检测地图切换（营地/非营地统一按 town_maps 白名单判断）
     if (frame % 30) == 0 then self:townCheck(now) end

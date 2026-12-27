@@ -241,9 +241,13 @@ function Micro:contextOf(mon, player, now)
         local hpMax = tonumber(player.hp_max)
         if hp and hpMax and hpMax > 0 then hpRatio = hp / hpMax end
     end
+    -- 选招距离池优先取当前最近玩家（本地玩家 + 在场玩家槽位，排除随从猫）到怪物的距离
+    local ad = self.adapter
+    local dist = ad and ad.nearestPlayerDistance and ad:nearestPlayerDistance(mon) or nil
+    if not dist or dist <= 0 then dist = mon and mon.distance end
     return {
         direction = direction,
-        distance = self:distanceOf(mon and mon.distance),
+        distance = self:distanceOf(dist),
         player_react = react,
         player_hp_ratio = hpRatio,
     }

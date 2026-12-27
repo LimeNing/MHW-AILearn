@@ -266,6 +266,11 @@ Config.transition_min_action_time = 0.2    -- A 动作持续达到该时长才�
 -- 关闭或读不到队伍时回退本地玩家掉血
 Config.party_hp_enabled = true
 Config.party_every_n_frames = 3      -- 多人队伍 HP 每 N 帧读取一次（增量累积不丢伤害；越大越省）
+-- 随从猫识别探测（临时诊断）：低频打印槽位布局与槽位/实体原始内存，联机对比 1~2 人（有随从猫）与 3~4 人（无随从猫）后确定猫特征，确认后可关闭
+Config.party_probe_enabled = true
+Config.party_probe_interval = 10.0    -- 探测日志最小间隔（秒）
+Config.party_probe_max = 120          -- 最多输出探测次数
+Config.party_player_min_hp_max = 150 -- 真实玩家最小血量上限（满血大概率 200hp）：槽位 0..3 中 hp_max 低于该值的按非玩家处理（<=0 关闭）
 Config.hotkey_every_n_frames = 4     -- 热键批量轮询每 N 帧一次（降频省开销；越大延迟越高）
 
 -- 阶段化档案：>70% benevolent（善意，direction=-1）；<=70% 沿用三阶段恶意：
@@ -407,6 +412,7 @@ Config.register_window_timeout = 12.0 -- 单个事件窗口最长时间（秒）
 -- 安全管理：以下任一条件成立立即放弃代理，不写内存
 Config.safe_guard = {
     require_monster_alive = true,     -- 怪物血量可读且未死亡
+    min_hp_ratio = 0.05,              -- 怪物血量比例低于该值不再发起代理（0.05=5%；<=0 关闭）
     require_player_alive = true,      -- 玩家血量可读且未死亡
     require_in_quest = true,         -- 必须处于任务地图且不是据点
     require_player_near = true,      -- 距离不超过 max_intercept_distance

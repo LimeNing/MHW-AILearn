@@ -26,6 +26,7 @@ local PARTY_STRIDE = 0x740
 local PARTY_SLOTS = 0x18
 local PARTY_PLAYER_OFFSET = 0x8
 local PARTY_HP_OFFSET = 0x7630
+local PLAYER_SLOT_COUNT = 4 -- 真实玩家槽位 0..3：其余槽位为随从猫等非玩家类型，不计入队友统计
 
 local function apiReady()
     return type(MHW_AILearn_GetAddressData) == "function" and type(MHW_AILearn_GetAddress) == "function"
@@ -264,6 +265,7 @@ function Adapter.new(core, config, log, clock)
     self.local_heal_until = 0  -- 本地玩家回血保持截止时间
     self.local_heal_pos = nil  -- 本地玩家最近一次回血位置
     self.party_victims = {} -- 最近一次检测到掉血的队友位置/掉血量（用于距离归池）
+    self.party_positions = {} -- 在场玩家位置（排除随从猫）：最近玩家距离用
     self.party_loss_seq = 0 -- partyLoss 调用序号（供大招识别只消费一次新样本）
     self.party_actions = {} -- ptr -> {fsm,lmt,react_until}，多人逐人直接受击判定
     self.party_direct_loss = 0 -- 本次 partyLoss 中伴随受击动作切换的直接伤害部分
@@ -386,6 +388,9 @@ function Adapter:reset()
     self.local_heal_pos = nil
     self.party_victims = {}
     self.party_actions = {}
+    self.party_positions = {}
+    self._probe_at = nil
+    self._probe_count = 0
     self.party_direct_loss = 0
     -- 队伍读取热路径缓存（槽位指针定期刷新；临时表复用，降低 GC 压力）
     self.party_slot_ptrs = nil
@@ -672,6 +677,10 @@ end
 
 function Adapter:partyLoss()
     self.party_direct_loss = 0
+    -- 每次读取先清空在场玩家位置表：无队伍数据/关闭统计时不会残留旧坐标
+    local positions = self.party_positions
+    if not positions then positions = {}; self.party_positions = positions end
+    for i = #positions, 1, -1 do positions[i] = nil end
     if self.config.party_hp_enabled == false then return nil end
     -- 批量 C++ 读取队伍槽位（一次调用返回所有有效槽位的 ptr/hp/hp_max/fsm/lmt/x/z）
     if not fastParty then return nil end
@@ -681,6 +690,8 @@ function Adapter:partyLoss()
             self.party_logged = true
             self.log:info("party", "多人队伍生命值基址无效，连招回退本地玩家")
         end
+        -- 空队伍/基址无效时也输出探测诊断（联机采集需要看到“未进任务/未就绪”状态）
+        self:logPartyProbe(type(party) == "table" and party or {}, now)
         return nil
     end
     -- 复用临时表，避免每帧分配/回收 4~6 张表
@@ -702,6 +713,7 @@ function Adapter:partyLoss()
     local healUntil = self.party_heal_until
     local healPos = self.party_heal_pos
     local loss, directLoss, count = 0, 0, 0
+    local pn = 0
     local now = self.clock and self.clock:now() or 0
     local cfg = self.config
     local hold = cfg.micro_hit_react_hold or 1.0
@@ -714,7 +726,7 @@ function Adapter:partyLoss()
             local max, cur = item.hp_max, item.hp
             local hpOk = item.hp_valid == true
                 and max > 1 and max < 10000 and cur >= 0 and cur <= max * 1.2
-            if hpOk then
+            if hpOk and not self:isPalicoSlot(item) then
                 local fsm = item.fsm
                 if type(fsm) ~= "number" then fsm = 0 end
                 local lmt = item.lmt
@@ -770,11 +782,22 @@ function Adapter:partyLoss()
                     pos.x = vx
                     pos.z = vz
                 end
+                if hasPos then
+                    pn = pn + 1
+                    local pos = positions[pn]
+                    if not pos then
+                        pos = {}
+                        positions[pn] = pos
+                    end
+                    pos.x = vx
+                    pos.z = vz
+                end
                 next_hp[ptr] = cur
                 count = count + 1
             end
         end
     end
+    for i = pn + 1, #positions do positions[i] = nil end
 
     -- 交换复用表：旧表变为下一轮 scratch，避免分配新表
     self._party_next_hp = prevHpMap
@@ -788,7 +811,191 @@ function Adapter:partyLoss()
         self.party_logged = true
         self.log:info("party", "多人队伍生命值已启用：玩家数=%d", count)
     end
+    self:logPartyProbe(party, now)
     return self.core.clamp(loss, 0, 1)
+end
+
+-- 真实玩家槽位白名单：本地玩家按指针直接确定，其余真实玩家按玩家槽位 0..3；
+-- 槽位 0..3 之外的槽位（随从猫等）一律不视为玩家。
+function Adapter:isPlayerSlot(item)
+    if type(item) ~= "table" then return false end
+    local ptr = item.ptr
+    if type(ptr) ~= "number" or ptr < 0x10000 then return false end
+    if self.player_ptr and self.player_ptr > 0 and ptr == self.player_ptr then return true end
+    local slot = item.slot
+    if type(slot) ~= "number" or slot < 0 or slot >= PLAYER_SLOT_COUNT then return false end
+    -- 真实玩家满血大概率 200hp：槽位 0..3 中 hp_max 过小的槽位（如随从猫）不按玩家处理
+    local minHpMax = tonumber(self.config and self.config.party_player_min_hp_max) or 150
+    local hpMax = tonumber(item.hp_max)
+    if minHpMax > 0 and hpMax and hpMax < minHpMax then return false end
+    return true
+end
+
+-- 非玩家槽位（随从猫等）判定：返回 true 时 partyLoss 不统计该槽位的 HP/位置/动作/回血/受击，
+-- 选招的最近玩家距离也不计入该槽位。
+function Adapter:isPalicoSlot(item)
+    return not self:isPlayerSlot(item)
+end
+
+-- 读取连续 32 位整数（探测日志用）：返回逗号分隔字符串
+-- 探测日志同时写面板与磁盘（MHW_AILearn_DiagLog → MHW-AILearn.log），便于离线分析
+local function probeLog(adapter, key, fmt, ...)
+    adapter.log:info(key, fmt, ...)
+    if type(MHW_AILearn_DiagLog) == "function" then
+        MHW_AILearn_DiagLog(string.format(fmt, ...))
+    end
+end
+
+local function intWords(base, startOff, count)
+    local out = {}
+    for i = 0, count - 1 do
+        out[i + 1] = tostring(read(base + startOff + i * 4, "int"))
+    end
+    return table.concat(out, ",")
+end
+
+-- 随从猫识别探测（临时诊断，party_probe_max 次后停止）：
+-- 低频输出槽位布局摘要 + 每个在场槽位的槽位结构地址/实体指针/候选区域原始 32 位值，
+-- 便于联机对比 1~2 人（有随从猫）与 3~4 人（无随从猫）的槽位差异，确定猫的槽位/地址/特征字段。
+function Adapter:logPartyProbe(party, now)
+    local cfg = self.config
+    if cfg.party_probe_enabled == false then return end
+    local limit = cfg.party_probe_max or 120
+    local count = self._probe_count or 0
+    if count >= limit then return end
+    local interval = cfg.party_probe_interval or 10.0
+    if self._probe_at and now - self._probe_at < interval then return end
+    local base = self.party_base
+    if not base or base <= 0 then
+        base = readPtr64(PARTY_BASE)
+        if base and base > 0 then self.party_base = base end
+    end
+    if not base or base <= 0 then
+        self._probe_at = now
+        self._probe_count = count + 1
+        probeLog(self, "party_probe_base", "[队伍探测] 基址无效（未进任务或队伍数组未就绪）")
+        return
+    end
+    self._probe_at = now
+    self._probe_count = count + 1
+
+    local slots = {}
+    local players = 0
+    for i = 1, #party do
+        local item = party[i]
+        slots[#slots + 1] = tostring(item.slot)
+        if self:isPlayerSlot(item) then players = players + 1 end
+    end
+    local lp = self.frame_player or self.player or {}
+    probeLog(self, "party_probe_layout",
+        "[队伍探测] 布局 map=%s slots=[%s] players=%d local=0x%X localpos=(%.0f,%.0f)",
+        tostring(self.map_id or 0), table.concat(slots, ","), players,
+        self.player_ptr or 0, tonumber(lp.x) or 0, tonumber(lp.z) or 0)
+
+    for i = 1, #party do
+        local item = party[i]
+        local slotIdx = item.slot
+        local sb, slotWords = 0, ""
+        if type(slotIdx) == "number" then
+            sb = base + PARTY_SLOT_OFFSET + slotIdx * PARTY_STRIDE
+            slotWords = intWords(sb, 0, 20)
+        end
+        local ptr = item.ptr or 0
+        local entWords, fsmWords = "", ""
+        if ptr >= 0x10000 then
+            entWords = intWords(ptr, 0, 16)
+            fsmWords = intWords(ptr, 0x6260, 16)
+        end
+        probeLog(self, "party_probe_" .. tostring(slotIdx),
+            "[队伍探测] slot=%s slotBase=0x%X ptr=0x%X local=0x%X player=%s hp=%.0f/%.0f hp_valid=%s fsm=%s lmt=%s pos=(%.0f,%.0f) slot32=[%s] ent32=[%s] fsm32=[%s]",
+            tostring(slotIdx), sb, ptr, self.player_ptr or 0, tostring(self:isPlayerSlot(item)),
+            item.hp or 0, item.hp_max or 0, tostring(item.hp_valid), tostring(item.fsm), tostring(item.lmt),
+            item.x or 0, item.z or 0, slotWords, entWords, fsmWords)
+    end
+
+    -- 全部 24 槽原始指针（含未进入 party 表的槽位）
+    local allSlots = {}
+    for i = 0, PARTY_SLOTS - 1 do
+        local p = readPtr64(base + PARTY_SLOT_OFFSET + i * PARTY_STRIDE + PARTY_PLAYER_OFFSET)
+        if p and p >= 0x10000 then
+            allSlots[#allSlots + 1] = tostring(i) .. ":" .. string.format("0x%X", p)
+        end
+    end
+    probeLog(self, "party_probe_slots", "[队伍探测] 全槽 ptrs=[%s]", table.concat(allSlots, ","))
+
+    -- 玩家基址结构（PlayerBasePlot）前 0xD0 内的指针扫描
+    local plot = readPtr64(PLAYER_BASE)
+    if plot and plot >= 0x10000 then
+        local ptrs = {}
+        for off = 0, 0xD0, 8 do
+            local v = readPtr64(plot + off)
+            if v and v >= 0x10000 then
+                ptrs[#ptrs + 1] = string.format("%X:0x%X", off, v)
+            end
+        end
+        probeLog(self, "party_probe_plot", "[队伍探测] 玩家基址 plot=0x%X ptrs=[%s]",
+            plot, table.concat(ptrs, ","))
+    end
+
+    -- 引擎实体列表（若随从猫在其中可定位）
+    local listFn = MHW_AILearn_GetAllMonster
+    if type(listFn) == "function" then
+        local ok, list = pcall(listFn)
+        if ok and type(list) == "table" then
+            local items = {}
+            for k, v in pairs(list) do
+                local p = tonumber(k) or tonumber(v)
+                if p and p >= 0x10000 and #items < 16 then
+                    local id = read(p + 0x12280, "int")
+                    local fsm = read(p + 0x6278, "int")
+                    local x = read(p + 0x160, "float")
+                    local z = read(p + 0x168, "float")
+                    items[#items + 1] = string.format("%X:id=%s/fsm=%s/(%.0f,%.0f)",
+                        p, tostring(id), tostring(fsm), tonumber(x) or 0, tonumber(z) or 0)
+                end
+            end
+            probeLog(self, "party_probe_list", "[队伍探测] 实体列表 n=%d [%s]",
+                #items, table.concat(items, ","))
+        end
+    end
+end
+
+-- 独立定时探测入口：不依赖 partyLoss/AI 模式（供 Main:tickInner 每 30 帧调用，内部 10 秒节流）
+function Adapter:probeTick(now)
+    local cfg = self.config
+    if not cfg or cfg.party_probe_enabled == false then return end
+    if (self._probe_count or 0) >= (cfg.party_probe_max or 120) then return end
+    local interval = cfg.party_probe_interval or 10.0
+    if self._probe_at and now - self._probe_at < interval then return end
+    local party = type(fastParty) == "function" and fastParty() or nil
+    self:logPartyProbe(type(party) == "table" and party or {}, now)
+end
+
+-- 当前最近玩家距离：取本地玩家与在场玩家槽位（排除随从猫）中离怪物最近者的 2D 距离；
+-- 单招选招的距离池优先使用该距离，无可用玩家位置时回退怪物到本地玩家距离。
+function Adapter:nearestPlayerDistance(mon)
+    if type(mon) ~= "table" then return nil end
+    local mx, mz = tonumber(mon.x), tonumber(mon.z)
+    if not mx or not mz then return nil end
+    local best = nil
+    local positions = self.party_positions
+    local n = positions and #positions or 0
+    for i = 1, n do
+        local p = positions[i]
+        local dx = mx - p.x
+        local dz = mz - p.z
+        local d2 = dx * dx + dz * dz
+        if not best or d2 < best then best = d2 end
+    end
+    local lp = self.frame_player or self.player
+    if lp and tonumber(lp.x) and tonumber(lp.z) then
+        local dx = mx - lp.x
+        local dz = mz - lp.z
+        local d2 = dx * dx + dz * dz
+        if not best or d2 < best then best = d2 end
+    end
+    if best then return math.sqrt(best) end
+    return tonumber(mon.distance)
 end
 
 -- 正在回血的玩家位置列表（本地玩家 + 队伍成员，保持 micro_heal_hold 秒）
@@ -1263,6 +1470,14 @@ function Adapter:canIntervene(mon, player)
         -- 血量读不到时不能当作存活放行，宁可放弃代理
         if not mon or mon.dead or mon.hp_valid ~= true then
             return false, "monster_dead"
+        end
+    end
+    local minHpRatio = tonumber(guard.min_hp_ratio) or 0.05
+    if minHpRatio > 0 and mon and mon.hp_valid == true then
+        local hpMax = tonumber(mon.hp_max) or 0
+        local hp = tonumber(mon.hp) or 0
+        if hpMax > 0 and (hp / hpMax) < minHpRatio then
+            return false, "monster_low_hp"
         end
     end
     if guard.require_player_alive ~= false then

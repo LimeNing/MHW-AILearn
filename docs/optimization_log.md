@@ -676,3 +676,35 @@
 - `README.md` / `README.en.md`：单招命中门说明 8 秒/8.0 → 21 秒/21.0。
 - 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时测试通过（命中后 `hit_ok_until = now + 21`、窗口内放行/过期阻断、无伤动作变化命中、队伍直接伤害命中）；重新生成内嵌脚本并编译 DLL。
 - 版本保持 6.6.7，不新建版本号。
+
+### v6.6.7 追加：单招选招用最近玩家距离 + 怪物血量<5%不代理 + 队友统计白名单（排除随从猫）（不改版本号）
+- `scripts/ai/config.lua`：`safe_guard.min_hp_ratio = 0.05`（怪物血量比例低于 5% 不再发起代理）；新增 `party_probe_enabled = true`、`party_probe_interval = 5.0`、`party_probe_max = 12`（随从猫槽位探测日志，低频、有限次，确认后可关闭）。
+- `scripts/ai/adapter.lua`：
+  - `canIntervene` 在怪物存活检查后新增低血守卫：`hp / hp_max < safe_guard.min_hp_ratio` 时返回 `false, "monster_low_hp"`（单招 `Micro:canAct` 与连招 `executorFrame` 共用）。
+  - 新增真实玩家槽位白名单 `isPlayerSlot`（本地玩家按 `player_ptr` 指针直接确定；其余按玩家槽位 0..3），`isPalicoSlot = not isPlayerSlot`；`partyLoss` 只统计玩家槽位，随从猫等非玩家槽位的 HP/位置/动作/回血/受击全部忽略（不入 `party_victims` / `party_positions` / `party_actions` / 回血位置）。
+  - `partyLoss` 每次维护 `party_positions`（在场玩家坐标；无队伍数据/关闭统计时清空）；新增 `nearestPlayerDistance(mon)`：本地玩家 + 在场玩家槽位中离怪物最近者的 2D 距离，无可用位置回退 `mon.distance`。
+  - 新增 `logPartyProbe`（间隔 5 秒、最多 12 次）：打印每个在场槽位的 slot/ptr/本地玩家 ptr/hp/坐标与槽位结构 0x00..0x4C 原始 32 位值，用于实机确认随从猫槽位分布（玩家槽位 0..3 的白名单假设以该日志为准）。
+- `scripts/ai/micro_executor.lua`：`contextOf` 选招距离池优先取 `adapter:nearestPlayerDistance(mon)`（最近真实玩家距离，不含猫），无有效数据回退 `mon.distance`；回血优先覆盖逻辑保持。
+- `scripts/ai/log_text.lua`：新增 reason `monster_low_hp` 中英文；`scripts/ai/log_en.lua`：队伍探测日志英文映射。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 通过（低血边界/关闭、最近玩家距离与池分类、槽位白名单与本地玩家指针、猫槽位排除、探测日志限频与上限）；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：真实玩家白名单加入 hp_max 阈值（真实玩家满血大概率 200hp）
+- `scripts/ai/config.lua`：新增 `party_player_min_hp_max = 150`（槽位 0..3 中 hp_max 低于该值按非玩家/随从猫处理；<=0 关闭）。
+- `scripts/ai/adapter.lua`：`isPlayerSlot` 在槽位 0..3 白名单基础上要求 `hp_max >= party_player_min_hp_max`（hp_max 不可用时按槽位放行；本地玩家指针匹配不受阈值限制）。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 + 6/6 通过；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：联机随从猫探测日志增强（记录槽位布局与地址，不改版本号）
+- `scripts/ai/config.lua`：`party_probe_interval` 5.0 → 10.0、`party_probe_max` 12 → 120（覆盖一局联机采集；注释说明 1~2 人带随从猫、3~4 人无随从猫的对比用途）。
+- `scripts/ai/adapter.lua`：`logPartyProbe` 改为输出：① 布局行（map、有效槽位索引列表、玩家白名单计数、本地玩家指针/坐标）；② 每槽位行（slot、slotBase 绝对地址、ptr、本地 ptr、player 白名单结果、hp/hp_max、fsm/lmt、坐标、槽位结构 0x00..0x4C 原始 32 位、sPlayer 实体 0x00..0x3C 原始 32 位、实体 0x6260..0x629C 原始 32 位）；新增模块级 `intWords` 辅助函数。
+- `scripts/ai/log_en.lua`：新增布局行/槽位行英文映射。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 + 6/6 通过；重新生成内嵌脚本并编译 DLL。
+- 探测日志限频修复：布局行/槽位行改用独立日志 key（`party_probe_layout`、`party_probe_<slot>`），避免同轮多行被 `Log:allowed` 的 0.5 秒同 key 限频丢弃；已确认开关：`party_probe_enabled=true`、`log_level=2`、`print_enabled=true`。
+- 探测触发增强：`partyLoss` 在空队伍/基址无效时也调用 `logPartyProbe`（输出布局 `slots=[]` 或 `[队伍探测] 基址无效（未进任务或队伍数组未就绪）`，日志 key `party_probe_base`），便于实机定位未触发原因；`log_en.lua` 同步映射。实机日志检查：09:40:57 新 DLL 启动后无探测行（未进任务/未触发），待实机确认。
+- 探测日志落盘修复：Lua `self.log:info` 只写游戏内面板、不落 `MHW-AILearn.log`（文件仅 `diag_log`/脚本错误等 C++ 日志）；新增 `probeLog` 在写面板的同时调用 `MHW_AILearn_DiagLog` 把布局行/槽位行/基址无效诊断写入磁盘日志，便于联机采集分析。
+
+### v6.6.7 追加：探测日志独立定时触发并扩展采集（全 24 槽/玩家基址/实体列表）
+- 实机日志分析（单人 1 人 1 猫，猫退出再进）：布局始终 `slots=[3] players=1`（本地玩家位于槽位 3，`slotBase=0xD71DC2A0`/`0xD663C2A0`），`ReadParty` 的 24 槽数组未出现随从猫槽位；双人任务时段（10:16-10:20）无探测行（原探测依赖 `partyLoss` 调用，AI 关闭/部分状态下不触发），10:20:39 回营地后才出现 `slots=[3]`。
+- `scripts/ai/main.lua`：`Main:tickInner` 每 30 帧调用 `adapter:probeTick(now)`（位于 `mode=off` 早退之前），独立于 AI 模式与战斗状态。
+- `scripts/ai/adapter.lua`：新增 `probeTick`（10 秒节流/上限检查后调用 `fastParty` + `logPartyProbe`）；`logPartyProbe` 扩展输出：全 24 槽原始指针 `全槽 ptrs=[...]`、玩家基址结构（PlayerBasePlot）前 0xD0 指针 `玩家基址 plot=... ptrs=[...]`、`MHW_AILearn_GetAllMonster` 实体列表（最多 16 项：ptr/id/fsm/坐标），便于定位随从猫地址。
+- `scripts/ai/log_en.lua`：新增三条英文映射。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时功能测试 17/17 + 6/6 通过；重新生成内嵌脚本并编译 DLL。
