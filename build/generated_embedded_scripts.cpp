@@ -652,12 +652,16 @@ function Adapter:readPlayer()
     local out = self.player
     out.valid = false
     out.p_loss = 0
+    out.direct_p_loss = 0
+    out.dot_p_loss = 0
     out.hp_valid = false
 
     if not self.player_base or self.player_base <= 0 then self:resolveBases() end
 
     local playerPtr = readPtr(self.player_base, 0x50)
     self.player_ptr = playerPtr
+    local now = self.clock and self.clock:now() or os.time()
+    local actionChanged = playerPtr > 0 and self:playerActionChanged(playerPtr, now) or false
     if playerPtr > 0 then
         out.x = read(playerPtr + 0x160, "float")
         out.y = read(playerPtr + 0x164, "float")
@@ -683,7 +687,10 @@ function Adapter:readPlayer()
 
     if out.hp_valid and self.last_player_hp then
         local delta = (self.last_player_hp - out.hp) / out.hp_max
-        if delta > 0 then out.p_loss = self.core.clamp(delta, 0, 1) end
+        if delta > 0 then
+            -- 与每帧路径一致：只有动作变化/受击保持窗口内的掉血算直接伤害，其余（DoT）只进 dot_p_loss
+            self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+        end
     end
     if out.hp_valid then self.last_player_hp = out.hp end
 
@@ -922,7 +929,9 @@ function Adapter:partyLoss()
     local healPos = self.party_heal_pos
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
-    local hold = self.config.micro_hit_react_hold or 1.0
+    local cfg = self.config
+    local hold = cfg.micro_hit_react_hold or 1.0
+    local healHold = cfg.micro_heal_hold or 2.0
     for a = 1, #party do
         local item = party[a]
         local ptr = item.ptr
@@ -948,6 +957,7 @@ function Adapter:partyLoss()
                 next_actions[ptr] = act
                 local prev = prevHpMap[ptr]
                 local vx, vz = item.x, item.z
+                local hasPos = vx ~= nil and vz ~= nil
                 if prev and cur < prev then
                     local d = (prev - cur) / max
                     loss = loss + d
@@ -956,7 +966,7 @@ function Adapter:partyLoss()
                     end
                     local isDirect = changed or (act.react_until and now <= act.react_until)
                     if isDirect then directLoss = directLoss + d end
-                    if tonumber(vx) and tonumber(vz) then
+                    if hasPos then
                         local v = victims[#victims + 1]
                         if not v then
                             v = {}
@@ -973,19 +983,18 @@ function Adapter:partyLoss()
                 if prev and prev > 0 and cur > prev then
                     local heal = (cur - prev) / max
                     if heal > 1e-4 then
-                        healUntil[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                        healUntil[ptr] = now + healHold
                     end
                 end
-                if (healUntil[ptr] or 0) >= now then
-                    if tonumber(vx) and tonumber(vz) then
-                        local pos = healPos[ptr]
-                        if not pos then
-                            pos = {}
-                            healPos[ptr] = pos
-                        end
-                        pos.x = vx
-                        pos.z = vz
+                local healAt = healUntil[ptr]
+                if healAt and healAt >= now and hasPos then
+                    local pos = healPos[ptr]
+                    if not pos then
+                        pos = {}
+                        healPos[ptr] = pos
                     end
+                    pos.x = vx
+                    pos.z = vz
                 end
                 next_hp[ptr] = cur
                 count = count + 1
@@ -1175,74 +1184,81 @@ end
 -- 分区（从 20° 起顺时针）：front [20,160) 140°，right [160,235) 75°，
 -- back [235,305) 70°，left [305,380) 75°
 -- 0x170 读不到有效四元数时，尝试 0x1A0，并打印一次原始值用于定位偏移
-function Adapter:directionOf(mon, player)
-    if self.config.micro_direction_enabled == false then return nil end
-    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
-    if type(player) ~= "table" then return nil end
+-- 读取怪物四元数朝向（w,x,y,z,len）：读取失败返回 nil（多返回值，避免热路径建表）
+local function readQuatAt(ptr, base)
+    local w, wok = read(ptr + base, "float")
+    local x, xok = read(ptr + base + 0x4, "float")
+    local y, yok = read(ptr + base + 0x8, "float")
+    local z, zok = read(ptr + base + 0xC, "float")
+    if not (wok and xok and yok and zok) then return nil end
+    return w, x, y, z, math.sqrt(w * w + x * x + y * y + z * z)
+end
 
-    local function readQuat(base)
-        local w, wok = read(mon.ptr + base, "float")
-        local x, xok = read(mon.ptr + base + 0x4, "float")
-        local y, yok = read(mon.ptr + base + 0x8, "float")
-        local z, zok = read(mon.ptr + base + 0xC, "float")
-        if not (wok and xok and yok and zok) then return nil end
-        return {
-            w = w, x = x, y = y, z = z,
-            len = math.sqrt(w * w + x * x + y * y + z * z),
-        }
+-- 方向原始值诊断日志（仅异常/首次，每怪最多一条；热路径不创建闭包）
+local function logDirDebug(adapter, ptr, reason,
+    w1, x1, y1, z1, len1, w2, x2, y2, z2, len2)
+    local cache = adapter.dir_debug
+    if not cache then
+        cache = {}
+        adapter.dir_debug = cache
     end
+    if cache[ptr] then return end
+    cache[ptr] = true
+    local s1 = "nil"
+    if w1 ~= nil then
+        s1 = string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f", w1, x1, y1, z1, len1)
+    end
+    local s2 = "nil"
+    if w2 ~= nil then
+        s2 = string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f", w2, x2, y2, z2, len2)
+    end
+    adapter.log:info("micro_dir",
+        "方向原始值 %s 指针=0x%X | 偏移170 %s | 偏移1A0 %s",
+        reason, ptr, s1, s2)
+end
+
+-- 方向判定核心：直接接收玩家坐标（hitDirsOf 等热路径不再临时创建 player 表）
+function Adapter:directionOfPos(mon, px, pz)
+    local cfg = self.config
+    if cfg.micro_direction_enabled == false then return nil end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
+    local ptr = mon.ptr
 
     -- 只读实际使用的四元数（0x170 主用；无效时才读 0x1A0 兜底），避免每次 24 次浮点读取
-    local q170 = readQuat(0x170)
-    local q = q170
-    local needFallback = not q or q.len < 0.5 or q.len > 1.5
-        or (math.abs(q.y) < 0.001 and math.abs(q.z) < 0.001)
-    local q1A0 = nil
+    local rw, rx, ry, rz, rlen = readQuatAt(ptr, 0x170)
+    local w, x, y, z, qlen = rw, rx, ry, rz, rlen
+    local w2, x2, y2, z2, len2 = nil, nil, nil, nil, nil
+    local needFallback = rw == nil or rlen < 0.5 or rlen > 1.5
+        or (math.abs(ry) < 0.001 and math.abs(rz) < 0.001)
     if needFallback then
-        q1A0 = readQuat(0x1A0)
-        if q1A0 and q1A0.len > 0.5 and q1A0.len < 1.5 then
-            q = q1A0
+        w2, x2, y2, z2, len2 = readQuatAt(ptr, 0x1A0)
+        if w2 ~= nil and len2 > 0.5 and len2 < 1.5 then
+            w, x, y, z, qlen = w2, x2, y2, z2, len2
         end
     end
 
-    self.dir_debug = self.dir_debug or {}
-    local function debugQuat(reason)
-        if self.dir_debug[mon.ptr] then return end
-        self.dir_debug[mon.ptr] = true
-        local function str(v)
-            if not v then return "nil" end
-            return string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f",
-                v.w, v.x, v.y, v.z, v.len)
-        end
-        self.log:info("micro_dir",
-            "方向原始值 %s 指针=0x%X | 偏移170 %s | 偏移1A0 %s",
-            reason, mon.ptr, str(q170), str(q1A0))
-    end
-
-    if not q or q.len < 0.001 then
-        debugQuat("无效四元数")
+    if w == nil or qlen < 0.001 then
+        logDirDebug(self, ptr, "无效四元数", rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
 
     -- 标准 Y 轴旋转优先用 y；若 y 接近 0，再用 z 兜底
-    local comp, axis = q.y, "y"
-    if math.abs(comp) < 0.001 and math.abs(q.z) >= 0.001 then
-        comp, axis = q.z, "z"
+    local comp, axis = y, "y"
+    if math.abs(comp) < 0.001 and math.abs(z) >= 0.001 then
+        comp, axis = z, "z"
     end
-    local qlen = math.sqrt(q.w * q.w + comp * comp)
-    if qlen < 0.001 then
-        debugQuat("yaw为0 axis=" .. axis)
+    local qln = math.sqrt(w * w + comp * comp)
+    if qln < 0.001 then
+        logDirDebug(self, ptr, "yaw为0 axis=" .. axis, rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
-    local w = q.w / qlen
-    comp = comp / qlen
     -- 实测朝向整体镜像，yaw 补 180°（可在 config 里调整）
-    local yaw = 2 * math.atan(comp, w) + (self.config.micro_direction_yaw_offset or 0)
+    local yaw = 2 * math.atan(comp / qln, w / qln) + (cfg.micro_direction_yaw_offset or 0)
 
-    local dx = (player.x or 0) - (mon.x or 0)
-    local dz = (player.z or 0) - (mon.z or 0)
+    local dx = (px or 0) - (mon.x or 0)
+    local dz = (pz or 0) - (mon.z or 0)
     if math.abs(dx) + math.abs(dz) < 1 then
-        debugQuat("玩家与怪物坐标重合")
+        logDirDebug(self, ptr, "玩家与怪物坐标重合", rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
 
@@ -1259,6 +1275,13 @@ function Adapter:directionOf(mon, player)
     if shifted >= 190 and shifted < 290 then return "back" end
     if shifted < 190 then return "right" end
     return "left"
+end
+
+function Adapter:directionOf(mon, player)
+    if self.config.micro_direction_enabled == false then return nil end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
+    if type(player) ~= "table" then return nil end
+    return self:directionOfPos(mon, player.x, player.z)
 end
 
 -- -----------------------------------------------------------------------------
@@ -1326,12 +1349,6 @@ end
 function Adapter:hitDirsOf(mon, player)
     if type(mon) ~= "table" then return false, false end
     local front, back = false, false
-    local function check(x, z)
-        local dir = self:directionOf(mon, { x = x, z = z })
-        if dir == "front" then front = true
-        elseif dir == "back" then back = true
-        end
-    end
     local victims = self.party_victims
     local counted = false
     if type(victims) == "table" then
@@ -1339,14 +1356,18 @@ function Adapter:hitDirsOf(mon, player)
             local v = victims[i]
             if v and (v.direct or 0) > 0 and v.x and v.z then
                 counted = true
-                check(v.x, v.z)
+                local dir = self:directionOfPos(mon, v.x, v.z)
+                if dir == "front" then front = true
+                elseif dir == "back" then back = true end
             end
         end
     end
     if not counted and type(player) == "table"
         and ((tonumber(player.p_loss) or 0) > 0 or (tonumber(player.direct_p_loss) or 0) > 0)
         and player.x and player.z then
-        check(player.x, player.z)
+        local dir = self:directionOfPos(mon, player.x, player.z)
+        if dir == "front" then front = true
+        elseif dir == "back" then back = true end
     end
     return front, back
 end
@@ -1424,13 +1445,14 @@ function Adapter:collect()
         target = target or fallback
         if target then
             target.is_target = true
-            target.p_loss = player.p_loss
+            -- 单机观察/连招学习只归因直接伤害（排除持续伤害 DoT；多人由 party_p_loss 直接伤害覆盖）
+            target.p_loss = tonumber(player.direct_p_loss) or 0
             target.player_dead = player.dead
         end
     else
         for _, mon in ipairs(monsters) do
             mon.is_target = true
-            mon.p_loss = player.p_loss
+            mon.p_loss = tonumber(player.direct_p_loss) or 0
             mon.player_dead = player.dead
         end
     end
@@ -1731,6 +1753,7 @@ Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 18
 Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
+Config.micro_hit_detect_cooldown = 8.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
 Config.micro_aoe_weight = 1.8        -- 范围/大伤害权重
 Config.micro_burst_weight = 2.0      -- 高爆发权重
@@ -2025,8 +2048,17 @@ Config.ForbiddenTHK = {
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
 -- 换图自动化（F5 热开关：运行时切换，不写盘）
-Config.auto_proxy_learning = true    -- 默认开启：非据点换图自动学习；到点仅在存在怪物学习数据时才自动 Del 进入代理
-Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
+-- 营地/非营地统一按 4 张 town_maps 白名单地图判断，营地切换即地图切换：
+-- 营地（白名单内）：固有机制 = 热重载配置（保留 F5 状态）+ 关闭学习 + 清空内存；
+--   F5 连携：回营地前学习仍开启（有未保存数据）时先自动保存（flushAll + saveAll）再清空；F5 关闭则不保存。
+-- 非营地（白名单外）：保留内存；F5 开启时自动开启学习，并延迟 map_auto_delete_delay 秒自动 Del 进入代理
+--   （到点仅当前地图怪物已有学习数据才代理，未学习不代理）；F5 关闭时不自动开启学习/代理。
+Config.auto_proxy_learning = true    -- 默认开启
+Config.map_auto_delete_delay = 2.0   -- 非营地换图（F5 开启）后延迟多少秒自动执行 Del 进入代理
+-- town_silent_delay 已移除（营地静默机制已删除）
+Config.auto_iter_delay = 3.0         -- 代理怪物死亡时延迟多少秒自动执行 Del（迭代学习）
+-- auto_iter_death_count 已移除（全队累计死亡 3 次规则移除）；保留字段兼容旧配置
+Config.auto_iter_death_count = 0
 
 return Config
 )MHWS_2_END";
@@ -2037,7 +2069,7 @@ static const char kFileData3[] = R"MHWS_3_END(-- ai/core.lua
 -- =============================================================================
 
 local Core = {}
-Core.VERSION = "6.6.5"
+Core.VERSION = "6.6.7"
 local LogEn = require("ai.log_en")
 local MonsterNames = require("ai.monster_names")
 -- MHW-AILearn：默认只在内存中保存，禁止自动写盘；只有显式开启时才允许写文件。
@@ -3845,6 +3877,8 @@ return {
     ["地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习"] = "Map changed %d -> %d: town map; config hot-reloaded, memory cleared and states reset, learning force-disabled",
     ["地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式"] = "Map changed %d -> %d: non-town; memory kept, learning auto-started; auto Del after %.1f s only if monster learning data exists",
     ["地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）"] = "Map changed %d -> %d: non-town; memory kept (one-key automation is off; no auto learning/control)",
+    ["地图切换 %d → %d（营地）：清空前已自动保存，并热重载配置、关闭学习/清空内存"] = "Map changed %d -> %d (town): auto-saved before clearing, then config hot-reloaded, learning disabled and memory cleared",
+    ["地图切换 %d → %d（营地）：已热重载配置、关闭学习并清空内存，未自动保存"] = "Map changed %d -> %d (town): config hot-reloaded, learning disabled and memory cleared; not auto-saved",
     ["地图切换后无怪物学习数据，跳过自动 Del（保持学习模式）"] = "No monster learning data after map change; skipped auto Del (staying in learning mode)",
     ["一键自动化学习并代理：开"] = "One-key auto learning & proxy: ON",
     ["一键自动化学习并代理：关"] = "One-key auto learning & proxy: OFF",
@@ -3863,6 +3897,7 @@ return {
     ["[单招] 跳过 A=%d：大招（≥%d 人各 ≥%.0f%% 伤害且怪物未掉血），不接管本次出招"] = "[Single] Skip A=%d: ultimate move (>=%d players each >=%.0f%% damage and monster took no HP loss); not taking over this move",
     ["[单招] 暂未代理 当前招=%d：安全闸门未通过（%s）"] = "[Single] Not controlling current=%d: guard failed (%s)",
     ["[单招] 暂未代理 当前招=%d：属于过渡动作"] = "[Single] Not controlling current=%d: transition action",
+    ["[单招] 暂未代理 当前招=%d：A 未命中（等待命中检测）"] = "[Single] Not controlling current=%d: A not hit (waiting for hit detection)",
     ["[单招] 暂未代理 当前招=%d：没有可选接续招（池为空/候选被过滤）"] = "[Single] Not controlling current=%d: no selectable next move (empty/filtered pool)",
     ["[单招] 代理写入失败 当前招=%d → 接续招=%d"] = "[Single] Control write failed current=%d -> next=%d",
     ["据点地图 %d：强制关闭学习"] = "Town map %d: learning force-disabled",
@@ -4111,7 +4146,7 @@ static const char kFileData10[] = R"MHWS_10_END(-- ai/main.lua
 --   Insert  开始学习/暂停
 --   Delete  原生学习=代理出招；代理出招=迭代出招
 --   Home    代理退出→原生学习
---   F5      一键自动化学习并代理开关（默认关闭）
+--   F5      一键自动化学习并代理开关（默认开启）
 --   F6      显示/隐藏 MHW-AILearn 日志面板
 --   F7      面板/日志中文与英文切换
 --   F12     连招/单招模式切换
@@ -4218,8 +4253,10 @@ function Main:doBoot()
     self.mode = cfg.mode or "learning"
     pcall(math.randomseed, os.time())
     self.learning = false
-    self.pendingInsertAt = nil -- 地图切换后延迟自动切换学习状态的时间点
-    self.pendingDeleteAt = nil -- 地图切换后延迟自动执行 Del 的时间点
+    self.pendingDeleteAt = nil -- 非营地换图后延迟自动执行 Del（进入代理）的时间点（F5 连携）
+    self.autoIterAt = nil -- 延迟自动迭代学习（Del）的时间点（怪物死亡/全队累计死亡3次）
+    self.autoIterReason = nil
+    self._deadSeen = {} -- ptr -> 已检测到死亡的代理怪物（仅触发一次）
     self.frame = 0
     self.last_key = 0
     self.last_cleanup = 0
@@ -4253,9 +4290,6 @@ function Main:doBoot()
     self.party_sample_acc = 0
     self.party_micro_direct_acc = 0
     self.party_sample_direct_acc = 0
-    self.town_silent = false -- 据点/营地 4 张地图静默门是否激活
-    self._town_quiet = false -- 已通知 C++ 暂停钩子重试的营地静默状态
-
     self.core = Core
     self.clock = Core.newClock(cfg)
     self.log = Core.newLog(cfg)
@@ -4780,7 +4814,14 @@ function Main:observeCombos(mon, player, now)
     local dot = tonumber(player and player.dot_p_loss) or 0
     if dot >= (self.config.micro_burn_threshold or 0.005) then
         -- 异常技能判定：持续伤害期间每帧通知 trackBurn（累计持续时长，≥5s 才贴标签）
-        self.micro:trackBurn(mon, player, { last_fsm = s.prev or s.cur }, now)
+        -- 复用临时状态表，避免 DoT 期间每次观察都分配新表
+        local burnState = s._burn_state
+        if not burnState then
+            burnState = {}
+            s._burn_state = burnState
+        end
+        burnState.last_fsm = s.prev or s.cur
+        self.micro:trackBurn(mon, player, burnState, now)
     elseif self.micro.burn_states and self.micro.burn_states[mon.ptr] then
         -- 无 DoT 时只在存在异常状态记录时通知，用于冷却/复位
         self.micro:trackBurn(mon, player, nil, now)
@@ -4866,7 +4907,9 @@ function Main:traceFlying(now)
     local frame = self.adapter:traceFrame(snaps)
     if not frame then return end
     local player = frame.player
-    for _, mon in ipairs(frame.monsters or {}) do
+    local monsters = frame.monsters
+    if not monsters then return end
+    for _, mon in ipairs(monsters) do
         trace:update(mon, player, now, self.frame)
     end
 end
@@ -4953,38 +4996,18 @@ function Main:sample(now)
     local frame = self.adapter:collect()
     local player = frame.player
 
-    -- 换图：仅营地 4 图热重载配置并清空内存重置（强制关闭学习）；
-    -- 非营地换图保留内存数据、不热重载；一键自动化开启时自动开启学习，
-    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理。
-    if frame.map_id and frame.map_id > 0 then
-        if self.last_map and self.last_map > 0 and self.last_map ~= frame.map_id then
-            local isTown = self.config.town_maps and self.config.town_maps[frame.map_id] == true
-            if isTown then
-                self:reloadConfig()
-                self.miner:flushAll(now)
-                self:saveAll("地图切换")
-                self:resetForMapSwitch()
-                self.pendingInsertAt = nil
-                self.pendingDeleteAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习",
-                    self.last_map, frame.map_id)
-            elseif self.auto_proxy_learning then
-                self:autoStartLearning(now)
-                self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
-                self.pendingInsertAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
-                    self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
+    -- 地图切换统一处理：营地 = 4 张 town_maps 白名单地图，其余为非营地（不再单独维护进出营地状态）
+    -- 仅在地图变化时写 last_map，地图不变时不产生多余字段写入
+    local map_id = frame.map_id
+    if map_id and map_id > 0 then
+        local last = self.last_map
+        if last ~= map_id then
+            if last and last > 0 then
+                self:onMapChange(map_id, now)
             else
-                self.pendingInsertAt = nil
-                self.pendingDeleteAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）",
-                    self.last_map, frame.map_id)
+                self.last_map = map_id
             end
         end
-        self.last_map = frame.map_id
     end
 
     -- 据点/村里地图（配置 town_maps）：强制关闭学习状态，不设延迟自动翻转
@@ -4997,13 +5020,13 @@ function Main:sample(now)
             self.observe_states = {}
             self.log:info("map", "据点地图 %d：强制关闭学习", frame.map_id)
         end
-        self.pendingInsertAt = nil
-        self.pendingDeleteAt = nil
     end
 
     self.alive = {}
     self.last_monsters = frame.monsters
     self:logRawMonsterIds(self.last_monsters)
+    -- 自动延迟迭代学习判定：代理怪物死亡（延迟 3s）
+    self:updateAutoIterRules(frame.monsters, now)
 
     -- 多人：只归给一只离受击队友最近的怪；距离按“怪物→最近/最远受击队友”分别记录对应池；
     -- 只使用直接伤害（排除中毒/异常等 DoT）
@@ -5115,8 +5138,11 @@ end
 -- 读取本帧怪物视图到复用数组 dst（截断尾部），同时选出最近的非死亡怪作为 target
 function Main:readFrameMonsters(snaps, needProgress, dst)
     local n, target = 0, nil
-    for _, snap in ipairs(snaps) do
-        local mon = self.adapter:readMonsterFrame(snap.ptr, snap, needProgress)
+    local adapter = self.adapter
+    local count = snaps and #snaps or 0
+    for i = 1, count do
+        local snap = snaps[i]
+        local mon = adapter:readMonsterFrame(snap.ptr, snap, needProgress)
         if mon and mon.mon_id ~= "" then
             n = n + 1
             dst[n] = mon
@@ -5136,11 +5162,13 @@ function Main:microFrame(now, allowNew)
         self:logNoMonsters(now)
         return
     end
+    local micro = self.micro
+    local adapter = self.adapter
     -- 暂停且没有待结算的 B：直接交还原生 AI，不读帧
-    if self.micro.paused and not self.micro:hasBusy() then return end
+    if micro.paused and not micro:hasBusy() then return end
 
-    if self.adapter.prepareFrame then self.adapter:prepareFrame(snaps) end
-    local player = self.adapter:readPlayerFrame()
+    if adapter.prepareFrame then adapter:prepareFrame(snaps) end
+    local player = adapter:readPlayerFrame()
     -- 单招学习统计全队受击；读不到队伍或关闭 party_hp_enabled 时保留本地玩家 p_loss
     -- 多人直接伤害通过 mon.party_p_loss 分发给最近/最远怪，player.p_loss 置0避免重复/DoT计入
     local partyLoss, partyDirect = self:partyLossForMicro()
@@ -5160,7 +5188,7 @@ function Main:microFrame(now, allowNew)
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
     local partyDmg = partyDirect or 0
     if partyMode and partyDmg > 0 then
-        local victims = self.adapter.party_victims
+        local victims = adapter.party_victims
         -- 复用临时数组，避免每次队伍掉血都分配新表
         local directVictims = self._direct_victims
         if not directVictims then
@@ -5168,7 +5196,9 @@ function Main:microFrame(now, allowNew)
             self._direct_victims = directVictims
         end
         local dc = 0
-        for _, v in ipairs(victims or {}) do
+        local vc = victims and #victims or 0
+        for i = 1, vc do
+            local v = victims[i]
             if (v.direct or 0) > 0 then
                 dc = dc + 1
                 directVictims[dc] = v
@@ -5186,9 +5216,10 @@ function Main:microFrame(now, allowNew)
     self._pendingPartyDmg = nil
     self._pendingPartyVictims = nil
 
-    for _, mon in ipairs(monsters) do
+    for i = 1, n do
+        local mon = monsters[i]
         mon.is_target = (mon == target)
-        self.micro:update(mon, player, now, allowNew)
+        micro:update(mon, player, now, allowNew)
     end
 end
 
@@ -5214,7 +5245,8 @@ function Main:executorFrame(now)
         target.player_dead = player.dead
     end
 
-    for _, mon in ipairs(monsters) do
+    for mi = 1, #monsters do
+        local mon = monsters[mi]
         if not self:flyingAltGateOpen(mon) then
             -- 高低差门关闭：不代理（含非飞行招式），中止进行中的窗口
             self.executor:abort(mon.ptr, "altitude_gate", now)
@@ -5635,7 +5667,48 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
--- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）
+-- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
+function Main:logRawMonsterIds(monsters)
+    local seenId = self._raw_id_seen
+    if not seenId then
+        seenId = {}
+        self._raw_id_seen = seenId
+    end
+    local seenSub = self._raw_sub_seen
+    if not seenSub then
+        seenSub = {}
+        self._raw_sub_seen = seenSub
+    end
+    local idCache = self.adapter and self.adapter.id_cache
+    local list = monsters or {}
+    for i = 1, #list do
+        local mon = list[i]
+        local ptr = mon and mon.ptr
+        local info = idCache and idCache[ptr]
+        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
+            local sub = type(info.sub) == "number" and info.sub or 0
+            if seenId[ptr] ~= info.id or seenSub[ptr] ~= sub then
+                seenId[ptr] = info.id
+                seenSub[ptr] = sub
+                self.log:info("monster_raw_id",
+                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
+                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
+            end
+        end
+    end
+end
+
+-- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
+function Main:autoStartLearning(now)
+    if self.mode ~= "learning" then
+        self:setMode("learning", now)
+    end
+    if not self.learning then
+        self:handleInsert(now)
+    end
+end
+
+-- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）；用于延迟代理前判断，未学习不代理
 function Main:hasLearnedDataForMonsters(monsters)
     for _, mon in ipairs(monsters or {}) do
         local id = mon and mon.mon_id
@@ -5664,40 +5737,6 @@ function Main:hasLearnedDataForMonsters(monsters)
     return false
 end
 
--- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
-function Main:logRawMonsterIds(monsters)
-    local seen = self._raw_id_seen
-    if not seen then
-        seen = {}
-        self._raw_id_seen = seen
-    end
-    local idCache = self.adapter and self.adapter.id_cache
-    for _, mon in ipairs(monsters or {}) do
-        local ptr = mon and mon.ptr
-        local info = idCache and idCache[ptr]
-        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
-            local sub = type(info.sub) == "number" and info.sub or 0
-            local key = ptr .. ":" .. info.id .. ":" .. sub
-            if not seen[key] then
-                seen[key] = true
-                self.log:info("monster_raw_id",
-                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
-                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
-            end
-        end
-    end
-end
-
--- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
-function Main:autoStartLearning(now)
-    if self.mode ~= "learning" then
-        self:setMode("learning", now)
-    end
-    if not self.learning then
-        self:handleInsert(now)
-    end
-end
-
 -- 换图统一重置：清空内存状态并把学习/代理切回初始态（调用方负责保存与 pending 设置）
 function Main:resetForMapSwitch()
     self.miner:reset()
@@ -5724,36 +5763,31 @@ function Main:resetForMapSwitch()
     self.config.mode = "learning"
     self.config.micro_observe_combos = false
     self.pendingDeleteAt = nil
-    self.pendingInsertAt = nil
+    self:resetDeathRule()
     collectgarbage("collect")
+end
+
+-- 营地静默专用热键：仅 Insert（学习）与 Delete（迭代重置代理）可执行（按下沿一次触发；其余键仍静默）
+-- 读取 5 个热键（Insert/Delete/Home/F5/F12）本轮按下沿：优先 C++ 批量边沿，回退批量掩码/逐键（同步全部键状态）
+function Main:readHotkeyEdges()
+    if self.rawKeyEdgeMask then
+        return self.rawKeyEdgeMask(45, 46, 36, 116, 123)
+    elseif self.rawKeyCheckMask then
+        local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
+        return self:keyEdge(1, ins), self:keyEdge(2, del), self:keyEdge(3, home),
+            self:keyEdge(4, f5), self:keyEdge(5, f12)
+    end
+    return self:edge(45), self:edge(46), self:edge(36), self:edge(116), self:edge(123)
 end
 
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
     -- 批量读取 5 个热键（一次 C++ 调用；无批量接口时回退逐个 edge）
-    local eInsert, eDelete, eHome, eF5, eF12
-    if self.rawKeyEdgeMask then
-        -- C++ 批量按下沿（一次调用替代 5 次 Lua keyEdge 方法调用）
-        eInsert, eDelete, eHome, eF5, eF12 = self.rawKeyEdgeMask(45, 46, 36, 116, 123)
-    elseif self.rawKeyCheckMask then
-        local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
-        eInsert = self:keyEdge(1, ins)
-        eDelete = self:keyEdge(2, del)
-        eHome = self:keyEdge(3, home)
-        eF5 = self:keyEdge(4, f5)
-        eF12 = self:keyEdge(5, f12)
-    else
-        eInsert = self:edge(45)
-        eDelete = self:edge(46)
-        eHome = self:edge(36)
-        eF5 = self:edge(116)
-        eF12 = self:edge(123)
-    end
+    local eInsert, eDelete, eHome, eF5, eF12 = self:readHotkeyEdges()
 
     if eInsert then          -- Insert
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         self:handleInsert(now)
         return
@@ -5761,7 +5795,6 @@ function Main:hotkeys(now)
 
     if eDelete then          -- Delete
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         self:onDelete(now)
         return
@@ -5769,7 +5802,6 @@ function Main:hotkeys(now)
 
     if eHome then          -- Home
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         if self.mode ~= "learning" then
             self.miner:reset()
@@ -5788,7 +5820,6 @@ function Main:hotkeys(now)
             self.log:info("hotkey", "一键自动化学习并代理：开")
         else
             self.pendingDeleteAt = nil
-            self.pendingInsertAt = nil
             self.log:info("hotkey", "一键自动化学习并代理：关")
         end
         return
@@ -5883,42 +5914,6 @@ function Main:setMode(mode, now)
     self.log:info("mode", "当前模式 → %s", LogText.modeName(self:modeStateKey()))
 end
 
--- 定位并预写 loader-config.json；loader 只在启动时读取
-function Main:resolveLoaderConfig()
-    local configured = self.config.loader_config_path or "loader-config.json"
-    local candidates = { configured }
-    if configured == "loader-config.json" then
-        candidates = {
-            "loader-config.json",
-            "../loader-config.json",
-            "../../loader-config.json",
-        }
-    end
-    for _, path in ipairs(candidates) do
-        if self.core.loadFile(path) then return path end
-    end
-    return nil
-end
-
-function Main:setLoaderLogging(enabled)
-    local path = self:resolveLoaderConfig()
-    if not path then return false, "not_found" end
-
-    local text = self.core.loadFile(path)
-    if not text then return false, "load_failed" end
-
-    text = text:gsub('("logfile"%s*:%s*)%a+', '%1' .. tostring(enabled))
-    local level = enabled and "INFO" or "ERROR"
-    text = text:gsub('("logLevel"%s*:%s*)"[^"]*"', '%1"' .. level .. '"')
-
-    local ok, err = self.core.writeFileAtomic(path, text)
-    if not ok then
-        self.log:error("loader_config", "保存 %s 失败: %s", path, tostring(err))
-        return false, err
-    end
-    return true
-end
-
 function Main:reloadConfig()
     package.loaded["ai.config"] = nil
     local ok, cfg = pcall(require, "ai.config")
@@ -5995,77 +5990,97 @@ function Main:reloadConfig()
     self:applyPerfConfig(cfg)
 end
 
--- 据点/营地地图静默：4 张城镇地图（config.town_maps）内除地图检测唤醒外全部功能静默
--- 通知 C++：营地静默期间暂停怪物钩子失败重试（离开静默立即允许重试）
-function Main:setTownQuiet(quiet)
-    quiet = quiet and true or false
-    if self._town_quiet == quiet then return end
-    self._town_quiet = quiet
-    if type(MHW_AILearn_SetTownQuiet) == "function" then
-        pcall(MHW_AILearn_SetTownQuiet, quiet)
-    end
+-- 重置自动延迟迭代/死亡累计状态（新任务/换图/进入营地）
+function Main:resetDeathRule()
+    self.autoIterAt = nil
+    self.autoIterReason = nil
+    self._deadSeen = {}
 end
 
-function Main:enterTownSilence(mapId)
-    self.town_silent = true
-    self:setTownQuiet(true)
-    self.learning = false
-    self.learning_in_fixed = false
-    self.config.micro_observe_combos = false
-    self.pendingInsertAt = nil
-    self.pendingDeleteAt = nil
-    if self.micro then self.micro:reset() end
-    if self.executor then self.executor:reset() end
-    if self.flying_trace then self.flying_trace:resetAll() end
-    self.last_monsters = {}
-    self.alive = {}
-    self.guard_log = {}
-    self.policy_logged = {}
-    self.observe_states = {}
-    self.observe_gates = {}
-    self.micro_seed_cache = {}
-    self.repeat_seen = {}
-    self.last_status = 0
-    self.last_map = mapId
-    self.party_tick_frame = nil
-    self.party_ok = false
-    self.party_micro_acc = 0
-    self.party_sample_acc = 0
-    self.party_micro_direct_acc = 0
-    self.party_sample_direct_acc = 0
+-- 调度一次延迟自动迭代学习（Del）：同一时间只保留最早触发的调度
+function Main:scheduleAutoIter(now, reason, delay)
+    if self.autoIterAt then return end
+    delay = tonumber(delay) or tonumber(self.config.auto_iter_delay) or 3.0
+    self.autoIterAt = now + delay
+    self.autoIterReason = reason
+    self.log:info("auto_iter_" .. tostring(reason),
+        "触发延迟迭代学习（%s）：%.1f 秒后执行一次 Del", tostring(reason), delay)
 end
 
--- 返回 true 表示本帧处于据点静默（调用方直接跳过所有其它逻辑）
-function Main:townSilentTick(now)
-    local adapter = self.adapter
-    if not adapter or not adapter.mapId then return false end
-    local towns = self.config.town_maps
-    if not towns then return false end
-    if self.town_silent then
-        -- 静默中只保留地图检测唤醒：每 6 帧强制刷新一次地图 ID
-        if (self.frame % 6) == 0 then
-            local id = adapter:mapId(true) or 0
-            if id > 0 and towns[id] ~= true then
-                self.town_silent = false
-                self:setTownQuiet(false)
-                return false
+-- 自动延迟迭代学习判定：仅代理怪物死亡（延迟 3s；已移除全队累计死亡 3 次规则）
+function Main:updateAutoIterRules(monsters, now)
+    if self.mode == "fixed" then
+        for _, mon in ipairs(monsters or {}) do
+            if mon.dead == true and mon.ptr and not self._deadSeen[mon.ptr] then
+                self._deadSeen[mon.ptr] = true
+                self:scheduleAutoIter(now, "monster_dead", self.config.auto_iter_delay or 3.0)
+                break
             end
         end
-        return true
     end
-    if not adapter.ready then return false end
-    -- 每 30 帧（约 0.5s）强制刷新一次地图，及时发现进入据点；其余帧直接用缓存地图 ID
-    local id
-    if (self.frame % 30) == 0 then
-        id = adapter:mapId(true) or 0
+end
+
+-- 地图切换统一处理（营地 = 4 张 town_maps 白名单地图，其余为非营地）：
+--   营地：固有机制 = 热重载配置 + 关闭学习 + 清空内存；
+--         F5 连携：回营地前学习仍开启（有未保存数据）则先自动保存再清空（F5 关闭则不保存）。
+--   非营地：保留内存；F5 开启时自动开启学习并延迟 2s 自动 Del 进入代理
+--         （到点仅当前地图怪物已有学习数据时才代理，未学习不代理）；F5 关闭时不自动开启学习/代理。
+function Main:onMapChange(id, now)
+    local prev = self.last_map or 0
+    self.last_map = id
+
+    if self.config.town_maps and self.config.town_maps[id] == true then
+        -- F5 连携：回营地前学习仍开启说明有未保存数据 → 先自动保存再清空
+        local hadLearning = self.learning or self.learning_in_fixed
+        local autoSave = self.auto_proxy_learning and hadLearning
+        if autoSave then
+            self.miner:flushAll(now)
+            self:saveAll("进入营地")
+        end
+        -- reloadConfig 内部保留 F5(auto_proxy_learning)/模式/单招观察开关，不影响 F5 状态
+        self:reloadConfig()
+        -- resetForMapSwitch 会清空 pending(含 pendingDeleteAt)与全部运行缓存，并把学习/代理切回初始态（营地固有状态）
+        self:resetForMapSwitch()
+        if autoSave then
+            self.log:info("town",
+                "地图切换 %d → %d（营地）：清空前已自动保存，并热重载配置、关闭学习/清空内存",
+                prev, id)
+        else
+            self.log:info("town",
+                "地图切换 %d → %d（营地）：已热重载配置、关闭学习并清空内存，未自动保存",
+                prev, id)
+        end
+        return
+    end
+
+    self:resetDeathRule()
+    if self.auto_proxy_learning then
+        local delay = self:hotConfig().mapDeleteDelay
+        self:autoStartLearning(now)
+        self.pendingDeleteAt = now + delay
+        self.log:info("map",
+            "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
+            prev, id, delay)
     else
-        id = adapter.map_id or 0
+        self.pendingDeleteAt = nil
+        self.log:info("map",
+            "地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）",
+            prev, id)
     end
-    if id > 0 and towns[id] == true then
-        self:enterTownSilence(id)
-        return true
+end
+
+-- 每 30 帧检测地图切换（强制刷新地图 ID，营地进出同样按 town_maps 白名单视为地图切换）
+function Main:townCheck(now)
+    local adapter = self.adapter
+    if not adapter or not adapter.ready or not adapter.mapId then return end
+    local towns = self.config.town_maps
+    if not towns then return end
+    local id = adapter:mapId(true) or 0
+    if id <= 0 then return end
+    local last = self.last_map
+    if last and last > 0 and last ~= id then
+        self:onMapChange(id, now)
     end
-    return false
 end
 
 -- 每帧调度用到的派生配置（配置只在启动/热重载时变化，缓存避免每帧 math.max/tonumber）
@@ -6081,6 +6096,7 @@ function Main:hotConfig()
         execEvery = math.max(1, cfg.executor_every_n_frames or 1),
         sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
         fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
+        mapDeleteDelay = tonumber(cfg.map_auto_delete_delay) or 2.0,
     }
     self._hot = h
     return h
@@ -6160,6 +6176,7 @@ function Main:tickInner()
     local perf = self._perfEnabled
     local tSeg = perf and PerfNow() or nil
     self.frame = self.frame + 1
+    local frame = self.frame
     local now = self.clock:tick()
 
     -- engine 可能比本脚本晚加载；未就绪时每 2 秒重试一次
@@ -6169,32 +6186,17 @@ function Main:tickInner()
     end
 
     local hot = self._hot or self:hotConfig()
-    -- 据点/营地 4 张地图：仅每 30 帧检查进入（townSilentTick 内部强制刷新地图），静默中每 6 帧检查离开
-    if (self.frame % 30) == 0 or (self.town_silent and (self.frame % 6) == 0) then
-        if self:townSilentTick(now) then
-            if perf then self:perfSegment("town", tSeg) end
-            return
-        end
-    end
-    if self.town_silent then
-        if perf then self:perfSegment("town", tSeg) end
-        return
-    end
+    -- 每 30 帧检测地图切换（营地/非营地统一按 town_maps 白名单判断）
+    if (frame % 30) == 0 then self:townCheck(now) end
     if perf then tSeg = self:perfSegment("town", tSeg) end
 
-    if (self.frame % hot.hotkeyEvery) == 0 then
+    if (frame % hot.hotkeyEvery) == 0 then
         self:hotkeys(now)
     end
     if perf then tSeg = self:perfSegment("hotkeys", tSeg) end
 
-    -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
-    if self.pendingInsertAt and now >= self.pendingInsertAt then
-        self.pendingInsertAt = nil
-        self.last_key = now
-        self:handleInsert(now)
-    end
-
-    -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
+    -- 非营地换图后延迟代理：F5 连携的 2s 延迟 Del 到点，仅在当前地图怪物已有学习数据时执行
+    -- （未学习不代理，避免第一次见到无数据时乱代理；无数据保持学习模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
         if self:hasLearnedDataForMonsters(self.last_monsters or {}) then
@@ -6215,18 +6217,30 @@ function Main:tickInner()
         end
     end
 
+    -- 自动延迟迭代学习（代理怪物死亡 / 全队累计死亡 3 次）：延迟 3 秒到点执行一次 Del
+    if self.autoIterAt and now >= self.autoIterAt then
+        self.autoIterAt = nil
+        local reason = self.autoIterReason
+        self.autoIterReason = nil
+        if self.mode ~= "off" then
+            self.last_key = now
+            self:onDelete(now)
+        end
+        self.log:info("auto_iter_done", "延迟迭代学习已执行（%s）", tostring(reason or "?"))
+    end
+
     if self.mode == "off" then return end
 
     local cfg = self.config
 
     -- 飞行高度状态追踪降频运行（仅内存；白名单统计/飞行判定依赖）
     local traceActive = self.learning or self.mode == "fixed" or self.learning_in_fixed
-    if traceActive and self.flying_trace and (self.frame % hot.traceEvery) == 0 then
+    if traceActive and self.flying_trace and (frame % hot.traceEvery) == 0 then
         self:traceFlying(now)
     end
     -- 白名单摘要检查/打印降频到每 30 帧（其内部仍按 flying_whitelist_print_interval 秒节流）
     if traceActive and self.flying_trace and self.flying_whitelist and cfg.flying_whitelist_enabled ~= false
-        and (self.frame % 30) == 0 then
+        and (frame % 30) == 0 then
         self.flying_whitelist:tick(now, self:observedMonsters())
     end
     if perf then tSeg = self:perfSegment("trace", tSeg) end
@@ -6235,7 +6249,7 @@ function Main:tickInner()
     if self.mode == "fixed" then
         -- 单招/桥梁路径：按 party_every_n_frames 降频读取全队受击（增量累积，伤害总量不丢）
         if self:isMicroPartyActive() then
-            if (self.frame % hot.partyEvery) == 0 then
+            if (frame % hot.partyEvery) == 0 then
                 self:partyTick()
             else
                 -- 标记本帧已处理（本帧增量为 0），避免消费方回退到 direct partyLoss 读帧
@@ -6244,14 +6258,14 @@ function Main:tickInner()
         end
         if perf then tSeg = self:perfSegment("party", tSeg) end
         if self.micro and self.micro.enabled then
-            if (self.frame % hot.microEvery) == 0 then
+            if (frame % hot.microEvery) == 0 then
                 self:microFrame(now, true)
             end
         else
-            if (self.frame % hot.execEvery) == 0 then
+            if (frame % hot.execEvery) == 0 then
                 self:executorFrame(now)
             end
-            if self.micro and self.micro:hasBusy() and (self.frame % hot.microEvery) == 0 then
+            if self.micro and self.micro:hasBusy() and (frame % hot.microEvery) == 0 then
                 self:microFrame(now, false)
             end
         end
@@ -6267,7 +6281,7 @@ function Main:tickInner()
     if self.mode == "fixed" and self.learning_in_fixed then
         every = hot.fixedSampleEvery
     end
-    if (self.frame % every) ~= 0 then
+    if (frame % every) ~= 0 then
         return
     end
 
@@ -6356,6 +6370,7 @@ function Micro:buildTune()
         triggerRemainingFrames = cfg.micro_trigger_remaining_frames or 2,
         triggerRemainingRatio = cfg.micro_trigger_remaining_ratio or 0,
         triggerTime = cfg.micro_trigger_time or 1.5,
+        hitDetectCooldown = tonumber(cfg.micro_hit_detect_cooldown) or 8.0,
     }
     self._tune = t
     return t
@@ -6558,7 +6573,13 @@ function Micro:bFilter(mon_id)
     end
     local f = cache[mon_id]
     if not f then
-        f = function(fsm) return not self:isBlockedB(mon_id, fsm) end
+        f = function(fsm)
+            if self:isBlockedB(mon_id, fsm) then return false end
+            -- 过渡池动作不作为接续招 B（避免善意阶段把无伤/过渡动作当成善良招选出）
+            local tp = self.transition_pool
+            if tp and tp.isAction and tp:isAction(mon_id, fsm) then return false end
+            return true
+        end
         cache[mon_id] = f
     end
     return f
@@ -6566,6 +6587,9 @@ end
 
 -- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
 function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
+    -- 过渡池动作：A（当前招）排除；B（候选接续招）在 bFilter 中排除
+    local tp = self.transition_pool
+    if tp and tp.isAction and tp:isAction(mon.mon_id, a_fsm) then return nil end
     pool = pool or self:pickPool(flying, context)
     -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升异常标签技能概率）
     if type(context) == "table" then
@@ -6773,8 +6797,58 @@ function Micro:settleAction(mon, a_fsm, a_since, now, hit)
 end
 --]]
 
+-- 单招 A 命中检测（A→B 代理前置条件）：
+--   命中 = 本次 A 直接伤害累计达到命中阈值，或 A 出招窗口内玩家/队伍出现受击动作变化
+--   （被无敌帧/见切躲避时伤害为 0 也算命中）。
+--   命中后记录 hit_ok_until = now + 命中检测冷却（默认 5s），窗口内无需再检测 A 是否命中即可接 B。
+function Micro:trackContact(mon, player, state, now)
+    local fsm = mon.fsm
+    -- A 切换（含释放后重新跟踪）时重置本次 A 的命中接触标记
+    if state.contact_fsm ~= fsm or state.last_fsm ~= fsm then
+        state.contact_fsm = fsm
+        state.a_contact = false
+        state.contact_acc = 0
+        state.contact_since = now
+    end
+    if state.a_contact then return end
+    local tune = self._tune
+    local p = 0
+    if player then
+        local d = player.direct_p_loss
+        if d == nil then d = player.p_loss end
+        p = d or 0
+    end
+    local party = mon.party_p_loss or 0
+    if party > p then p = party end
+    local hit = false
+    if p > 0 then
+        state.contact_acc = (state.contact_acc or 0) + p
+        if state.contact_acc >= (tune.hitThreshold or 0.02) then hit = true end
+    end
+    -- 无伤命中：A 出招窗口内玩家/队伍出现受击动作变化（无敌帧/见切躲避时伤害为 0）
+    if not hit then
+        local adapter = self.adapter
+        if adapter then
+            local last = adapter.player_action_changed_at or 0
+            local partyLast = adapter.party_action_changed_at or 0
+            if partyLast > last then last = partyLast end
+            if last >= (state.contact_since or 0) and last <= now then hit = true end
+        end
+    end
+    if hit then
+        state.a_contact = true
+        state.hit_ok_until = now + (tune.hitDetectCooldown or 8.0)
+    end
+end
+
+-- A 命中门：本次 A 已命中，或处于命中后 8 秒免检测窗口内，才允许 A→B 代理
+function Micro:canProxyByHit(state, now)
+    return state.a_contact == true or now <= (state.hit_ok_until or 0)
+end
+
 -- 过渡动作池：跟踪空闲阶段当前 A 的出招；切换下一招时结算
 function Micro:trackTransition(mon, player, state, now)
+    local cfg = self.config
     local hitThreshold = self._tune.hitThreshold
     if state.last_fsm ~= mon.fsm then
         local prev = state.last_fsm
@@ -6802,12 +6876,13 @@ function Micro:trackTransition(mon, player, state, now)
         end
         -- 缓存当前 A 的池归属，避免触发判定时每帧查过渡池
         local tp = self.transition_pool
-        state.a_transition = (tp ~= nil and self.config.transition_pool_enabled ~= false
+        state.a_transition = (tp ~= nil and cfg.transition_pool_enabled ~= false
             and tp:isAction(mon.mon_id, mon.fsm)) == true
     end
     -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
     -- 多人模式下的 mon.party_p_loss 是已过滤 DoT 的队伍直接伤害，同样算命中；
     -- 中毒/异常等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
+    local adapter = self.adapter
     local direct = player and player.direct_p_loss
     local localLoss
     if direct ~= nil then
@@ -6816,22 +6891,23 @@ function Micro:trackTransition(mon, player, state, now)
         localLoss = (player and player.p_loss) or 0
     end
     local partyLoss = mon.party_p_loss or 0
-    local p_loss = math.max(localLoss, partyLoss)
+    local p_loss = localLoss
+    if partyLoss > p_loss then p_loss = partyLoss end
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
         -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
         -- 前/后方向都已记录时不再重复读取四元数
         if not (state.a_dir_front and state.a_dir_back) then
-            local df, db = self.adapter:hitDirsOf(mon, player)
+            local df, db = adapter:hitDirsOf(mon, player)
             if df then state.a_dir_front = true end
             if db then state.a_dir_back = true end
         end
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
             -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
-            if not SkillUtil.isForbidden(self.config, mon.fsm)
-                and not SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
-                if self.transition_pool and self.config.transition_pool_enabled ~= false then
+            if not SkillUtil.isForbidden(cfg, mon.fsm)
+                and not SkillUtil.isForbiddenTHK(cfg, mon.fsm) then
+                if self.transition_pool and cfg.transition_pool_enabled ~= false then
                     self.transition_pool:markHit(mon.mon_id, mon.fsm)
                 end
                 -- A 直接命中：伤害动作样本 +1（类似飞行白名单 air）
@@ -6850,11 +6926,11 @@ function Micro:trackTransition(mon, player, state, now)
         state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
     end
     -- 消费新的队伍受击样本：按玩家累计当前招窗口内的直接伤害（每个样本只消费一次）
-    local seq = self.adapter and self.adapter.party_loss_seq
+    local seq = adapter and adapter.party_loss_seq
     if seq ~= nil and seq ~= state.a_party_seq then
         state.a_party_seq = seq
         hitChanged = true
-        local victims = self.adapter.party_victims
+        local victims = adapter.party_victims
         if type(victims) == "table" and #victims > 0 then
             local av = state.a_victims
             if not av then
@@ -6868,7 +6944,7 @@ function Micro:trackTransition(mon, player, state, now)
                     local old = av[v.ptr] or 0
                     local new = old + d
                     av[v.ptr] = new
-                    local need = self.config.micro_big_move_victim_loss or 0.5
+                    local need = cfg.micro_big_move_victim_loss or 0.5
                     if old < need and new >= need then
                         state.a_victim_hit = (state.a_victim_hit or 0) + 1
                     end
@@ -6877,12 +6953,11 @@ function Micro:trackTransition(mon, player, state, now)
         end
     end
     -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血；仅伤害/受击样本变化时计算
-    local guardCfg = self.config
-    if hitChanged and guardCfg.micro_big_move_guard ~= false and not state.big_move then
-        local minVictims = guardCfg.micro_big_move_min_victims or 4
-        local need = guardCfg.micro_big_move_victim_loss or 0.5
+    if hitChanged and cfg.micro_big_move_guard ~= false and not state.big_move then
+        local minVictims = cfg.micro_big_move_min_victims or 4
+        local need = cfg.micro_big_move_victim_loss or 0.5
         local count = state.a_victim_hit or 0
-        local noSelfLoss = (guardCfg.micro_big_move_require_no_self_loss == false)
+        local noSelfLoss = (cfg.micro_big_move_require_no_self_loss == false)
             or (state.a_m_acc or 0) <= 1e-4
         if count >= minVictims and noSelfLoss then
             state.big_move = true
@@ -6891,11 +6966,12 @@ function Micro:trackTransition(mon, player, state, now)
 end
 
 function Micro:settleTransition(mon, a_fsm, state, now, takeover)
+    local cfg = self.config
     local tp = self.transition_pool
-    local tpOn = tp and self.config.transition_pool_enabled ~= false
-    if SkillUtil.isForbidden(self.config, a_fsm) then return end
-    if SkillUtil.isForbiddenTHK(self.config, a_fsm) then return end
-    local minTime = self.config.transition_min_action_time or self.config.micro_min_action_time or 0.2
+    local tpOn = tp and cfg.transition_pool_enabled ~= false
+    if SkillUtil.isForbidden(cfg, a_fsm) then return end
+    if SkillUtil.isForbiddenTHK(cfg, a_fsm) then return end
+    local minTime = cfg.transition_min_action_time or cfg.micro_min_action_time or 0.2
     if (now - (state.a_since or now)) < minTime then return end
     if state.a_hit then
         -- 已在命中帧 markHit 移出过渡池，结算时不再重复计数
@@ -7030,6 +7106,10 @@ function Micro:repeatOrRelease(state, mon, now)
     state.last_fsm = nil
     state.a_p_acc = 0
     state.a_hit = false
+    -- 重新开始跟踪 A 时重置命中接触标记（保留 hit_ok_until 8 秒免检测窗口）
+    state.a_contact = false
+    state.contact_fsm = nil
+    state.contact_acc = 0
     local chain = self.chains[mon.ptr] or 0
     if chain >= (cfg.micro_max_chain or 5) then
         local rest = cfg.micro_chain_rest or 5.0
@@ -7158,21 +7238,22 @@ end
 
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+    local states = self.states
+    local ft = self.flying_trace
     -- 怪物已死：清理该怪单招/异常状态并静默退出，不再每 8 秒反复打印“安全闸门未通过（monster_dead）”
     if mon.dead == true or (mon.hp_valid == true and (tonumber(mon.hp) or 1) <= 0.01) then
-        self.states[mon.ptr] = nil
+        states[mon.ptr] = nil
         if self.burn_states then self.burn_states[mon.ptr] = nil end
         return
     end
     -- 地形高度差门：关闭时不学习不代理（含非飞行招式），丢弃该怪进行中的观察/窗口
-    if self.flying_trace and self.flying_trace.altGateOpen
-        and not self.flying_trace:altGateOpen(mon) then
-        self.states[mon.ptr] = nil
+    if ft and ft.altGateOpen and not ft:altGateOpen(mon) then
+        states[mon.ptr] = nil
         if self.burn_states then self.burn_states[mon.ptr] = nil end
         return
     end
 
-    local state = self.states[mon.ptr]
+    local state = states[mon.ptr]
     -- 异常/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
     local burnState = self.burn_states and self.burn_states[mon.ptr]
     if mon.is_target ~= false
@@ -7203,7 +7284,8 @@ function Micro:update(mon, player, now, allowNew)
                     for _, d in ipairs(mon.party_distances) do
                         local exists = false
                         for _, ed in ipairs(state.party_distances) do
-                            if math.abs(ed - d) < 0.5 then exists = true; break end
+                            local diff = ed - d
+                            if diff > -0.5 and diff < 0.5 then exists = true; break end
                         end
                         if not exists then
                             state.party_distances[#state.party_distances + 1] = d
@@ -7247,8 +7329,10 @@ function Micro:update(mon, player, now, allowNew)
     -- 过渡动作池：空闲阶段跟踪当前 A 的完整出招（无命中无伤害入池；造成伤害移出）
     if not state then
         state = {}
-        self.states[mon.ptr] = state
+        states[mon.ptr] = state
     end
+    -- A 命中检测（含无敌帧无伤命中）：与学习范围门无关，命中后 5s 内免检测
+    self:trackContact(mon, player, state, now)
     -- 学习范围滞回门：门关闭时只同步当前动作，不记录过渡/攻击待机权重（代理逻辑不受影响）
     local learningRange = (not self.isLearningRangeFn) or self.isLearningRangeFn(mon)
     if learningRange then
@@ -7267,7 +7351,7 @@ function Micro:update(mon, player, now, allowNew)
     --[[ [隔离：空伤害池] A 实时命中跟踪与切换结算已注释隔离（回退到无此逻辑的版本）
     if not state then
         state = {}
-        self.states[mon.ptr] = state
+        states[mon.ptr] = state
     end
     local hitThreshold = self.config.micro_hit_threshold or 0.02
     local p_loss = tonumber(player and player.p_loss) or 0
@@ -7345,8 +7429,8 @@ function Micro:update(mon, player, now, allowNew)
 
     -- A 为 ForbiddenTHK 状态时不代理 A->B（底层最高优先级，先于过渡动作池；
     -- 替代原“无伤害/空伤害池”待机过滤）
-    if self.config.micro_skip_nonattack ~= false
-        and SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
+    if cfg.micro_skip_nonattack ~= false
+        and SkillUtil.isForbiddenTHK(cfg, mon.fsm) then
         state.skip_fsm = mon.fsm
         self.log:info("micro_forbidden_thk_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
             "[单招] 跳过 当前招=%d：底层禁用状态（ForbiddenTHK），不代理", mon.fsm)
@@ -7357,6 +7441,13 @@ function Micro:update(mon, player, now, allowNew)
     if state.a_transition == true then
         self:diagnose(mon, "transition", now,
             "[单招] 暂未代理 当前招=%d：属于过渡动作", mon.fsm)
+        return
+    end
+
+    -- A 命中门：A 命中（含无伤命中）后 8 秒内免检测；未命中且免检测窗口过期则不接 B（避免打空气）
+    if not self:canProxyByHit(state, now) then
+        self:diagnose(mon, "a_no_hit", now,
+            "[单招] 暂未代理 当前招=%d：A 未命中（等待命中检测）", mon.fsm)
         return
     end
 
@@ -7382,11 +7473,11 @@ function Micro:update(mon, player, now, allowNew)
         return
     end
 
-    local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
+    local chance = self.core.clamp(cfg.micro_intercept_chance or 0.5, 0, 1)
     -- 方向模糊加权：前后方位始终按正常方向权重出招（范围技能标签也不取消方向偏差）
     local dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
     if dirBias ~= 0 then
-        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.05), 0, 1)
+        chance = self.core.clamp(chance + dirBias * (cfg.micro_a_dir_weight_bonus or 0.05), 0, 1)
     end
     -- 范围技能（前后方向权重都封顶）：玩家在左右/未知方位且近距离时额外 +0.05；前后方位按正常方向权重出招
     local aoeBonus = self:rangeSkillBonus(mon, context, dirReleased)
@@ -7396,7 +7487,7 @@ function Micro:update(mon, player, now, allowNew)
     if math.random() > chance then
         state.skip_fsm = mon.fsm
         self.chains[mon.ptr] = 0
-        self.cooldowns[mon.ptr] = now + (self.config.micro_skip_cooldown or 3.0)
+        self.cooldowns[mon.ptr] = now + (cfg.micro_skip_cooldown or 3.0)
         self.stats.skips = self.stats.skips + 1
         self.log:info("micro_skip_" .. tostring(mon.mon_id),
             "[单招] 跳过 当前招=%d，交给原生 AI", mon.fsm)
@@ -7862,17 +7953,40 @@ local function pickWeighted(cfg, list, profile, context, opts)
     local recent = opts.recent
     local cooldown = cfg.micro_diversity_cooldown or 0
     local diversityPenalty = cfg.micro_diversity_penalty or 0
+    -- 循环内不变的配置/阶段常量提取到循环外，避免每个候选重复查表与算术（选招热路径）
+    local kindRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
+    local kindMaxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+    local kindZeroW = (profile and tonumber(profile.zero_hp_bonus)) or cfg.micro_kind_zero_hp_weight or 0
+    local kindMissW = (profile and tonumber(profile.miss_bonus)) or cfg.micro_kind_miss_weight or 0
+    local kindLowW = (profile and tonumber(profile.low_damage_bonus)) or cfg.micro_kind_low_damage_weight or 0
+    local kindLowBurstW = (profile and tonumber(profile.low_burst_bonus)) or cfg.micro_kind_low_burst_weight or 0
+    local kindLowMaxW = (profile and tonumber(profile.low_maxhit_bonus)) or cfg.micro_kind_low_maxhit_weight or 0
+    local kindLowHpThresh = cfg.micro_kind_low_hp_threshold or 0.5
+    local kindLowHpProtect = cfg.micro_kind_low_hp_protect or 1.5
+    local kindHealProtect = cfg.micro_kind_heal_protect or 1.3
+    local kindReactProtect = cfg.micro_kind_react_protect or 1.2
+    local dmgAvgW = cfg.micro_damage_avg_weight or 0.6
+    local dmgBurstW = cfg.micro_damage_burst_weight or 0.6
+    local dmgHeavyW = cfg.micro_damage_heavy_weight or 0.6
+    local dmgMaxW = cfg.micro_damage_maxhit_weight or 0.5
+    local dmgHitW = cfg.micro_damage_hitrate_weight or 0.4
+    local dmgZeroPen = cfg.micro_damage_zero_penalty or 0.8
+    local dmgLowHpThresh = cfg.micro_damage_low_hp_threshold or 0.5
+    local dmgLowHpMult = cfg.micro_damage_low_hp_mult or 1.4
+    local dmgHealMult = cfg.micro_damage_heal_mult or 1.3
+    local dmgReactMult = cfg.micro_damage_react_mult or 1.2
 
     local values, weights = scratchValues, scratchWeights
     local sum = 0
     for i, item in ipairs(list) do
-        local df = decayFactor(item.entry, now, halfLife)
-        local samples = (tonumber(item.entry.samples) or 0) * df
+        local entry = item.entry
+        local df = decayFactor(entry, now, halfLife)
+        local samples = (tonumber(entry.samples) or 0) * df
         local confidence = samples / (samples + prior)
         local strength = baseStrength
             * (minScale + (1 - minScale) * confidence)
             * profileStrength
-        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now, df)
+        local benefit, cost = scoreOf(cfg, entry, profile, item.priority, context, now, df)
         -- 最近被选过的 B 临时降权：避免同一招连续刷屏，与复读逻辑互补
         local penalty = 0
         if recent and cooldown > 0 and diversityPenalty > 0 then
@@ -7885,6 +7999,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
             end
         end
         -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
+        --   前提：曾造成过伤害；在此基础上“命中无伤/易被躲”（零掉血率、未命中率、低伤/低爆发/低最大伤）加善意
         --   zeroRate：零掉血窗口率（总体）
         --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
         --   lowDamageRate：平均伤害越低越善良
@@ -7892,47 +8007,40 @@ local function pickWeighted(cfg, list, profile, context, opts)
         --   lowMaxHitRate：单次最大伤害越低越善良
         --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
         -- 善良/恶意对称权重只做标签区分（a_kind_tag），不加入出招评分/概率权重
+        -- 善意招前提：该招曾造成过伤害（player_loss/max_hit/hits > 0）；
+        -- 从未有伤害历史的过渡/待机动作不加善意分（与过渡池自然区分）
+        local hasDamage = (tonumber(entry.player_loss) or 0) > 0
+            or (tonumber(entry.max_hit) or 0) > 0
+            or (tonumber(entry.hits) or 0) > 0
         local kindBonus = 0
-        if orientation < 0 then
+        if orientation < 0 and hasDamage then
             local denom = samples + prior
-            local hits = (tonumber(item.entry.hits) or 0) * df
-            local bursts = (tonumber(item.entry.bursts) or 0) * df
-            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
-            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local hits = (tonumber(entry.hits) or 0) * df
+            local bursts = (tonumber(entry.bursts) or 0) * df
+            local maxHit = (tonumber(entry.max_hit) or 0) * df
+            local damage = (tonumber(entry.player_loss) or 0) * df / denom
             local zeroRate = math.max(0, samples - hits) / denom
             -- 命中无伤的连续权重已改为善良/恶意竞速标签，missRate 与零伤率同口径
             local missRate = zeroRate
-            local ref = tonumber(cfg.micro_kind_damage_ref) or 0.15
-            local lowDamageRate = ref > 0 and (1 - math.min(1, damage / ref)) or 0
+            local lowDamageRate = kindRef > 0 and (1 - math.min(1, damage / kindRef)) or 0
             local burstRate = samples > 0 and (bursts / samples) or 0
             local lowBurstRate = 1 - math.min(1, burstRate)
-            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
-            local lowMaxHitRate = maxRef > 0 and (1 - math.min(1, maxHit / maxRef)) or 0
-            local zeroW = (profile and tonumber(profile.zero_hp_bonus))
-                or cfg.micro_kind_zero_hp_weight or 0
-            local missW = (profile and tonumber(profile.miss_bonus))
-                or cfg.micro_kind_miss_weight or 0
-            local lowW = (profile and tonumber(profile.low_damage_bonus))
-                or cfg.micro_kind_low_damage_weight or 0
-            local lowBurstW = (profile and tonumber(profile.low_burst_bonus))
-                or cfg.micro_kind_low_burst_weight or 0
-            local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
-                or cfg.micro_kind_low_maxhit_weight or 0
-            kindBonus = zeroW * zeroRate
-                + missW * missRate
-                + lowW * lowDamageRate
-                + lowBurstW * lowBurstRate
-                + lowMaxW * lowMaxHitRate
+            local lowMaxHitRate = kindMaxRef > 0 and (1 - math.min(1, maxHit / kindMaxRef)) or 0
+            kindBonus = kindZeroW * zeroRate
+                + kindMissW * missRate
+                + kindLowW * lowDamageRate
+                + kindLowBurstW * lowBurstRate
+                + kindLowMaxW * lowMaxHitRate
             local protect = 1
             local hpRatio = context and tonumber(context.player_hp_ratio)
-            if hpRatio and hpRatio <= (cfg.micro_kind_low_hp_threshold or 0.5) then
-                protect = protect * (cfg.micro_kind_low_hp_protect or 1.5)
+            if hpRatio and hpRatio <= kindLowHpThresh then
+                protect = protect * kindLowHpProtect
             end
             if context and context.heal_focus then
-                protect = protect * (cfg.micro_kind_heal_protect or 1.3)
+                protect = protect * kindHealProtect
             end
             if context and context.player_react then
-                protect = protect * (cfg.micro_kind_react_protect or 1.2)
+                protect = protect * kindReactProtect
             end
             kindBonus = kindBonus * protect
         end
@@ -7940,35 +8048,33 @@ local function pickWeighted(cfg, list, profile, context, opts)
         local damageBonus = 0
         if orientation > 0 then
             local denom = samples + prior
-            local hits = (tonumber(item.entry.hits) or 0) * df
-            local bursts = (tonumber(item.entry.bursts) or 0) * df
-            local heavy = (tonumber(item.entry.heavy_hits) or 0) * df
-            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
-            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local hits = (tonumber(entry.hits) or 0) * df
+            local bursts = (tonumber(entry.bursts) or 0) * df
+            local heavy = (tonumber(entry.heavy_hits) or 0) * df
+            local maxHit = (tonumber(entry.max_hit) or 0) * df
+            local damage = (tonumber(entry.player_loss) or 0) * df / denom
             local zeroRate = math.max(0, samples - hits) / denom
             local hitRate = hits / denom
             local burstRate = samples > 0 and (bursts / samples) or 0
             local heavyRate = heavy / denom
-            local damageRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
-            local damageRatio = damageRef > 0 and math.min(1, damage / damageRef) or 0
-            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
-            local maxRatio = maxRef > 0 and math.min(1, maxHit / maxRef) or 0
-            damageBonus = (cfg.micro_damage_avg_weight or 0.6) * damageRatio
-                + (cfg.micro_damage_burst_weight or 0.6) * burstRate
-                + (cfg.micro_damage_heavy_weight or 0.6) * heavyRate
-                + (cfg.micro_damage_maxhit_weight or 0.5) * maxRatio
-                + (cfg.micro_damage_hitrate_weight or 0.4) * hitRate
-                - (cfg.micro_damage_zero_penalty or 0.8) * zeroRate
+            local damageRatio = kindRef > 0 and math.min(1, damage / kindRef) or 0
+            local maxRatio = kindMaxRef > 0 and math.min(1, maxHit / kindMaxRef) or 0
+            damageBonus = dmgAvgW * damageRatio
+                + dmgBurstW * burstRate
+                + dmgHeavyW * heavyRate
+                + dmgMaxW * maxRatio
+                + dmgHitW * hitRate
+                - dmgZeroPen * zeroRate
             local mult = 1
             local hpRatio = context and tonumber(context.player_hp_ratio)
-            if hpRatio and hpRatio <= (cfg.micro_damage_low_hp_threshold or 0.5) then
-                mult = mult * (cfg.micro_damage_low_hp_mult or 1.4)
+            if hpRatio and hpRatio <= dmgLowHpThresh then
+                mult = mult * dmgLowHpMult
             end
             if context and context.heal_focus then
-                mult = mult * (cfg.micro_damage_heal_mult or 1.3)
+                mult = mult * dmgHealMult
             end
             if context and context.player_react then
-                mult = mult * (cfg.micro_damage_react_mult or 1.2)
+                mult = mult * dmgReactMult
             end
             -- 异常类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）

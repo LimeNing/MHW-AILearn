@@ -426,12 +426,16 @@ function Adapter:readPlayer()
     local out = self.player
     out.valid = false
     out.p_loss = 0
+    out.direct_p_loss = 0
+    out.dot_p_loss = 0
     out.hp_valid = false
 
     if not self.player_base or self.player_base <= 0 then self:resolveBases() end
 
     local playerPtr = readPtr(self.player_base, 0x50)
     self.player_ptr = playerPtr
+    local now = self.clock and self.clock:now() or os.time()
+    local actionChanged = playerPtr > 0 and self:playerActionChanged(playerPtr, now) or false
     if playerPtr > 0 then
         out.x = read(playerPtr + 0x160, "float")
         out.y = read(playerPtr + 0x164, "float")
@@ -457,7 +461,10 @@ function Adapter:readPlayer()
 
     if out.hp_valid and self.last_player_hp then
         local delta = (self.last_player_hp - out.hp) / out.hp_max
-        if delta > 0 then out.p_loss = self.core.clamp(delta, 0, 1) end
+        if delta > 0 then
+            -- 与每帧路径一致：只有动作变化/受击保持窗口内的掉血算直接伤害，其余（DoT）只进 dot_p_loss
+            self:applyDirectPlayerLoss(out, delta, actionChanged, now)
+        end
     end
     if out.hp_valid then self.last_player_hp = out.hp end
 
@@ -696,7 +703,9 @@ function Adapter:partyLoss()
     local healPos = self.party_heal_pos
     local loss, directLoss, count = 0, 0, 0
     local now = self.clock and self.clock:now() or 0
-    local hold = self.config.micro_hit_react_hold or 1.0
+    local cfg = self.config
+    local hold = cfg.micro_hit_react_hold or 1.0
+    local healHold = cfg.micro_heal_hold or 2.0
     for a = 1, #party do
         local item = party[a]
         local ptr = item.ptr
@@ -722,6 +731,7 @@ function Adapter:partyLoss()
                 next_actions[ptr] = act
                 local prev = prevHpMap[ptr]
                 local vx, vz = item.x, item.z
+                local hasPos = vx ~= nil and vz ~= nil
                 if prev and cur < prev then
                     local d = (prev - cur) / max
                     loss = loss + d
@@ -730,7 +740,7 @@ function Adapter:partyLoss()
                     end
                     local isDirect = changed or (act.react_until and now <= act.react_until)
                     if isDirect then directLoss = directLoss + d end
-                    if tonumber(vx) and tonumber(vz) then
+                    if hasPos then
                         local v = victims[#victims + 1]
                         if not v then
                             v = {}
@@ -747,19 +757,18 @@ function Adapter:partyLoss()
                 if prev and prev > 0 and cur > prev then
                     local heal = (cur - prev) / max
                     if heal > 1e-4 then
-                        healUntil[ptr] = now + (self.config.micro_heal_hold or 2.0)
+                        healUntil[ptr] = now + healHold
                     end
                 end
-                if (healUntil[ptr] or 0) >= now then
-                    if tonumber(vx) and tonumber(vz) then
-                        local pos = healPos[ptr]
-                        if not pos then
-                            pos = {}
-                            healPos[ptr] = pos
-                        end
-                        pos.x = vx
-                        pos.z = vz
+                local healAt = healUntil[ptr]
+                if healAt and healAt >= now and hasPos then
+                    local pos = healPos[ptr]
+                    if not pos then
+                        pos = {}
+                        healPos[ptr] = pos
                     end
+                    pos.x = vx
+                    pos.z = vz
                 end
                 next_hp[ptr] = cur
                 count = count + 1
@@ -949,74 +958,81 @@ end
 -- 分区（从 20° 起顺时针）：front [20,160) 140°，right [160,235) 75°，
 -- back [235,305) 70°，left [305,380) 75°
 -- 0x170 读不到有效四元数时，尝试 0x1A0，并打印一次原始值用于定位偏移
-function Adapter:directionOf(mon, player)
-    if self.config.micro_direction_enabled == false then return nil end
-    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
-    if type(player) ~= "table" then return nil end
+-- 读取怪物四元数朝向（w,x,y,z,len）：读取失败返回 nil（多返回值，避免热路径建表）
+local function readQuatAt(ptr, base)
+    local w, wok = read(ptr + base, "float")
+    local x, xok = read(ptr + base + 0x4, "float")
+    local y, yok = read(ptr + base + 0x8, "float")
+    local z, zok = read(ptr + base + 0xC, "float")
+    if not (wok and xok and yok and zok) then return nil end
+    return w, x, y, z, math.sqrt(w * w + x * x + y * y + z * z)
+end
 
-    local function readQuat(base)
-        local w, wok = read(mon.ptr + base, "float")
-        local x, xok = read(mon.ptr + base + 0x4, "float")
-        local y, yok = read(mon.ptr + base + 0x8, "float")
-        local z, zok = read(mon.ptr + base + 0xC, "float")
-        if not (wok and xok and yok and zok) then return nil end
-        return {
-            w = w, x = x, y = y, z = z,
-            len = math.sqrt(w * w + x * x + y * y + z * z),
-        }
+-- 方向原始值诊断日志（仅异常/首次，每怪最多一条；热路径不创建闭包）
+local function logDirDebug(adapter, ptr, reason,
+    w1, x1, y1, z1, len1, w2, x2, y2, z2, len2)
+    local cache = adapter.dir_debug
+    if not cache then
+        cache = {}
+        adapter.dir_debug = cache
     end
+    if cache[ptr] then return end
+    cache[ptr] = true
+    local s1 = "nil"
+    if w1 ~= nil then
+        s1 = string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f", w1, x1, y1, z1, len1)
+    end
+    local s2 = "nil"
+    if w2 ~= nil then
+        s2 = string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f", w2, x2, y2, z2, len2)
+    end
+    adapter.log:info("micro_dir",
+        "方向原始值 %s 指针=0x%X | 偏移170 %s | 偏移1A0 %s",
+        reason, ptr, s1, s2)
+end
+
+-- 方向判定核心：直接接收玩家坐标（hitDirsOf 等热路径不再临时创建 player 表）
+function Adapter:directionOfPos(mon, px, pz)
+    local cfg = self.config
+    if cfg.micro_direction_enabled == false then return nil end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
+    local ptr = mon.ptr
 
     -- 只读实际使用的四元数（0x170 主用；无效时才读 0x1A0 兜底），避免每次 24 次浮点读取
-    local q170 = readQuat(0x170)
-    local q = q170
-    local needFallback = not q or q.len < 0.5 or q.len > 1.5
-        or (math.abs(q.y) < 0.001 and math.abs(q.z) < 0.001)
-    local q1A0 = nil
+    local rw, rx, ry, rz, rlen = readQuatAt(ptr, 0x170)
+    local w, x, y, z, qlen = rw, rx, ry, rz, rlen
+    local w2, x2, y2, z2, len2 = nil, nil, nil, nil, nil
+    local needFallback = rw == nil or rlen < 0.5 or rlen > 1.5
+        or (math.abs(ry) < 0.001 and math.abs(rz) < 0.001)
     if needFallback then
-        q1A0 = readQuat(0x1A0)
-        if q1A0 and q1A0.len > 0.5 and q1A0.len < 1.5 then
-            q = q1A0
+        w2, x2, y2, z2, len2 = readQuatAt(ptr, 0x1A0)
+        if w2 ~= nil and len2 > 0.5 and len2 < 1.5 then
+            w, x, y, z, qlen = w2, x2, y2, z2, len2
         end
     end
 
-    self.dir_debug = self.dir_debug or {}
-    local function debugQuat(reason)
-        if self.dir_debug[mon.ptr] then return end
-        self.dir_debug[mon.ptr] = true
-        local function str(v)
-            if not v then return "nil" end
-            return string.format("w=%.3f x=%.3f y=%.3f z=%.3f len=%.3f",
-                v.w, v.x, v.y, v.z, v.len)
-        end
-        self.log:info("micro_dir",
-            "方向原始值 %s 指针=0x%X | 偏移170 %s | 偏移1A0 %s",
-            reason, mon.ptr, str(q170), str(q1A0))
-    end
-
-    if not q or q.len < 0.001 then
-        debugQuat("无效四元数")
+    if w == nil or qlen < 0.001 then
+        logDirDebug(self, ptr, "无效四元数", rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
 
     -- 标准 Y 轴旋转优先用 y；若 y 接近 0，再用 z 兜底
-    local comp, axis = q.y, "y"
-    if math.abs(comp) < 0.001 and math.abs(q.z) >= 0.001 then
-        comp, axis = q.z, "z"
+    local comp, axis = y, "y"
+    if math.abs(comp) < 0.001 and math.abs(z) >= 0.001 then
+        comp, axis = z, "z"
     end
-    local qlen = math.sqrt(q.w * q.w + comp * comp)
-    if qlen < 0.001 then
-        debugQuat("yaw为0 axis=" .. axis)
+    local qln = math.sqrt(w * w + comp * comp)
+    if qln < 0.001 then
+        logDirDebug(self, ptr, "yaw为0 axis=" .. axis, rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
-    local w = q.w / qlen
-    comp = comp / qlen
     -- 实测朝向整体镜像，yaw 补 180°（可在 config 里调整）
-    local yaw = 2 * math.atan(comp, w) + (self.config.micro_direction_yaw_offset or 0)
+    local yaw = 2 * math.atan(comp / qln, w / qln) + (cfg.micro_direction_yaw_offset or 0)
 
-    local dx = (player.x or 0) - (mon.x or 0)
-    local dz = (player.z or 0) - (mon.z or 0)
+    local dx = (px or 0) - (mon.x or 0)
+    local dz = (pz or 0) - (mon.z or 0)
     if math.abs(dx) + math.abs(dz) < 1 then
-        debugQuat("玩家与怪物坐标重合")
+        logDirDebug(self, ptr, "玩家与怪物坐标重合", rw, rx, ry, rz, rlen, w2, x2, y2, z2, len2)
         return nil
     end
 
@@ -1033,6 +1049,13 @@ function Adapter:directionOf(mon, player)
     if shifted >= 190 and shifted < 290 then return "back" end
     if shifted < 190 then return "right" end
     return "left"
+end
+
+function Adapter:directionOf(mon, player)
+    if self.config.micro_direction_enabled == false then return nil end
+    if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return nil end
+    if type(player) ~= "table" then return nil end
+    return self:directionOfPos(mon, player.x, player.z)
 end
 
 -- -----------------------------------------------------------------------------
@@ -1100,12 +1123,6 @@ end
 function Adapter:hitDirsOf(mon, player)
     if type(mon) ~= "table" then return false, false end
     local front, back = false, false
-    local function check(x, z)
-        local dir = self:directionOf(mon, { x = x, z = z })
-        if dir == "front" then front = true
-        elseif dir == "back" then back = true
-        end
-    end
     local victims = self.party_victims
     local counted = false
     if type(victims) == "table" then
@@ -1113,14 +1130,18 @@ function Adapter:hitDirsOf(mon, player)
             local v = victims[i]
             if v and (v.direct or 0) > 0 and v.x and v.z then
                 counted = true
-                check(v.x, v.z)
+                local dir = self:directionOfPos(mon, v.x, v.z)
+                if dir == "front" then front = true
+                elseif dir == "back" then back = true end
             end
         end
     end
     if not counted and type(player) == "table"
         and ((tonumber(player.p_loss) or 0) > 0 or (tonumber(player.direct_p_loss) or 0) > 0)
         and player.x and player.z then
-        check(player.x, player.z)
+        local dir = self:directionOfPos(mon, player.x, player.z)
+        if dir == "front" then front = true
+        elseif dir == "back" then back = true end
     end
     return front, back
 end
@@ -1198,13 +1219,14 @@ function Adapter:collect()
         target = target or fallback
         if target then
             target.is_target = true
-            target.p_loss = player.p_loss
+            -- 单机观察/连招学习只归因直接伤害（排除持续伤害 DoT；多人由 party_p_loss 直接伤害覆盖）
+            target.p_loss = tonumber(player.direct_p_loss) or 0
             target.player_dead = player.dead
         end
     else
         for _, mon in ipairs(monsters) do
             mon.is_target = true
-            mon.p_loss = player.p_loss
+            mon.p_loss = tonumber(player.direct_p_loss) or 0
             mon.player_dead = player.dead
         end
     end

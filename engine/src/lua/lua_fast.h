@@ -740,6 +740,26 @@ static int System_Fast_ReadParty(lua_State* pL) {
     constexpr uintptr_t PARTY_PLAYER_OFFSET = 0x8;
     constexpr uintptr_t PARTY_HP_OFFSET = 0x7630;
 
+    // 队伍快照表复用 + 字段增量写入：Lua 侧只在当帧读取这些字段，
+    // 复用外层数组和槽位表、未变化字段跳过 setfield，避免每 3 帧创建多张表增加 GC 压力。
+    struct PartySlotWritten {
+        uintptr_t ptr = 0;
+        uintptr_t hpPtr = 0;
+        float hp = 0.0f;
+        float hpMax = 0.0f;
+        bool hpValid = false;
+        int fsm = 0;
+        int lmt = 0;
+        float x = 0.0f;
+        float z = 0.0f;
+        int slot = -1;
+        bool valid = false;
+    };
+    static thread_local PartySlotWritten written[PARTY_SLOTS];
+    static char kPartyCacheKey;
+    const int cacheIdx = LuaFast::PushRegistryPointerTable(pL, &kPartyCacheKey);
+    const int partyIdx = LuaFast::GetArrayTable(pL, cacheIdx, 1);
+
     // 队伍基址指针位于 0x14500ECA0（与 adapter.lua 的 PARTY_BASE 一致，读取该地址处的 8 字节指针）；
     // 不能用 MH::Player::PlayerBasePlot（那是玩家基址符号，会导致 24 槽读到错误内存并反复 SEH 异常卡顿）。
     // 槽位指针缓存：每 10 次调用刷新一次（partyLoss 每 3 帧 → 约 0.5 秒），平时只读活跃槽位数据，不再每次扫 24 槽指针。
@@ -764,7 +784,6 @@ static int System_Fast_ReadParty(lua_State* pL) {
             cachedSlotPtrs[i] = ptr;
         }
     }
-    lua_newtable(pL);
     int outIndex = 1;
     for (int i = 0; i < PARTY_SLOTS; ++i) {
         const uintptr_t ptr = cachedSlotPtrs[i];
@@ -788,19 +807,40 @@ static int System_Fast_ReadParty(lua_State* pL) {
         LuaFast::Float3 pos{0.0f, 0.0f, 0.0f};
         LuaFast::Read(ptr + 0x160, pos);
 
-        lua_newtable(pL);
-        lua_pushinteger(pL, i); lua_setfield(pL, -2, "slot");
-        lua_pushinteger(pL, (lua_Integer)ptr); lua_setfield(pL, -2, "ptr");
-        lua_pushinteger(pL, (lua_Integer)hpPtr); lua_setfield(pL, -2, "hp_ptr");
-        lua_pushnumber(pL, (lua_Number)hpPair.hp); lua_setfield(pL, -2, "hp");
-        lua_pushnumber(pL, (lua_Number)hpPair.maxHp); lua_setfield(pL, -2, "hp_max");
-        lua_pushboolean(pL, hpValid ? 1 : 0); lua_setfield(pL, -2, "hp_valid");
-        lua_pushinteger(pL, fsm); lua_setfield(pL, -2, "fsm");
-        lua_pushinteger(pL, lmt); lua_setfield(pL, -2, "lmt");
-        lua_pushnumber(pL, (lua_Number)pos.x); lua_setfield(pL, -2, "x");
-        lua_pushnumber(pL, (lua_Number)pos.z); lua_setfield(pL, -2, "z");
-        lua_rawseti(pL, -2, outIndex++);
+        auto& c = written[outIndex - 1];
+        const bool force = !c.valid || c.ptr != ptr || c.slot != i;
+        lua_rawgeti(pL, partyIdx, outIndex);
+        if (!lua_istable(pL, -1)) {
+            lua_pop(pL, 1);
+            lua_newtable(pL);
+            lua_pushvalue(pL, -1);
+            lua_rawseti(pL, partyIdx, outIndex);
+        }
+        const int itemIdx = lua_gettop(pL);
+        if (force || c.slot != i) { lua_pushinteger(pL, i); lua_setfield(pL, itemIdx, "slot"); c.slot = i; }
+        if (force || c.ptr != ptr) { lua_pushinteger(pL, (lua_Integer)ptr); lua_setfield(pL, itemIdx, "ptr"); c.ptr = ptr; }
+        if (force || c.hpPtr != hpPtr) { lua_pushinteger(pL, (lua_Integer)hpPtr); lua_setfield(pL, itemIdx, "hp_ptr"); c.hpPtr = hpPtr; }
+        if (force || c.hp != hpPair.hp) { lua_pushnumber(pL, (lua_Number)hpPair.hp); lua_setfield(pL, itemIdx, "hp"); c.hp = hpPair.hp; }
+        if (force || c.hpMax != hpPair.maxHp) { lua_pushnumber(pL, (lua_Number)hpPair.maxHp); lua_setfield(pL, itemIdx, "hp_max"); c.hpMax = hpPair.maxHp; }
+        if (force || c.hpValid != hpValid) { lua_pushboolean(pL, hpValid ? 1 : 0); lua_setfield(pL, itemIdx, "hp_valid"); c.hpValid = hpValid; }
+        if (force || c.fsm != fsm) { lua_pushinteger(pL, fsm); lua_setfield(pL, itemIdx, "fsm"); c.fsm = fsm; }
+        if (force || c.lmt != lmt) { lua_pushinteger(pL, lmt); lua_setfield(pL, itemIdx, "lmt"); c.lmt = lmt; }
+        if (force || c.x != pos.x) { lua_pushnumber(pL, (lua_Number)pos.x); lua_setfield(pL, itemIdx, "x"); c.x = pos.x; }
+        if (force || c.z != pos.z) { lua_pushnumber(pL, (lua_Number)pos.z); lua_setfield(pL, itemIdx, "z"); c.z = pos.z; }
+        c.valid = true;
+        lua_pop(pL, 1);
+        ++outIndex;
     }
+    // 清理尾部上次多出的槽位表与写入缓存，保证 #party 与槽位数量一致
+    const int oldCount = (int)lua_rawlen(pL, partyIdx);
+    for (int i = outIndex; i <= oldCount; ++i) {
+        lua_pushnil(pL);
+        lua_rawseti(pL, partyIdx, i);
+    }
+    for (int i = outIndex; i <= PARTY_SLOTS; ++i) {
+        written[i - 1].valid = false;
+    }
+    lua_pushvalue(pL, partyIdx);
     return 1;
 }
 

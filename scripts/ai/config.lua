@@ -172,6 +172,7 @@ Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 18
 Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
+Config.micro_hit_detect_cooldown = 8.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
 Config.micro_aoe_weight = 1.8        -- 范围/大伤害权重
 Config.micro_burst_weight = 2.0      -- 高爆发权重
@@ -466,7 +467,16 @@ Config.ForbiddenTHK = {
 -- 据点地图（用于安全判定，据点内禁止代理）
 Config.town_maps = { [301] = true, [302] = true, [305] = true, [306] = true }
 -- 换图自动化（F5 热开关：运行时切换，不写盘）
-Config.auto_proxy_learning = true    -- 默认开启：非据点换图自动学习；到点仅在存在怪物学习数据时才自动 Del 进入代理
-Config.map_auto_delete_delay = 2.0   -- 非据点地图自动开启学习后，延迟多少秒自动执行 Del
+-- 营地/非营地统一按 4 张 town_maps 白名单地图判断，营地切换即地图切换：
+-- 营地（白名单内）：固有机制 = 热重载配置（保留 F5 状态）+ 关闭学习 + 清空内存；
+--   F5 连携：回营地前学习仍开启（有未保存数据）时先自动保存（flushAll + saveAll）再清空；F5 关闭则不保存。
+-- 非营地（白名单外）：保留内存；F5 开启时自动开启学习，并延迟 map_auto_delete_delay 秒自动 Del 进入代理
+--   （到点仅当前地图怪物已有学习数据才代理，未学习不代理）；F5 关闭时不自动开启学习/代理。
+Config.auto_proxy_learning = true    -- 默认开启
+Config.map_auto_delete_delay = 2.0   -- 非营地换图（F5 开启）后延迟多少秒自动执行 Del 进入代理
+-- town_silent_delay 已移除（营地静默机制已删除）
+Config.auto_iter_delay = 3.0         -- 代理怪物死亡时延迟多少秒自动执行 Del（迭代学习）
+-- auto_iter_death_count 已移除（全队累计死亡 3 次规则移除）；保留字段兼容旧配置
+Config.auto_iter_death_count = 0
 
 return Config

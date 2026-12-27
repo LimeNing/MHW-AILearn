@@ -11,7 +11,7 @@
 --   Insert  开始学习/暂停
 --   Delete  原生学习=代理出招；代理出招=迭代出招
 --   Home    代理退出→原生学习
---   F5      一键自动化学习并代理开关（默认关闭）
+--   F5      一键自动化学习并代理开关（默认开启）
 --   F6      显示/隐藏 MHW-AILearn 日志面板
 --   F7      面板/日志中文与英文切换
 --   F12     连招/单招模式切换
@@ -118,8 +118,10 @@ function Main:doBoot()
     self.mode = cfg.mode or "learning"
     pcall(math.randomseed, os.time())
     self.learning = false
-    self.pendingInsertAt = nil -- 地图切换后延迟自动切换学习状态的时间点
-    self.pendingDeleteAt = nil -- 地图切换后延迟自动执行 Del 的时间点
+    self.pendingDeleteAt = nil -- 非营地换图后延迟自动执行 Del（进入代理）的时间点（F5 连携）
+    self.autoIterAt = nil -- 延迟自动迭代学习（Del）的时间点（怪物死亡/全队累计死亡3次）
+    self.autoIterReason = nil
+    self._deadSeen = {} -- ptr -> 已检测到死亡的代理怪物（仅触发一次）
     self.frame = 0
     self.last_key = 0
     self.last_cleanup = 0
@@ -153,9 +155,6 @@ function Main:doBoot()
     self.party_sample_acc = 0
     self.party_micro_direct_acc = 0
     self.party_sample_direct_acc = 0
-    self.town_silent = false -- 据点/营地 4 张地图静默门是否激活
-    self._town_quiet = false -- 已通知 C++ 暂停钩子重试的营地静默状态
-
     self.core = Core
     self.clock = Core.newClock(cfg)
     self.log = Core.newLog(cfg)
@@ -680,7 +679,14 @@ function Main:observeCombos(mon, player, now)
     local dot = tonumber(player and player.dot_p_loss) or 0
     if dot >= (self.config.micro_burn_threshold or 0.005) then
         -- 异常技能判定：持续伤害期间每帧通知 trackBurn（累计持续时长，≥5s 才贴标签）
-        self.micro:trackBurn(mon, player, { last_fsm = s.prev or s.cur }, now)
+        -- 复用临时状态表，避免 DoT 期间每次观察都分配新表
+        local burnState = s._burn_state
+        if not burnState then
+            burnState = {}
+            s._burn_state = burnState
+        end
+        burnState.last_fsm = s.prev or s.cur
+        self.micro:trackBurn(mon, player, burnState, now)
     elseif self.micro.burn_states and self.micro.burn_states[mon.ptr] then
         -- 无 DoT 时只在存在异常状态记录时通知，用于冷却/复位
         self.micro:trackBurn(mon, player, nil, now)
@@ -766,7 +772,9 @@ function Main:traceFlying(now)
     local frame = self.adapter:traceFrame(snaps)
     if not frame then return end
     local player = frame.player
-    for _, mon in ipairs(frame.monsters or {}) do
+    local monsters = frame.monsters
+    if not monsters then return end
+    for _, mon in ipairs(monsters) do
         trace:update(mon, player, now, self.frame)
     end
 end
@@ -853,38 +861,18 @@ function Main:sample(now)
     local frame = self.adapter:collect()
     local player = frame.player
 
-    -- 换图：仅营地 4 图热重载配置并清空内存重置（强制关闭学习）；
-    -- 非营地换图保留内存数据、不热重载；一键自动化开启时自动开启学习，
-    -- 延迟 map_auto_delete_delay 秒后自动 Del 进入代理。
-    if frame.map_id and frame.map_id > 0 then
-        if self.last_map and self.last_map > 0 and self.last_map ~= frame.map_id then
-            local isTown = self.config.town_maps and self.config.town_maps[frame.map_id] == true
-            if isTown then
-                self:reloadConfig()
-                self.miner:flushAll(now)
-                self:saveAll("地图切换")
-                self:resetForMapSwitch()
-                self.pendingInsertAt = nil
-                self.pendingDeleteAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，营地地图：已热重载配置、清空内存重置状态并强制关闭学习",
-                    self.last_map, frame.map_id)
-            elseif self.auto_proxy_learning then
-                self:autoStartLearning(now)
-                self.pendingDeleteAt = now + (self.config.map_auto_delete_delay or 2.0)
-                self.pendingInsertAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
-                    self.last_map, frame.map_id, self.config.map_auto_delete_delay or 2.0)
+    -- 地图切换统一处理：营地 = 4 张 town_maps 白名单地图，其余为非营地（不再单独维护进出营地状态）
+    -- 仅在地图变化时写 last_map，地图不变时不产生多余字段写入
+    local map_id = frame.map_id
+    if map_id and map_id > 0 then
+        local last = self.last_map
+        if last ~= map_id then
+            if last and last > 0 then
+                self:onMapChange(map_id, now)
             else
-                self.pendingInsertAt = nil
-                self.pendingDeleteAt = nil
-                self.log:info("map",
-                    "地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）",
-                    self.last_map, frame.map_id)
+                self.last_map = map_id
             end
         end
-        self.last_map = frame.map_id
     end
 
     -- 据点/村里地图（配置 town_maps）：强制关闭学习状态，不设延迟自动翻转
@@ -897,13 +885,13 @@ function Main:sample(now)
             self.observe_states = {}
             self.log:info("map", "据点地图 %d：强制关闭学习", frame.map_id)
         end
-        self.pendingInsertAt = nil
-        self.pendingDeleteAt = nil
     end
 
     self.alive = {}
     self.last_monsters = frame.monsters
     self:logRawMonsterIds(self.last_monsters)
+    -- 自动延迟迭代学习判定：代理怪物死亡（延迟 3s）
+    self:updateAutoIterRules(frame.monsters, now)
 
     -- 多人：只归给一只离受击队友最近的怪；距离按“怪物→最近/最远受击队友”分别记录对应池；
     -- 只使用直接伤害（排除中毒/异常等 DoT）
@@ -1015,8 +1003,11 @@ end
 -- 读取本帧怪物视图到复用数组 dst（截断尾部），同时选出最近的非死亡怪作为 target
 function Main:readFrameMonsters(snaps, needProgress, dst)
     local n, target = 0, nil
-    for _, snap in ipairs(snaps) do
-        local mon = self.adapter:readMonsterFrame(snap.ptr, snap, needProgress)
+    local adapter = self.adapter
+    local count = snaps and #snaps or 0
+    for i = 1, count do
+        local snap = snaps[i]
+        local mon = adapter:readMonsterFrame(snap.ptr, snap, needProgress)
         if mon and mon.mon_id ~= "" then
             n = n + 1
             dst[n] = mon
@@ -1036,11 +1027,13 @@ function Main:microFrame(now, allowNew)
         self:logNoMonsters(now)
         return
     end
+    local micro = self.micro
+    local adapter = self.adapter
     -- 暂停且没有待结算的 B：直接交还原生 AI，不读帧
-    if self.micro.paused and not self.micro:hasBusy() then return end
+    if micro.paused and not micro:hasBusy() then return end
 
-    if self.adapter.prepareFrame then self.adapter:prepareFrame(snaps) end
-    local player = self.adapter:readPlayerFrame()
+    if adapter.prepareFrame then adapter:prepareFrame(snaps) end
+    local player = adapter:readPlayerFrame()
     -- 单招学习统计全队受击；读不到队伍或关闭 party_hp_enabled 时保留本地玩家 p_loss
     -- 多人直接伤害通过 mon.party_p_loss 分发给最近/最远怪，player.p_loss 置0避免重复/DoT计入
     local partyLoss, partyDirect = self:partyLossForMicro()
@@ -1060,7 +1053,7 @@ function Main:microFrame(now, allowNew)
     -- 多人：伤害归给当前目标怪；距离按该怪到最近/最远受击队友分别记录对应池；只计直接伤害（排除 DoT）
     local partyDmg = partyDirect or 0
     if partyMode and partyDmg > 0 then
-        local victims = self.adapter.party_victims
+        local victims = adapter.party_victims
         -- 复用临时数组，避免每次队伍掉血都分配新表
         local directVictims = self._direct_victims
         if not directVictims then
@@ -1068,7 +1061,9 @@ function Main:microFrame(now, allowNew)
             self._direct_victims = directVictims
         end
         local dc = 0
-        for _, v in ipairs(victims or {}) do
+        local vc = victims and #victims or 0
+        for i = 1, vc do
+            local v = victims[i]
             if (v.direct or 0) > 0 then
                 dc = dc + 1
                 directVictims[dc] = v
@@ -1086,9 +1081,10 @@ function Main:microFrame(now, allowNew)
     self._pendingPartyDmg = nil
     self._pendingPartyVictims = nil
 
-    for _, mon in ipairs(monsters) do
+    for i = 1, n do
+        local mon = monsters[i]
         mon.is_target = (mon == target)
-        self.micro:update(mon, player, now, allowNew)
+        micro:update(mon, player, now, allowNew)
     end
 end
 
@@ -1114,7 +1110,8 @@ function Main:executorFrame(now)
         target.player_dead = player.dead
     end
 
-    for _, mon in ipairs(monsters) do
+    for mi = 1, #monsters do
+        local mon = monsters[mi]
         if not self:flyingAltGateOpen(mon) then
             -- 高低差门关闭：不代理（含非飞行招式），中止进行中的窗口
             self.executor:abort(mon.ptr, "altitude_gate", now)
@@ -1535,7 +1532,48 @@ function Main:handleInsert(now)
         or "学习已暂停，当前模式：%s", self:learningModeName())
 end
 
--- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）
+-- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
+function Main:logRawMonsterIds(monsters)
+    local seenId = self._raw_id_seen
+    if not seenId then
+        seenId = {}
+        self._raw_id_seen = seenId
+    end
+    local seenSub = self._raw_sub_seen
+    if not seenSub then
+        seenSub = {}
+        self._raw_sub_seen = seenSub
+    end
+    local idCache = self.adapter and self.adapter.id_cache
+    local list = monsters or {}
+    for i = 1, #list do
+        local mon = list[i]
+        local ptr = mon and mon.ptr
+        local info = idCache and idCache[ptr]
+        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
+            local sub = type(info.sub) == "number" and info.sub or 0
+            if seenId[ptr] ~= info.id or seenSub[ptr] ~= sub then
+                seenId[ptr] = info.id
+                seenSub[ptr] = sub
+                self.log:info("monster_raw_id",
+                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
+                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
+            end
+        end
+    end
+end
+
+-- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
+function Main:autoStartLearning(now)
+    if self.mode ~= "learning" then
+        self:setMode("learning", now)
+    end
+    if not self.learning then
+        self:handleInsert(now)
+    end
+end
+
+-- 当前地图怪物是否已有学习数据（连招存档 / 单招池内存或存档）；用于延迟代理前判断，未学习不代理
 function Main:hasLearnedDataForMonsters(monsters)
     for _, mon in ipairs(monsters or {}) do
         local id = mon and mon.mon_id
@@ -1564,40 +1602,6 @@ function Main:hasLearnedDataForMonsters(monsters)
     return false
 end
 
--- 打印怪物原始 ID/sub 十六进制（同一 ptr+id+sub 只打印一次），用于名称表重新校准
-function Main:logRawMonsterIds(monsters)
-    local seen = self._raw_id_seen
-    if not seen then
-        seen = {}
-        self._raw_id_seen = seen
-    end
-    local idCache = self.adapter and self.adapter.id_cache
-    for _, mon in ipairs(monsters or {}) do
-        local ptr = mon and mon.ptr
-        local info = idCache and idCache[ptr]
-        if type(ptr) == "number" and type(info) == "table" and type(info.id) == "number" then
-            local sub = type(info.sub) == "number" and info.sub or 0
-            local key = ptr .. ":" .. info.id .. ":" .. sub
-            if not seen[key] then
-                seen[key] = true
-                self.log:info("monster_raw_id",
-                    "[代理] 怪物原始值：ptr=0x%X id=0x%X(%d) sub=0x%X(%d) mon_id=%s",
-                    ptr, info.id, info.id, sub, sub, mon.mon_id or "")
-            end
-        end
-    end
-end
-
--- 非营地换图自动学习：已在学习则保持；代理中则切回学习并开启（不热重载、不清空学习数据）
-function Main:autoStartLearning(now)
-    if self.mode ~= "learning" then
-        self:setMode("learning", now)
-    end
-    if not self.learning then
-        self:handleInsert(now)
-    end
-end
-
 -- 换图统一重置：清空内存状态并把学习/代理切回初始态（调用方负责保存与 pending 设置）
 function Main:resetForMapSwitch()
     self.miner:reset()
@@ -1624,36 +1628,31 @@ function Main:resetForMapSwitch()
     self.config.mode = "learning"
     self.config.micro_observe_combos = false
     self.pendingDeleteAt = nil
-    self.pendingInsertAt = nil
+    self:resetDeathRule()
     collectgarbage("collect")
+end
+
+-- 营地静默专用热键：仅 Insert（学习）与 Delete（迭代重置代理）可执行（按下沿一次触发；其余键仍静默）
+-- 读取 5 个热键（Insert/Delete/Home/F5/F12）本轮按下沿：优先 C++ 批量边沿，回退批量掩码/逐键（同步全部键状态）
+function Main:readHotkeyEdges()
+    if self.rawKeyEdgeMask then
+        return self.rawKeyEdgeMask(45, 46, 36, 116, 123)
+    elseif self.rawKeyCheckMask then
+        local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
+        return self:keyEdge(1, ins), self:keyEdge(2, del), self:keyEdge(3, home),
+            self:keyEdge(4, f5), self:keyEdge(5, f12)
+    end
+    return self:edge(45), self:edge(46), self:edge(36), self:edge(116), self:edge(123)
 end
 
 function Main:hotkeys(now)
     -- 每帧检测按下沿（避免 0.7 秒内短按被漏掉），但两次热键响应至少间隔 0.7 秒。
     if now - (self.last_key or 0) < 0.7 then return end
     -- 批量读取 5 个热键（一次 C++ 调用；无批量接口时回退逐个 edge）
-    local eInsert, eDelete, eHome, eF5, eF12
-    if self.rawKeyEdgeMask then
-        -- C++ 批量按下沿（一次调用替代 5 次 Lua keyEdge 方法调用）
-        eInsert, eDelete, eHome, eF5, eF12 = self.rawKeyEdgeMask(45, 46, 36, 116, 123)
-    elseif self.rawKeyCheckMask then
-        local ins, del, home, f5, f12 = self.rawKeyCheckMask(45, 46, 36, 116, 123)
-        eInsert = self:keyEdge(1, ins)
-        eDelete = self:keyEdge(2, del)
-        eHome = self:keyEdge(3, home)
-        eF5 = self:keyEdge(4, f5)
-        eF12 = self:keyEdge(5, f12)
-    else
-        eInsert = self:edge(45)
-        eDelete = self:edge(46)
-        eHome = self:edge(36)
-        eF5 = self:edge(116)
-        eF12 = self:edge(123)
-    end
+    local eInsert, eDelete, eHome, eF5, eF12 = self:readHotkeyEdges()
 
     if eInsert then          -- Insert
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         self:handleInsert(now)
         return
@@ -1661,7 +1660,6 @@ function Main:hotkeys(now)
 
     if eDelete then          -- Delete
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         self:onDelete(now)
         return
@@ -1669,7 +1667,6 @@ function Main:hotkeys(now)
 
     if eHome then          -- Home
         self.last_key = now
-        self.pendingInsertAt = nil
         self.pendingDeleteAt = nil
         if self.mode ~= "learning" then
             self.miner:reset()
@@ -1688,7 +1685,6 @@ function Main:hotkeys(now)
             self.log:info("hotkey", "一键自动化学习并代理：开")
         else
             self.pendingDeleteAt = nil
-            self.pendingInsertAt = nil
             self.log:info("hotkey", "一键自动化学习并代理：关")
         end
         return
@@ -1783,42 +1779,6 @@ function Main:setMode(mode, now)
     self.log:info("mode", "当前模式 → %s", LogText.modeName(self:modeStateKey()))
 end
 
--- 定位并预写 loader-config.json；loader 只在启动时读取
-function Main:resolveLoaderConfig()
-    local configured = self.config.loader_config_path or "loader-config.json"
-    local candidates = { configured }
-    if configured == "loader-config.json" then
-        candidates = {
-            "loader-config.json",
-            "../loader-config.json",
-            "../../loader-config.json",
-        }
-    end
-    for _, path in ipairs(candidates) do
-        if self.core.loadFile(path) then return path end
-    end
-    return nil
-end
-
-function Main:setLoaderLogging(enabled)
-    local path = self:resolveLoaderConfig()
-    if not path then return false, "not_found" end
-
-    local text = self.core.loadFile(path)
-    if not text then return false, "load_failed" end
-
-    text = text:gsub('("logfile"%s*:%s*)%a+', '%1' .. tostring(enabled))
-    local level = enabled and "INFO" or "ERROR"
-    text = text:gsub('("logLevel"%s*:%s*)"[^"]*"', '%1"' .. level .. '"')
-
-    local ok, err = self.core.writeFileAtomic(path, text)
-    if not ok then
-        self.log:error("loader_config", "保存 %s 失败: %s", path, tostring(err))
-        return false, err
-    end
-    return true
-end
-
 function Main:reloadConfig()
     package.loaded["ai.config"] = nil
     local ok, cfg = pcall(require, "ai.config")
@@ -1895,77 +1855,97 @@ function Main:reloadConfig()
     self:applyPerfConfig(cfg)
 end
 
--- 据点/营地地图静默：4 张城镇地图（config.town_maps）内除地图检测唤醒外全部功能静默
--- 通知 C++：营地静默期间暂停怪物钩子失败重试（离开静默立即允许重试）
-function Main:setTownQuiet(quiet)
-    quiet = quiet and true or false
-    if self._town_quiet == quiet then return end
-    self._town_quiet = quiet
-    if type(MHW_AILearn_SetTownQuiet) == "function" then
-        pcall(MHW_AILearn_SetTownQuiet, quiet)
-    end
+-- 重置自动延迟迭代/死亡累计状态（新任务/换图/进入营地）
+function Main:resetDeathRule()
+    self.autoIterAt = nil
+    self.autoIterReason = nil
+    self._deadSeen = {}
 end
 
-function Main:enterTownSilence(mapId)
-    self.town_silent = true
-    self:setTownQuiet(true)
-    self.learning = false
-    self.learning_in_fixed = false
-    self.config.micro_observe_combos = false
-    self.pendingInsertAt = nil
-    self.pendingDeleteAt = nil
-    if self.micro then self.micro:reset() end
-    if self.executor then self.executor:reset() end
-    if self.flying_trace then self.flying_trace:resetAll() end
-    self.last_monsters = {}
-    self.alive = {}
-    self.guard_log = {}
-    self.policy_logged = {}
-    self.observe_states = {}
-    self.observe_gates = {}
-    self.micro_seed_cache = {}
-    self.repeat_seen = {}
-    self.last_status = 0
-    self.last_map = mapId
-    self.party_tick_frame = nil
-    self.party_ok = false
-    self.party_micro_acc = 0
-    self.party_sample_acc = 0
-    self.party_micro_direct_acc = 0
-    self.party_sample_direct_acc = 0
+-- 调度一次延迟自动迭代学习（Del）：同一时间只保留最早触发的调度
+function Main:scheduleAutoIter(now, reason, delay)
+    if self.autoIterAt then return end
+    delay = tonumber(delay) or tonumber(self.config.auto_iter_delay) or 3.0
+    self.autoIterAt = now + delay
+    self.autoIterReason = reason
+    self.log:info("auto_iter_" .. tostring(reason),
+        "触发延迟迭代学习（%s）：%.1f 秒后执行一次 Del", tostring(reason), delay)
 end
 
--- 返回 true 表示本帧处于据点静默（调用方直接跳过所有其它逻辑）
-function Main:townSilentTick(now)
-    local adapter = self.adapter
-    if not adapter or not adapter.mapId then return false end
-    local towns = self.config.town_maps
-    if not towns then return false end
-    if self.town_silent then
-        -- 静默中只保留地图检测唤醒：每 6 帧强制刷新一次地图 ID
-        if (self.frame % 6) == 0 then
-            local id = adapter:mapId(true) or 0
-            if id > 0 and towns[id] ~= true then
-                self.town_silent = false
-                self:setTownQuiet(false)
-                return false
+-- 自动延迟迭代学习判定：仅代理怪物死亡（延迟 3s；已移除全队累计死亡 3 次规则）
+function Main:updateAutoIterRules(monsters, now)
+    if self.mode == "fixed" then
+        for _, mon in ipairs(monsters or {}) do
+            if mon.dead == true and mon.ptr and not self._deadSeen[mon.ptr] then
+                self._deadSeen[mon.ptr] = true
+                self:scheduleAutoIter(now, "monster_dead", self.config.auto_iter_delay or 3.0)
+                break
             end
         end
-        return true
     end
-    if not adapter.ready then return false end
-    -- 每 30 帧（约 0.5s）强制刷新一次地图，及时发现进入据点；其余帧直接用缓存地图 ID
-    local id
-    if (self.frame % 30) == 0 then
-        id = adapter:mapId(true) or 0
+end
+
+-- 地图切换统一处理（营地 = 4 张 town_maps 白名单地图，其余为非营地）：
+--   营地：固有机制 = 热重载配置 + 关闭学习 + 清空内存；
+--         F5 连携：回营地前学习仍开启（有未保存数据）则先自动保存再清空（F5 关闭则不保存）。
+--   非营地：保留内存；F5 开启时自动开启学习并延迟 2s 自动 Del 进入代理
+--         （到点仅当前地图怪物已有学习数据时才代理，未学习不代理）；F5 关闭时不自动开启学习/代理。
+function Main:onMapChange(id, now)
+    local prev = self.last_map or 0
+    self.last_map = id
+
+    if self.config.town_maps and self.config.town_maps[id] == true then
+        -- F5 连携：回营地前学习仍开启说明有未保存数据 → 先自动保存再清空
+        local hadLearning = self.learning or self.learning_in_fixed
+        local autoSave = self.auto_proxy_learning and hadLearning
+        if autoSave then
+            self.miner:flushAll(now)
+            self:saveAll("进入营地")
+        end
+        -- reloadConfig 内部保留 F5(auto_proxy_learning)/模式/单招观察开关，不影响 F5 状态
+        self:reloadConfig()
+        -- resetForMapSwitch 会清空 pending(含 pendingDeleteAt)与全部运行缓存，并把学习/代理切回初始态（营地固有状态）
+        self:resetForMapSwitch()
+        if autoSave then
+            self.log:info("town",
+                "地图切换 %d → %d（营地）：清空前已自动保存，并热重载配置、关闭学习/清空内存",
+                prev, id)
+        else
+            self.log:info("town",
+                "地图切换 %d → %d（营地）：已热重载配置、关闭学习并清空内存，未自动保存",
+                prev, id)
+        end
+        return
+    end
+
+    self:resetDeathRule()
+    if self.auto_proxy_learning then
+        local delay = self:hotConfig().mapDeleteDelay
+        self:autoStartLearning(now)
+        self.pendingDeleteAt = now + delay
+        self.log:info("map",
+            "地图切换 %d → %d，非营地：保留内存，自动开启学习，%.1f 秒后若有怪物学习数据则自动执行 Del 进入代理模式",
+            prev, id, delay)
     else
-        id = adapter.map_id or 0
+        self.pendingDeleteAt = nil
+        self.log:info("map",
+            "地图切换 %d → %d，非营地：保留内存（一键自动化已关闭，不自动开启学习/代理）",
+            prev, id)
     end
-    if id > 0 and towns[id] == true then
-        self:enterTownSilence(id)
-        return true
+end
+
+-- 每 30 帧检测地图切换（强制刷新地图 ID，营地进出同样按 town_maps 白名单视为地图切换）
+function Main:townCheck(now)
+    local adapter = self.adapter
+    if not adapter or not adapter.ready or not adapter.mapId then return end
+    local towns = self.config.town_maps
+    if not towns then return end
+    local id = adapter:mapId(true) or 0
+    if id <= 0 then return end
+    local last = self.last_map
+    if last and last > 0 and last ~= id then
+        self:onMapChange(id, now)
     end
-    return false
 end
 
 -- 每帧调度用到的派生配置（配置只在启动/热重载时变化，缓存避免每帧 math.max/tonumber）
@@ -1981,6 +1961,7 @@ function Main:hotConfig()
         execEvery = math.max(1, cfg.executor_every_n_frames or 1),
         sampleEvery = math.max(1, cfg.sample_every_n_frames or 15),
         fixedSampleEvery = math.max(1, cfg.fixed_sample_every_n_frames or 5),
+        mapDeleteDelay = tonumber(cfg.map_auto_delete_delay) or 2.0,
     }
     self._hot = h
     return h
@@ -2060,6 +2041,7 @@ function Main:tickInner()
     local perf = self._perfEnabled
     local tSeg = perf and PerfNow() or nil
     self.frame = self.frame + 1
+    local frame = self.frame
     local now = self.clock:tick()
 
     -- engine 可能比本脚本晚加载；未就绪时每 2 秒重试一次
@@ -2069,32 +2051,17 @@ function Main:tickInner()
     end
 
     local hot = self._hot or self:hotConfig()
-    -- 据点/营地 4 张地图：仅每 30 帧检查进入（townSilentTick 内部强制刷新地图），静默中每 6 帧检查离开
-    if (self.frame % 30) == 0 or (self.town_silent and (self.frame % 6) == 0) then
-        if self:townSilentTick(now) then
-            if perf then self:perfSegment("town", tSeg) end
-            return
-        end
-    end
-    if self.town_silent then
-        if perf then self:perfSegment("town", tSeg) end
-        return
-    end
+    -- 每 30 帧检测地图切换（营地/非营地统一按 town_maps 白名单判断）
+    if (frame % 30) == 0 then self:townCheck(now) end
     if perf then tSeg = self:perfSegment("town", tSeg) end
 
-    if (self.frame % hot.hotkeyEvery) == 0 then
+    if (frame % hot.hotkeyEvery) == 0 then
         self:hotkeys(now)
     end
     if perf then tSeg = self:perfSegment("hotkeys", tSeg) end
 
-    -- 兼容保留：若设置了延迟自动切换学习状态，到点执行（等效按 Insert）
-    if self.pendingInsertAt and now >= self.pendingInsertAt then
-        self.pendingInsertAt = nil
-        self.last_key = now
-        self:handleInsert(now)
-    end
-
-    -- 地图切换后延迟到点自动执行一次 Del（结算记录、写盘保存并切换到代理模式）
+    -- 非营地换图后延迟代理：F5 连携的 2s 延迟 Del 到点，仅在当前地图怪物已有学习数据时执行
+    -- （未学习不代理，避免第一次见到无数据时乱代理；无数据保持学习模式）
     if self.pendingDeleteAt and now >= self.pendingDeleteAt then
         self.pendingDeleteAt = nil
         if self:hasLearnedDataForMonsters(self.last_monsters or {}) then
@@ -2115,18 +2082,30 @@ function Main:tickInner()
         end
     end
 
+    -- 自动延迟迭代学习（代理怪物死亡 / 全队累计死亡 3 次）：延迟 3 秒到点执行一次 Del
+    if self.autoIterAt and now >= self.autoIterAt then
+        self.autoIterAt = nil
+        local reason = self.autoIterReason
+        self.autoIterReason = nil
+        if self.mode ~= "off" then
+            self.last_key = now
+            self:onDelete(now)
+        end
+        self.log:info("auto_iter_done", "延迟迭代学习已执行（%s）", tostring(reason or "?"))
+    end
+
     if self.mode == "off" then return end
 
     local cfg = self.config
 
     -- 飞行高度状态追踪降频运行（仅内存；白名单统计/飞行判定依赖）
     local traceActive = self.learning or self.mode == "fixed" or self.learning_in_fixed
-    if traceActive and self.flying_trace and (self.frame % hot.traceEvery) == 0 then
+    if traceActive and self.flying_trace and (frame % hot.traceEvery) == 0 then
         self:traceFlying(now)
     end
     -- 白名单摘要检查/打印降频到每 30 帧（其内部仍按 flying_whitelist_print_interval 秒节流）
     if traceActive and self.flying_trace and self.flying_whitelist and cfg.flying_whitelist_enabled ~= false
-        and (self.frame % 30) == 0 then
+        and (frame % 30) == 0 then
         self.flying_whitelist:tick(now, self:observedMonsters())
     end
     if perf then tSeg = self:perfSegment("trace", tSeg) end
@@ -2135,7 +2114,7 @@ function Main:tickInner()
     if self.mode == "fixed" then
         -- 单招/桥梁路径：按 party_every_n_frames 降频读取全队受击（增量累积，伤害总量不丢）
         if self:isMicroPartyActive() then
-            if (self.frame % hot.partyEvery) == 0 then
+            if (frame % hot.partyEvery) == 0 then
                 self:partyTick()
             else
                 -- 标记本帧已处理（本帧增量为 0），避免消费方回退到 direct partyLoss 读帧
@@ -2144,14 +2123,14 @@ function Main:tickInner()
         end
         if perf then tSeg = self:perfSegment("party", tSeg) end
         if self.micro and self.micro.enabled then
-            if (self.frame % hot.microEvery) == 0 then
+            if (frame % hot.microEvery) == 0 then
                 self:microFrame(now, true)
             end
         else
-            if (self.frame % hot.execEvery) == 0 then
+            if (frame % hot.execEvery) == 0 then
                 self:executorFrame(now)
             end
-            if self.micro and self.micro:hasBusy() and (self.frame % hot.microEvery) == 0 then
+            if self.micro and self.micro:hasBusy() and (frame % hot.microEvery) == 0 then
                 self:microFrame(now, false)
             end
         end
@@ -2167,7 +2146,7 @@ function Main:tickInner()
     if self.mode == "fixed" and self.learning_in_fixed then
         every = hot.fixedSampleEvery
     end
-    if (self.frame % every) ~= 0 then
+    if (frame % every) ~= 0 then
         return
     end
 

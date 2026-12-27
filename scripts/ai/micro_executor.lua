@@ -75,6 +75,7 @@ function Micro:buildTune()
         triggerRemainingFrames = cfg.micro_trigger_remaining_frames or 2,
         triggerRemainingRatio = cfg.micro_trigger_remaining_ratio or 0,
         triggerTime = cfg.micro_trigger_time or 1.5,
+        hitDetectCooldown = tonumber(cfg.micro_hit_detect_cooldown) or 8.0,
     }
     self._tune = t
     return t
@@ -277,7 +278,13 @@ function Micro:bFilter(mon_id)
     end
     local f = cache[mon_id]
     if not f then
-        f = function(fsm) return not self:isBlockedB(mon_id, fsm) end
+        f = function(fsm)
+            if self:isBlockedB(mon_id, fsm) then return false end
+            -- 过渡池动作不作为接续招 B（避免善意阶段把无伤/过渡动作当成善良招选出）
+            local tp = self.transition_pool
+            if tp and tp.isAction and tp:isAction(mon_id, fsm) then return false end
+            return true
+        end
         cache[mon_id] = f
     end
     return f
@@ -285,6 +292,9 @@ end
 
 -- 统一的选 B 流程：当前池 -> 全局兜底 -> 种子，统一排除被禁止的 B
 function Micro:chooseB(mon, a_fsm, flying, profile, context, pool)
+    -- 过渡池动作：A（当前招）排除；B（候选接续招）在 bFilter 中排除
+    local tp = self.transition_pool
+    if tp and tp.isAction and tp:isAction(mon.mon_id, a_fsm) then return nil end
     pool = pool or self:pickPool(flying, context)
     -- 当前玩家是否处于持续掉血异常状态（供选招概率：无异常时才提升异常标签技能概率）
     if type(context) == "table" then
@@ -492,8 +502,58 @@ function Micro:settleAction(mon, a_fsm, a_since, now, hit)
 end
 --]]
 
+-- 单招 A 命中检测（A→B 代理前置条件）：
+--   命中 = 本次 A 直接伤害累计达到命中阈值，或 A 出招窗口内玩家/队伍出现受击动作变化
+--   （被无敌帧/见切躲避时伤害为 0 也算命中）。
+--   命中后记录 hit_ok_until = now + 命中检测冷却（默认 5s），窗口内无需再检测 A 是否命中即可接 B。
+function Micro:trackContact(mon, player, state, now)
+    local fsm = mon.fsm
+    -- A 切换（含释放后重新跟踪）时重置本次 A 的命中接触标记
+    if state.contact_fsm ~= fsm or state.last_fsm ~= fsm then
+        state.contact_fsm = fsm
+        state.a_contact = false
+        state.contact_acc = 0
+        state.contact_since = now
+    end
+    if state.a_contact then return end
+    local tune = self._tune
+    local p = 0
+    if player then
+        local d = player.direct_p_loss
+        if d == nil then d = player.p_loss end
+        p = d or 0
+    end
+    local party = mon.party_p_loss or 0
+    if party > p then p = party end
+    local hit = false
+    if p > 0 then
+        state.contact_acc = (state.contact_acc or 0) + p
+        if state.contact_acc >= (tune.hitThreshold or 0.02) then hit = true end
+    end
+    -- 无伤命中：A 出招窗口内玩家/队伍出现受击动作变化（无敌帧/见切躲避时伤害为 0）
+    if not hit then
+        local adapter = self.adapter
+        if adapter then
+            local last = adapter.player_action_changed_at or 0
+            local partyLast = adapter.party_action_changed_at or 0
+            if partyLast > last then last = partyLast end
+            if last >= (state.contact_since or 0) and last <= now then hit = true end
+        end
+    end
+    if hit then
+        state.a_contact = true
+        state.hit_ok_until = now + (tune.hitDetectCooldown or 8.0)
+    end
+end
+
+-- A 命中门：本次 A 已命中，或处于命中后 8 秒免检测窗口内，才允许 A→B 代理
+function Micro:canProxyByHit(state, now)
+    return state.a_contact == true or now <= (state.hit_ok_until or 0)
+end
+
 -- 过渡动作池：跟踪空闲阶段当前 A 的出招；切换下一招时结算
 function Micro:trackTransition(mon, player, state, now)
+    local cfg = self.config
     local hitThreshold = self._tune.hitThreshold
     if state.last_fsm ~= mon.fsm then
         local prev = state.last_fsm
@@ -521,12 +581,13 @@ function Micro:trackTransition(mon, player, state, now)
         end
         -- 缓存当前 A 的池归属，避免触发判定时每帧查过渡池
         local tp = self.transition_pool
-        state.a_transition = (tp ~= nil and self.config.transition_pool_enabled ~= false
+        state.a_transition = (tp ~= nil and cfg.transition_pool_enabled ~= false
             and tp:isAction(mon.mon_id, mon.fsm)) == true
     end
     -- 过渡池的“造成伤害”判定使用直接伤害（伴随玩家受击/代理动作切入的掉血）；
     -- 多人模式下的 mon.party_p_loss 是已过滤 DoT 的队伍直接伤害，同样算命中；
     -- 中毒/异常等 DoT 不改变玩家动作状态，不计入 direct_p_loss，避免误把过渡动作永久移出
+    local adapter = self.adapter
     local direct = player and player.direct_p_loss
     local localLoss
     if direct ~= nil then
@@ -535,22 +596,23 @@ function Micro:trackTransition(mon, player, state, now)
         localLoss = (player and player.p_loss) or 0
     end
     local partyLoss = mon.party_p_loss or 0
-    local p_loss = math.max(localLoss, partyLoss)
+    local p_loss = localLoss
+    if partyLoss > p_loss then p_loss = partyLoss end
     if p_loss > 0 then
         state.a_p_acc = (state.a_p_acc or 0) + p_loss
         -- 命中玩家方向：只记录被命中玩家方向（前/后；同一段前后都命中则都记，段结束写入方向权重）；
         -- 前/后方向都已记录时不再重复读取四元数
         if not (state.a_dir_front and state.a_dir_back) then
-            local df, db = self.adapter:hitDirsOf(mon, player)
+            local df, db = adapter:hitDirsOf(mon, player)
             if df then state.a_dir_front = true end
             if db then state.a_dir_back = true end
         end
         if not state.a_hit and state.a_p_acc >= hitThreshold then
             state.a_hit = true
             -- ForbiddenTHK 状态不参与代理，不计入伤害/待机权重，避免污染 A 比例
-            if not SkillUtil.isForbidden(self.config, mon.fsm)
-                and not SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
-                if self.transition_pool and self.config.transition_pool_enabled ~= false then
+            if not SkillUtil.isForbidden(cfg, mon.fsm)
+                and not SkillUtil.isForbiddenTHK(cfg, mon.fsm) then
+                if self.transition_pool and cfg.transition_pool_enabled ~= false then
                     self.transition_pool:markHit(mon.mon_id, mon.fsm)
                 end
                 -- A 直接命中：伤害动作样本 +1（类似飞行白名单 air）
@@ -569,11 +631,11 @@ function Micro:trackTransition(mon, player, state, now)
         state.a_m_acc = (state.a_m_acc or 0) + mon.m_loss
     end
     -- 消费新的队伍受击样本：按玩家累计当前招窗口内的直接伤害（每个样本只消费一次）
-    local seq = self.adapter and self.adapter.party_loss_seq
+    local seq = adapter and adapter.party_loss_seq
     if seq ~= nil and seq ~= state.a_party_seq then
         state.a_party_seq = seq
         hitChanged = true
-        local victims = self.adapter.party_victims
+        local victims = adapter.party_victims
         if type(victims) == "table" and #victims > 0 then
             local av = state.a_victims
             if not av then
@@ -587,7 +649,7 @@ function Micro:trackTransition(mon, player, state, now)
                     local old = av[v.ptr] or 0
                     local new = old + d
                     av[v.ptr] = new
-                    local need = self.config.micro_big_move_victim_loss or 0.5
+                    local need = cfg.micro_big_move_victim_loss or 0.5
                     if old < need and new >= need then
                         state.a_victim_hit = (state.a_victim_hit or 0) + 1
                     end
@@ -596,12 +658,11 @@ function Micro:trackTransition(mon, player, state, now)
         end
     end
     -- 大招判定：当前招窗口内同时命中 >=N 名玩家且每人直接伤害 >= 比例，且怪物自身未掉血；仅伤害/受击样本变化时计算
-    local guardCfg = self.config
-    if hitChanged and guardCfg.micro_big_move_guard ~= false and not state.big_move then
-        local minVictims = guardCfg.micro_big_move_min_victims or 4
-        local need = guardCfg.micro_big_move_victim_loss or 0.5
+    if hitChanged and cfg.micro_big_move_guard ~= false and not state.big_move then
+        local minVictims = cfg.micro_big_move_min_victims or 4
+        local need = cfg.micro_big_move_victim_loss or 0.5
         local count = state.a_victim_hit or 0
-        local noSelfLoss = (guardCfg.micro_big_move_require_no_self_loss == false)
+        local noSelfLoss = (cfg.micro_big_move_require_no_self_loss == false)
             or (state.a_m_acc or 0) <= 1e-4
         if count >= minVictims and noSelfLoss then
             state.big_move = true
@@ -610,11 +671,12 @@ function Micro:trackTransition(mon, player, state, now)
 end
 
 function Micro:settleTransition(mon, a_fsm, state, now, takeover)
+    local cfg = self.config
     local tp = self.transition_pool
-    local tpOn = tp and self.config.transition_pool_enabled ~= false
-    if SkillUtil.isForbidden(self.config, a_fsm) then return end
-    if SkillUtil.isForbiddenTHK(self.config, a_fsm) then return end
-    local minTime = self.config.transition_min_action_time or self.config.micro_min_action_time or 0.2
+    local tpOn = tp and cfg.transition_pool_enabled ~= false
+    if SkillUtil.isForbidden(cfg, a_fsm) then return end
+    if SkillUtil.isForbiddenTHK(cfg, a_fsm) then return end
+    local minTime = cfg.transition_min_action_time or cfg.micro_min_action_time or 0.2
     if (now - (state.a_since or now)) < minTime then return end
     if state.a_hit then
         -- 已在命中帧 markHit 移出过渡池，结算时不再重复计数
@@ -749,6 +811,10 @@ function Micro:repeatOrRelease(state, mon, now)
     state.last_fsm = nil
     state.a_p_acc = 0
     state.a_hit = false
+    -- 重新开始跟踪 A 时重置命中接触标记（保留 hit_ok_until 8 秒免检测窗口）
+    state.a_contact = false
+    state.contact_fsm = nil
+    state.contact_acc = 0
     local chain = self.chains[mon.ptr] or 0
     if chain >= (cfg.micro_max_chain or 5) then
         local rest = cfg.micro_chain_rest or 5.0
@@ -877,21 +943,22 @@ end
 
 function Micro:update(mon, player, now, allowNew)
     if type(mon) ~= "table" or type(mon.ptr) ~= "number" then return end
+    local states = self.states
+    local ft = self.flying_trace
     -- 怪物已死：清理该怪单招/异常状态并静默退出，不再每 8 秒反复打印“安全闸门未通过（monster_dead）”
     if mon.dead == true or (mon.hp_valid == true and (tonumber(mon.hp) or 1) <= 0.01) then
-        self.states[mon.ptr] = nil
+        states[mon.ptr] = nil
         if self.burn_states then self.burn_states[mon.ptr] = nil end
         return
     end
     -- 地形高度差门：关闭时不学习不代理（含非飞行招式），丢弃该怪进行中的观察/窗口
-    if self.flying_trace and self.flying_trace.altGateOpen
-        and not self.flying_trace:altGateOpen(mon) then
-        self.states[mon.ptr] = nil
+    if ft and ft.altGateOpen and not ft:altGateOpen(mon) then
+        states[mon.ptr] = nil
         if self.burn_states then self.burn_states[mon.ptr] = nil end
         return
     end
 
-    local state = self.states[mon.ptr]
+    local state = states[mon.ptr]
     -- 异常/中毒 DoT 首次招式识别（仅目标怪；代理/学习窗口均适用）
     local burnState = self.burn_states and self.burn_states[mon.ptr]
     if mon.is_target ~= false
@@ -922,7 +989,8 @@ function Micro:update(mon, player, now, allowNew)
                     for _, d in ipairs(mon.party_distances) do
                         local exists = false
                         for _, ed in ipairs(state.party_distances) do
-                            if math.abs(ed - d) < 0.5 then exists = true; break end
+                            local diff = ed - d
+                            if diff > -0.5 and diff < 0.5 then exists = true; break end
                         end
                         if not exists then
                             state.party_distances[#state.party_distances + 1] = d
@@ -966,8 +1034,10 @@ function Micro:update(mon, player, now, allowNew)
     -- 过渡动作池：空闲阶段跟踪当前 A 的完整出招（无命中无伤害入池；造成伤害移出）
     if not state then
         state = {}
-        self.states[mon.ptr] = state
+        states[mon.ptr] = state
     end
+    -- A 命中检测（含无敌帧无伤命中）：与学习范围门无关，命中后 5s 内免检测
+    self:trackContact(mon, player, state, now)
     -- 学习范围滞回门：门关闭时只同步当前动作，不记录过渡/攻击待机权重（代理逻辑不受影响）
     local learningRange = (not self.isLearningRangeFn) or self.isLearningRangeFn(mon)
     if learningRange then
@@ -986,7 +1056,7 @@ function Micro:update(mon, player, now, allowNew)
     --[[ [隔离：空伤害池] A 实时命中跟踪与切换结算已注释隔离（回退到无此逻辑的版本）
     if not state then
         state = {}
-        self.states[mon.ptr] = state
+        states[mon.ptr] = state
     end
     local hitThreshold = self.config.micro_hit_threshold or 0.02
     local p_loss = tonumber(player and player.p_loss) or 0
@@ -1064,8 +1134,8 @@ function Micro:update(mon, player, now, allowNew)
 
     -- A 为 ForbiddenTHK 状态时不代理 A->B（底层最高优先级，先于过渡动作池；
     -- 替代原“无伤害/空伤害池”待机过滤）
-    if self.config.micro_skip_nonattack ~= false
-        and SkillUtil.isForbiddenTHK(self.config, mon.fsm) then
+    if cfg.micro_skip_nonattack ~= false
+        and SkillUtil.isForbiddenTHK(cfg, mon.fsm) then
         state.skip_fsm = mon.fsm
         self.log:info("micro_forbidden_thk_" .. tostring(mon.mon_id) .. "_" .. tostring(mon.fsm),
             "[单招] 跳过 当前招=%d：底层禁用状态（ForbiddenTHK），不代理", mon.fsm)
@@ -1076,6 +1146,13 @@ function Micro:update(mon, player, now, allowNew)
     if state.a_transition == true then
         self:diagnose(mon, "transition", now,
             "[单招] 暂未代理 当前招=%d：属于过渡动作", mon.fsm)
+        return
+    end
+
+    -- A 命中门：A 命中（含无伤命中）后 8 秒内免检测；未命中且免检测窗口过期则不接 B（避免打空气）
+    if not self:canProxyByHit(state, now) then
+        self:diagnose(mon, "a_no_hit", now,
+            "[单招] 暂未代理 当前招=%d：A 未命中（等待命中检测）", mon.fsm)
         return
     end
 
@@ -1101,11 +1178,11 @@ function Micro:update(mon, player, now, allowNew)
         return
     end
 
-    local chance = self.core.clamp(self.config.micro_intercept_chance or 0.5, 0, 1)
+    local chance = self.core.clamp(cfg.micro_intercept_chance or 0.5, 0, 1)
     -- 方向模糊加权：前后方位始终按正常方向权重出招（范围技能标签也不取消方向偏差）
     local dirBias = pool:aDirBias(mon.mon_id, mon.fsm, context.direction)
     if dirBias ~= 0 then
-        chance = self.core.clamp(chance + dirBias * (self.config.micro_a_dir_weight_bonus or 0.05), 0, 1)
+        chance = self.core.clamp(chance + dirBias * (cfg.micro_a_dir_weight_bonus or 0.05), 0, 1)
     end
     -- 范围技能（前后方向权重都封顶）：玩家在左右/未知方位且近距离时额外 +0.05；前后方位按正常方向权重出招
     local aoeBonus = self:rangeSkillBonus(mon, context, dirReleased)
@@ -1115,7 +1192,7 @@ function Micro:update(mon, player, now, allowNew)
     if math.random() > chance then
         state.skip_fsm = mon.fsm
         self.chains[mon.ptr] = 0
-        self.cooldowns[mon.ptr] = now + (self.config.micro_skip_cooldown or 3.0)
+        self.cooldowns[mon.ptr] = now + (cfg.micro_skip_cooldown or 3.0)
         self.stats.skips = self.stats.skips + 1
         self.log:info("micro_skip_" .. tostring(mon.mon_id),
             "[单招] 跳过 当前招=%d，交给原生 AI", mon.fsm)

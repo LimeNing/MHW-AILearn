@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-A **monster behavior learning and move-acting** mod (v6.6.5) for *Monster Hunter: World*.
+A **monster behavior learning and move-acting** mod (v6.6.7) for *Monster Hunter: World*.
 
 MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin (DLL) with an embedded Lua runtime. It continuously observes monster behavior and damage data during combat, learns single moves and combos that are effective against the player, and then **acts out monster moves** in later fights so that monsters gradually adapt to the player's playstyle.
 
@@ -14,11 +14,15 @@ MHW-AILearn loads into the game process as a Stracker's Loader-compatible plugin
   - Combo learning: segments player-damage episodes by time and damage, builds candidate combos, scores them by damage, hit rate and kills (with Bayesian shrinkage), and freezes the top-N as a policy.
   - Single-move learning (default): learns A→B move transitions with bandits (UCB1 / epsilon-greedy / greedy), with distance-split pools, flying/transition action pools, four-direction hit records, and party-wide damage tracking.
 - **Move acting**: after safety guards pass (in quest, both sides alive, within range, etc.), the learned policy takes over monster actions with cooldowns, rate limits and retry caps.
+- **Single-move hit gate**: single-move A→B proxy requires A to hit first (direct damage reaching the threshold, or a player/party hurt-action change during A — a dodge via invincibility frames with zero damage still counts as a hit); after a hit, A→B can be proxied without re-checking for 8 seconds (`micro_hit_detect_cooldown=8.0`); if A missed and the window expired, B is not chained to avoid whiffing.
 - **Phased difficulty profiles**: as monster HP drops, the profile switches among `benevolent` / `wounded` / `low_hp` / `critical`, dynamically adjusting move selection and exploration.
 - **Dangerous-action isolation**: `RiskActionPool` / `ForbiddenFSM` / `ForbiddenTHK` filter out moves and states that could soft-lock a monster, enter invincibility frames, or leave combat.
 - **Lightweight persistence**: in-memory only by default; when `persist_to_disk` is explicitly enabled, data is stored per monster ID as versioned Lua files with backup rotation.
 - **In-game log panel**: a D3D11 hook overlay with no external UI library, with Chinese/English switching.
-- **Auto proxy learning**: `F5` toggles one-key auto learning & proxy (**on by default**); non-town map changes keep memory and auto-start learning, and after 2 seconds auto-run Del to enter move acting **only if the current monsters already have learning data** (otherwise stays in learning mode); prints "One-key auto learning & proxy: ON/OFF" (when off, map changes do not auto-start learning/acting). The four town maps still force-disable learning, clear memory and hot-reload config.
+- **Auto proxy learning**: `F5` toggles one-key auto learning & proxy (**on by default**). Town/non-town are handled uniformly on **map change** using the four `town_maps` whitelist maps:
+  - Changing to a town map: config hot-reload (keeping the F5 toggle state), learning disabled and memory cleared always run; when F5 is on and learning was still enabled before returning to town (unsaved data), it auto-saves (`flushAll` + `saveAll`) **before** clearing; when F5 is off it does not auto-save.
+  - Changing to a non-town map: memory is kept; when F5 is on, learning auto-starts and Del is auto-run after 2 seconds to enter move acting, **only if the current monsters already have learning data** (otherwise stays in learning mode; no proxy without learned data); when F5 is off no auto learning/proxy.
+  - Prints "One-key auto learning & proxy: ON/OFF".
 
 ## Modes and Hotkeys
 

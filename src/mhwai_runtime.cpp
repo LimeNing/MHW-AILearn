@@ -59,8 +59,6 @@ long long g_monster_launch_added = 0;
 long long g_monster_dtor_count = 0;
 bool g_monster_hook_attempted = false;
 ULONGLONG g_monster_hook_last_log = 0;
-// 营地/据点静默期间暂停怪物钩子失败重试（由 Lua Main:setTownQuiet 通知）；离开静默允许立即重试。
-static bool g_town_quiet = false;
 static ULONGLONG g_monster_hook_retry_at = 0;
 
 // 非战斗 Boss/小怪/环境物白名单（Monsters(zako) 的游戏怪物 id）：
@@ -308,16 +306,6 @@ static safetyhook::InlineHook create_monster_inline_hook(void* target, void* fn,
         return {};
     }
     return std::move(*created);
-}
-
-// 营地静默开关：quiet=true 暂停钩子重试；quiet=false 清零重试计时，离开营地立即允许重试。
-int script_set_town_quiet(lua_State* L) {
-    const bool quiet = lua_toboolean(L, 1) != 0;
-    if (g_town_quiet != quiet) {
-        g_town_quiet = quiet;
-        if (!quiet) g_monster_hook_retry_at = 0;
-    }
-    return 0;
 }
 
 void install_monster_hooks() {
@@ -599,7 +587,6 @@ void register_ai_api(lua_State* L) {
     lua_register(L, "MHW_AILearn_XCheckKeyIsPressed", lua_xkey_is_pressed);
     lua_register(L, "MHW_AILearn_GetAllMonster", script_get_all_monsters);
     lua_register(L, "MHW_AILearn_GetMonsterHookStats", script_get_monster_hook_stats);
-    lua_register(L, "MHW_AILearn_SetTownQuiet", script_set_town_quiet);
     lua_register(L, "MHW_AILearn_WindowToggle", script_window_toggle);
     lua_register(L, "MHW_AILearn_ReadEmbeddedFile", script_read_embedded_file);
     lua_register(L, "MHW_AILearn_ReportError", script_report_error);
@@ -688,9 +675,9 @@ void install_time_hook() {
             try {
                 std::unique_lock<std::recursive_mutex> lock(g_lua_mutex, std::try_to_lock);
                 if (lock.owns_lock() && g_state) {
-                    // 怪物钩子曾安装失败时每秒重试（覆盖加载时序/其它 mod 冲突的临时失败）
-                    if (!g_town_quiet && (!g_monster_ctor_hook || !g_monster_dtor_hook || !g_monster_launch_hook)) {
-                        // 失败重试降频：每 10 秒一次、最多 30 次（5 分钟）；营地静默期间暂停，离开营地立即允许重试。
+                    // 怪物钩子曾安装失败时重试（覆盖加载时序/其它 mod 冲突的临时失败）
+                    if (!g_monster_ctor_hook || !g_monster_dtor_hook || !g_monster_launch_hook) {
+                        // 失败重试降频：每 10 秒一次、最多 30 次（5 分钟）。
                         static int monsterHookRetryCount = 0;
                         const ULONGLONG nowTick = GetTickCount64();
                         if (monsterHookRetryCount < 30 && nowTick >= g_monster_hook_retry_at) {

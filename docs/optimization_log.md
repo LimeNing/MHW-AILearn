@@ -532,6 +532,127 @@
 - `scripts/ai/config.lua`：旧 kind 权重配置保留兼容，注释标明不再参与评分/门控。
 - 版本统一为 **6.6.5**（原 6.6.6 改动并入 6.6.5）；检测：全量 Lua 语法检查、离线自检 21/21、临时测试（aKindTagged 不再绕门）、重新生成内嵌脚本并编译 DLL。
 
+## v6.6.6（2026-12-26）
+
+### 营地静默仅保留地图切换 + Insert 学习 / Delete 迭代重置代理
+- `scripts/ai/main.lua`：新增 `Main:campHotkeys(now)`：营地静默时仅读取 Insert（45）/Delete（46）的按下沿（`rawKeyEdgeMask` 一次 C++ 调用；无接口时回退批量 `rawKeyCheckMask`/逐键 `edge`），按一次执行一次 `handleInsert`（学习）或 `onDelete`（迭代重置代理）；其余键（Home/F5/F12）状态同步但不触发；0.7s 限频与 `last_key` 共用。
+- `Main:tickInner`：营地静默分支中每 `hotkeyEvery` 帧调用 `campHotkeys`；地图切换检测（`townSilentTick`：进入每 30 帧、静默中每 6 帧刷新离开）保留；其他学习/采样/追踪/执行器全部继续静默。
+- 版本 6.6.5 → 6.6.6；检测：全量 Lua 语法检查、离线自检 21/21、临时测试（campHotkeys 仅 Ins/Del 触发、按一次执行一次、限频）、重新生成内嵌脚本并编译 DLL。
+
+### v6.6.6 追加：移除换图后延迟 2 秒自动迭代学习（Del）
+- `scripts/ai/main.lua`：`Main:sample` 非营地换图时不再设置 `pendingDeleteAt = now + map_auto_delete_delay(2.0)`；`tickInner` 删除延迟自动 Insert 与延迟自动 Del（迭代学习/进入代理）两个执行块；保留换图自动学习（`autoStartLearning`，如 F5 开启）、地图检测/清空重置，以及手动 Insert（学习）/ Delete（迭代重置代理）。
+- `scripts/ai/config.lua`：`map_auto_delete_delay` 0（已废弃，保留字段兼容）；`auto_proxy_learning` 注释更新。
+- 仍为 6.6.6；检测：语法/离线自检 21/21、临时测试、编译通过。
+
+### v6.6.6 追加：怪物死亡/全队累计死亡3次延迟3s迭代学习 + 营地清空内存&离开营地延迟2s Del
+- 自动延迟迭代学习：`Main:updateAutoIterRules(player, monsters, now)`（`sample` 中调用）：① 代理模式（fixed）下检测到代理怪物死亡（`mon.dead` 边沿，按 ptr 去重）→ `scheduleAutoIter` 延迟 `auto_iter_delay=3.0s`；② 全部玩家累计死亡次数达到 `auto_iter_death_count=3` → 延迟 3s；`tickInner` 到点执行一次 `onDelete`（Del 迭代学习）并记日志；`resetForMapSwitch`/进入营地/非营地换图重置计数与调度。玩家死亡计数：`Adapter:partyLoss` 任一槽位 HP 从 >0.01 跌到 <=0.01 计一次（`party_death_total`，含本地玩家，C++ ReadParty 槽位）；`party_hp_enabled=false` 时回退本地 `player.dead` 边沿计数。
+- 营地（4 张 `town_maps`）：进入营地/换图到营地时执行一次清空内存（`miner:flushAll` + 保存 + `resetForMapSwitch`）并强制关闭学习；不执行 `reloadConfig` 热重载；随后进入静默等待地图切换唤醒。离开营地（`townSilentTick` 检测到非据点）→ `setTownQuiet(false)` + `autoStartLearning(now)` 唤醒学习 + `pendingDeleteAt = now + map_auto_delete_delay(2.0)`；`tickInner` 到点自动 Del（有学习数据时 `onDelete` 进入代理/迭代学习）。
+- 任务结束（返回营地倒计时）：当前工程无任务倒计时锚点（已检索 `Quest/quest/倒计时/countdown` 无可用符号），按用户要求**先不做**；锚点确定后再补。
+- 仍 6.6.6；检测：语法/离线自检 21/21、临时测试（自动迭代规则/离开营地 2s Del/营地清空不热重载）、编译通过。
+- 追加：按用户要求**移除“全部玩家累计死亡次数达到 3 次 → 延迟 3s 迭代学习”**规则（删除 `Adapter:partyLoss` 的 `party_death_total` 计数与 `updateAutoIterRules` 的死亡计数分支；`auto_iter_death_count` 置 0 保留兼容）；保留“代理怪物死亡 → 延迟 3s 迭代学习”、进入营地清空内存/强制关学习/不热重载/静默、离开营地唤醒学习后延迟 2s Del。
+- 追加深度优化（仍 6.6.6）：抽取 `Main:readHotkeyEdges()` 统一读取 5 个热键按下沿（`hotkeys` 与 `campHotkeys` 去重，优先 C++ `MHW_AILearn_CheckKeysEdgeMask`）；`Main:microFrame`/`readFrameMonsters`/`executorFrame` 热循环改数值 `for` 并缓存局部 `adapter`/`micro`；`Micro:trackTransition` 缓存局部 `adapter` 并用手写比较替代 `math.max`。
+
+### v6.6.6 追加：营地延迟 2s 静默 + 善意阶段排除过渡池技能
+- 营地进入流程：`Main:prepareTownVisit(id, now)`（检测到营地/换图到营地时调用）立即执行 `miner:flushAll` + `saveAll("进入营地")` + `resetForMapSwitch()`（清空内存/强制关学习，不 `reloadConfig` 热重载）+ `resetDeathRule()`；设置 `town_pending_at = now + town_silent_delay(2.0)`，**延迟 2 秒**后才由 `tickInner` 调用 `enterTownSilence` 进入全局静默（期间保留正常日志/运行，学习已关闭、内存已清空）；`enterTownSilence` 仅切静默/暂停钩子重试/清理 pending/输出进入静默日志；静默中保留地图切换检测（`townSilentTick` 每 6 帧 `mapId(true)`）与 Ins/Del 热键；离开营地唤醒学习并延迟 2s Del。
+- 善意阶段过渡技能：`Micro:bFilter` 过滤候选 B 时排除 `transition_pool:isAction(mon_id, fsm)` 的过渡动作（所有阶段均不把过渡池技能选作接续招 B），修复善意阶段打出过渡池技能的问题。
+- 追加善意评分前提（仍 6.6.6）：`micro_pool.lua` 善意阶段 `kindBonus` 仅在 `hasDamage`（`entry.player_loss/max_hit/hits > 0`，即该招曾造成过伤害）时计算——“更容易被躲/命中无伤害”才加善意，从未有伤害历史的过渡/待机动作不加善意分，与过渡池自然区分；`Micro:chooseB` 起点再排除过渡池 A（`tp:isAction(mon, a_fsm)` → nil），B 已在 `bFilter` 排除（A/B 双排除）。
+- 异常伤害（DoT）过滤补齐（仍 6.6.6）：`Adapter:readPlayer` 顶部清零 `direct_p_loss/dot_p_loss` 并改用 `applyDirectPlayerLoss`（只有动作变化/受击保持窗口内的掉血为直接伤害，DoT 只进 `dot_p_loss`）；`Adapter:collect` 伤害归因 `mon.p_loss = player.direct_p_loss`（单机连招观察路径不再含 DoT）；单招代理/多人路径原本即用 `direct_p_loss`/`partyDirect`。因此 `Pool:observe` 的 `entry.player_loss/max_hit/hits`（含善意 `hasDamage` 前提）在单机、多人、单招所有路径均只统计直接伤害，持续伤害不计入善意判定。
+- 追加深度优化（仍 6.6.6）：`Main:logRawMonsterIds` 改数值缓存（`_raw_id_seen`/`_raw_sub_seen`），每采样不再拼接字符串；`Micro:update` 缓存局部 `states`/`flying_trace`；`Micro:trackTransition` 缓存局部 `cfg`；`Main:tickInner` 缓存局部 `frame` 减少每帧 `self.frame` 字段读取。
+- 仍 6.6.6；检测：语法/离线自检 21/21、临时测试（prepare/延迟静默/离开唤醒/bFilter 排除过渡）、编译通过。
+
+### v6.6.6 追加：移除营地静默
+- 原因：营地静默实机未生效（本地三处/git 因此前审批被拒仍为 6.6.5，6.6.6 DLL 未同步），按用户要求直接移除营地静默机制。
+- `scripts/ai/main.lua`：删除 `townSilentTick`/`enterTownSilence`/`campHotkeys`/`town_silent`/`town_pending_at`/`pendingTownMap` 等静默逻辑；不再调用 `setTownQuiet`（钩子失败重试恢复 10s 一次/上限 30 次）。进入营地仅执行 `prepareTownVisit`：`miner:flushAll` + `saveAll("进入营地")` + `resetForMapSwitch`（清空内存/强制关学习，不 `reloadConfig`）+ `resetDeathRule`，**不延迟、不静默，营地内继续正常运行与完整热键/日志**；`townCheck` 每 30 帧强制刷新地图检测进出；离开营地：`leaveCamp` → 唤醒学习 + `pendingDeleteAt = now + map_auto_delete_delay(2.0)`；`sample` 换图分支同样处理进入/离开营地（幂等）。
+- 优化（编译前）：删除每帧 town 静默判断/取模/早退分支，热键统一走批量按下沿；`prepareTownVisit` 以 `in_camp/camp_map` 幂等防重复保存清空。
+- `scripts/ai/config.lua`：`town_silent_delay` 移除（注释保留废弃说明）。
+- 仍 6.6.6；检测：语法/离线自检 21/21、临时测试（营地进入仅保存/关学习/清空一次、不静默；离开营地唤醒+2s Del）、编译通过。
+
+## v6.6.7（2026-12-27）
+
+### F5 一键自动开关范围修正：换图自动学习 + 回营地清空前自动保存 + 离开营地自动唤醒/Del
+- `scripts/ai/main.lua` `Main:prepareTownVisit`：进入营地的固有状态（关闭学习、清空内存、不热重载配置）保持不变；F5 开启时在 `resetForMapSwitch` 清空内存**之前**直接结算并保存（`miner:flushAll(now)` + `saveAll("进入营地")`），再执行清空；F5 关闭时不保存（直接清空内存/关闭学习）；日志按开关状态分别输出。
+- `Main:leaveCamp`：改为受 F5 控制——开启时 `autoStartLearning(now)` + `pendingDeleteAt = now + map_auto_delete_delay(2.0)`（延迟 2s 自动 Del）；关闭时清空 pending 且不唤醒学习、不自动 Del；`Main:sample` 离开营地分支日志改为“地图切换 %d → %d，离开营地”（由 `leaveCamp` 记录具体开关结果）。
+- `scripts/ai/config.lua`：注释更新 F5 三项控制范围与默认开启；`map_auto_delete_delay` 注明受 F5 控制。
+- `scripts/ai/log_en.lua`：新增/更新对应中文日志英文映射。
+- 版本 6.6.6 → 6.6.7（`core.lua`、`CMakeLists.txt`、`README.md`、`README.en.md` 同步）。
+- 检测：全量 Lua 语法检查 24/24 通过、离线自检 21/21 通过、临时行为测试通过（F5 开进营地先 flushAll+saveAll 再 reset、F5 关不保存仍清空、进营地幂等、F5 开离开唤醒+2s Del、F5 关离开不唤醒不 Del）；重新生成内嵌脚本并编译 DLL。
+- 打包前优化：`Main:leaveCamp` 缓存 `delay` 局部变量，避免重复读配置表/重复计算；`Main:prepareTownVisit` 去掉与 `resetForMapSwitch` 重复的 `pending` 清零。
+- 本地三处同步：**待执行**（工作区外写入审批被拒；编译产物已在 `build/deploy/nativePC/plugins/MHW-AILearn.dll`，需用户批准后运行 `build/_sync_local.py` 或手动复制到桌面 cd、桌面 zip、游戏 `nativePC/plugins`）。
+
+### v6.6.7 追加：回营地同时执行一次配置热重载（不影响 F5 状态）
+- `scripts/ai/main.lua` `Main:prepareTownVisit`：在 F5 自动保存（`flushAll` + `saveAll`）之后、`resetForMapSwitch` 清空之前调用一次 `self:reloadConfig()`；热重载是回营地固有行为，F5 开/关都会执行。
+- `reloadConfig` 内部已保留运行时状态：`keep_auto_proxy = self.auto_proxy_learning` 并在重载后恢复（`F5` 开/关状态、模式、单招观察开关均不变）。
+- 日志/注释/`log_en.lua`/`config.lua`/README 中英文同步改为“回营地热重载配置”。
+- 仍为 6.6.7；检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试通过（F5 开进营地 flushAll→saveAll→reloadConfig→reset；F5 关 reloadConfig→reset 且不保存；F5 开/关离开营地行为不变）；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：去重“离开营地自动学习”与“非营地换图自动学习”
+- 现象：离开营地时 `townCheck` 先调 `leaveCamp`（`autoStartLearning` + 2s 自动 Del），随后 `sample` 换图分支又走“非营地换图自动开启学习”再次调用 `autoStartLearning` 并打印日志。
+- 按用户选择保留“地图切换/非营地换图”统一逻辑：`Main:sample` 换图分支把非营地统一为 —— 先 `if self.in_camp then self:leaveCamp(now) end`，再由 `self.auto_proxy_learning` 统一决定 `autoStartLearning(now)` 并打印“地图切换 %d → %d，非营地：保留内存，自动开启学习”/关闭提示；删除 `elseif self.in_camp` 的重复自动学习分支。
+- `Main:leaveCamp` 改为只切营地状态（`in_camp/camp_map`）与调度 2s 自动 Del（F5 开：`pendingDeleteAt = now + delay`；F5 关：清 pending 不自动 Del），不再调用 `autoStartLearning`；日志改为“离开营地：%.1f 秒后自动执行 Del 进入代理”/“离开营地：一键自动化已关闭，不自动 Del”。
+- `log_en.lua`、`config.lua` 注释、README（中英文）同步；检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试通过（leaveCamp 不调用 autoStartLearning，F5 开设置 2s Del / F5 关清除；回营地热重载顺序不变）；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：删除“离开营地 2 秒后自动 Del”（与非营地保存逻辑重复）
+- `scripts/ai/main.lua` `Main:leaveCamp`：只保留切营地状态（`in_camp/camp_map`、清 `pendingInsertAt`、`resetDeathRule`）与日志“离开营地：已切换为非营地状态”；删除 `pendingDeleteAt` 调度与 F5 分支。
+- `Main:tickInner`：删除 `pendingDeleteAt` 到点自动 `onDelete` 的整块逻辑（含无学习数据跳过日志、换图残留清理）；自动学习仍由 `sample` 的非营地换图统一分支按 F5 处理，保存/代理走后续正常流程（如代理怪物死亡延迟 3s 自动 Del）。
+- 清理已无引用的 `pendingDeleteAt` 字段赋值、`hasLearnedDataForMonsters` 函数；`config.lua` 的 `map_auto_delete_delay` 置 0 并注释废弃（保留字段兼容）。
+- `log_en.lua`、`config.lua` 注释、README（中英文）同步；检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试通过（leaveCamp 只切状态不调度 Del、回营地热重载顺序不变、统一换图逻辑只开启一次学习）；重新生成内嵌脚本并编译 DLL。
+
+### v6.6.7 追加：营地切换并入地图切换统一逻辑（按 4 张 town_maps 白名单）
+- 概念统一：营地/非营地不是独立状态，营地切换就是地图切换（`town_maps` = 4 张白名单地图 301/302/305/306）；移除 `in_camp/camp_map` 状态以及 `prepareTownVisit`/`leaveCamp` 两个独立函数。
+- 新增 `Main:onMapChange(id, now)`：`last_map` 变化时统一处理：
+  - 目标在白名单（营地）：F5 开启先 `miner:flushAll(now)` + `saveAll("进入营地")`；随后 `reloadConfig()`（保留 F5/模式/单招观察开关）、`resetForMapSwitch()`、`resetDeathRule()`；日志“地图切换 %d → %d（营地）：…”。
+  - 目标不在白名单（非营地）：`resetDeathRule()`、清 `pendingInsertAt`；F5 开启 `autoStartLearning(now)`，关闭时不自动开启学习/代理；日志“地图切换 %d → %d，非营地：…”。
+- `Main:sample` 换图块改为 `onMapChange`（首次 `last_map` 仍只记录）；`Main:townCheck` 改为每 30 帧强制刷新 `mapId(true)`，`last_map` 变化时调用统一 `onMapChange`（不再单独判断进出营地）。
+- `log_en.lua`、`config.lua` 注释、README（中英文）同步；检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试通过（F5 开/关 × 营地/非营地切换顺序与日志、townCheck 触发统一处理）；未打包，待用户审核逻辑。
+
+### v6.6.7 追加：F5 与地图切换最终收敛（按用户最终要求重排）
+- 地图切换统一入口 `Main:onMapChange`（`sample` 与每 30 帧 `townCheck` 在 `last_map` 变化时调用，同一变化只处理一次）；营地/非营地按 4 张 `town_maps` 白名单判断。
+- 营地（4 张白名单）：
+  - 固有机制（无论 F5）：`reloadConfig()`（保留 F5/模式/单招观察开关）+ 关闭学习 + 清空内存（`resetForMapSwitch`，含清空 `pendingDeleteAt`）。
+  - F5 连携：回营地前学习仍开启（`learning` 或 `learning_in_fixed`，说明有未保存数据）→ 清空前先 `miner:flushAll(now)` + `saveAll("进入营地")`；F5 关闭或学习未开启 → 不自动保存。
+- 非营地：
+  - F5 开启：`autoStartLearning(now)` 自动开启学习 + `pendingDeleteAt = now + map_auto_delete_delay(2.0)`；到点用 `hasLearnedDataForMonsters` 判断：有学习数据 → `onDelete(now)` 进入代理（未学习则不代理，保持学习模式，日志“地图切换后无怪物学习数据，跳过自动 Del（保持学习模式）”）；无数据 → 跳过。
+  - F5 关闭：清 `pendingDeleteAt`，不自动开启学习/代理。
+- 恢复 `hasLearnedDataForMonsters`、`pendingDeleteAt` 及清理（Insert/Delete/Home/F5 关/resetForMapSwitch）；移除废弃字段 `pendingInsertAt`；`config.lua` 的 `map_auto_delete_delay` 恢复 2.0 并更新注释；`log_en.lua`、README（中英文）同步。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试 15/15 通过（营地 F5 开/关 × 学习开/关/边代理边学习、非营地 F5 开/关、未学习不代理判断、配置值）；未打包，待用户审核。
+
+### v6.6.7 深度优化（打包前）
+- 死代码清理：
+  - `scripts/ai/main.lua`：删除已无调用的 `Main:setTownQuiet`、`Main:resolveLoaderConfig`、`Main:setLoaderLogging` 以及 `_town_quiet` 字段（营地静默移除后的遗留）。
+  - `src/mhwai_runtime.cpp`：删除 `g_town_quiet`、`script_set_town_quiet`、`lua_register("MHW_AILearn_SetTownQuiet", ...)` 及怪物钩子重试条件中的 `!g_town_quiet` 判断，更新重试注释。
+- 热路径优化：
+  - `Main:sample`：地图切换检测不再每帧写 `self.last_map` —— 仅地图变化时才写/触发 `onMapChange`，地图不变时零字段写入；`last_map` 使用局部变量。
+  - `Main:townCheck`：缓存局部 `last_map` 再比较。
+  - `Main:hotConfig`：新增 `mapDeleteDelay` 缓存项（`tonumber(cfg.map_auto_delete_delay) or 2.0`），`onMapChange` 非营地分支直接读取，避免换图时重复 `tonumber`/配置表查找；`reloadConfig` 置空 `_hot` 后自动重算。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时行为测试 11/11 通过（营地 F5 开/关 × 学习开/关/边代理边学习、非营地 F5 开/关、未学习不代理判断、`hotConfig` 默认延迟、配置值）；`build.bat` 编译通过。
+
+### v6.6.7 修复：`Micro:trackTransition` 中 `local cfg = cfg` 自引用导致 nil
+- 现象：实机日志 `帧更新异常: ai/micro_executor.lua:935: attempt to call a nil value (local 'guardCfg')`（调用栈 `trackTransition` → `update` → `microFrame`）。
+- 根因：`scripts/ai/micro_executor.lua` 的 `Micro:trackTransition` 开头写成 `local cfg = cfg`，右侧解析为不存在的全局 → `cfg = nil`，随后访问配置字段/调用守卫时抛 nil 错误。
+- 修复：改为 `local cfg = self.config`；删除多余的 `local guardCfg = cfg` 中间变量，大招守卫直接使用 `cfg`（`micro_big_move_guard/min_victims/victim_loss/require_no_self_loss`）。
+- 深度优化（同轮）：`party_distances` 去重循环用 `diff = ed - d; diff > -0.5 and diff < 0.5` 替代 `math.abs`（减少每次样本的 C 函数调用）；`Micro:update` 中 4 处重复的 `self.config` 访问改用函数内已缓存的局部 `cfg`（`micro_skip_nonattack`/`isForbiddenTHK`/`micro_intercept_chance`/`micro_a_dir_weight_bonus`/`micro_skip_cooldown`）。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时测试 `trackTransition` 配置读取正常（`a_transition` 随 `transition_pool_enabled` 变化，不再报错）；重新编译 DLL 并同步本地三处。
+- 备注：实机日志中的行号 935/612 与当前源码行号不符，属于游戏进程仍在运行旧版内嵌 DLL 的旧脚本；需重启游戏加载新 DLL 后验证。
+
+### v6.6.7 追加：单招模式 A→B 代理命中门（A 先命中才接 B + 命中后 5s 免检测）
+- 需求（用户确认）：单招模式 A 接 B 必须 A 先有命中（避免打空气）；命中后 5 秒内无需再检测 A 是否命中即可接 B；命中判定沿用本地/队伍口径，且被无敌帧/见切躲避（有命中无伤害）也算命中。
+- `scripts/ai/config.lua`：新增 `Config.micro_hit_detect_cooldown = 5.0`（A 命中后免检测窗口秒数）。
+- `scripts/ai/micro_executor.lua`：
+  - `buildTune` 缓存 `hitDetectCooldown`。
+  - 新增 `Micro:trackContact(mon, player, state, now)`：与学习范围门无关、每帧对目标怪做 A 命中检测——累计直接伤害（`player.direct_p_loss`/`p_loss` 或 `mon.party_p_loss`）达到 `hitThreshold`，或 A 出招窗口内 `adapter.player_action_changed_at`/`party_action_changed_at >= contact_since`（无伤命中也算）；命中时置 `state.a_contact=true` 并写 `state.hit_ok_until = now + 5.0`。A 切换/释放后重新跟踪时重置 `a_contact`/`contact_acc`/`contact_since`，保留 `hit_ok_until` 5 秒窗口。
+  - 新增 `Micro:canProxyByHit(state, now)`：`state.a_contact` 或 `now <= state.hit_ok_until` 才允许 A→B。
+  - `Micro:update`：在空闲跟踪 A 前调用 `trackContact`；在写 B 前的门控中新增命中门，未命中且窗口过期时返回并限频诊断 `[单招] 暂未代理 当前招=%d：A 未命中（等待命中检测）`（日志英文映射同步）。
+  - 不改变原学习语义：`a_hit`（直接伤害命中）与过渡池/权重逻辑保持不变，命中门仅新增 `a_contact`/`hit_ok_until` 状态。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时测试 11/11 通过（无命中不接 B、阈值累计、5s 窗口内免检测、窗口过期阻断、无伤动作变化命中、旧时间戳不算、队伍直接伤害命中）；重新编译 DLL 成功（哈希 c0208f392a09a0e1）。
+- 本地三处同步：**待执行**（本次工作区外写入审批被拒；需用户批准后运行 `build/_sync_local.py` 或手动复制 `build/deploy/nativePC/plugins/MHW-AILearn.dll` 到桌面 cd、桌面 zip、游戏 `nativePC/plugins`）。
+
+### v6.6.7 调整：单招 A→B 命中检测冷却 5 秒 → 8 秒
+- `scripts/ai/config.lua`：`micro_hit_detect_cooldown` 5.0 → 8.0。
+- `scripts/ai/micro_executor.lua`：`buildTune` 回退默认值与 `trackContact` 回退默认值 5.0 → 8.0；相关注释 5 秒 → 8 秒。
+- `README.md` / `README.en.md`：单招命中门说明 5 秒/5.0 → 8 秒/8.0。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时测试通过（命中后 8 秒窗口 `hit_ok_until = now + 8`、窗口内放行/过期阻断、无伤动作变化命中、队伍直接伤害命中）；重新生成内嵌脚本并编译 DLL。
+- 编译产物：DLL 哈希 `8c797593d4dadfa6`；同步状态：桌面 `MHW-AILearn cd` 与桌面 `MHW-AILearn.zip` 已同步；游戏 `nativePC/plugins/MHW-AILearn.dll` 因游戏进程占用未能覆盖（仍为旧哈希 `de61446202ebc504`），需关闭游戏后重新运行 `build/_sync_local.py` 或手动复制。
+
 ## 历史优化摘要（6.0–6.3.2，简录）
 
 - 日志热路径：复用参数/映射缓冲，去掉格式化 `pcall`，缓存 `LogText`；怪物名 `MonsterNames.localize` 在文本无 `em%d%d%d` 时直接返回。
@@ -539,3 +660,12 @@
 - 快照复用：`prepareFrame` 指针映射增量更新；`readPlayerFrame`/`readMonsterFrame` 直接复用 C++ 快照表；C++ 怪物快照移除未使用的 `hp_ptr`/`action_ptr` 字段写入。
 - 学习/灼烧配置缓存：`Micro:burnConfig()` 阈值缓存、`trackBurn` 快速跳过、`observeCombos` 仅在需要时通知；`trackBurn` 状态机退出 10 秒冷却。
 - 说明：以上为历史摘要，具体提交与细节见 Git 历史及各版本 README。
+
+### v6.6.7 深度优化（第 2 轮，打包前）
+- 修复运行时错误：`scripts/ai/micro_executor.lua` `Micro:settleTransition` 引用未定义的全局 `cfg`（`local tpOn = tp and cfg.transition_pool_enabled ...`），动作切换结算/代理截断时触发 `attempt to index a nil value (global 'cfg')`；补充 `local cfg = self.config`。
+- C++ `engine/src/lua/lua_fast.h` `System_Fast_ReadParty`：外层队伍数组与每个槽位表改为注册表复用 + 字段增量写入（`PartySlotWritten` 缓存，仅槽位/指针变化时全量写，并清理尾部槽位与缓存）；不再每 3 帧创建 1+N 张 Lua 表，降低 GC 压力。
+- `scripts/ai/adapter.lua`：`directionOf` 拆出 `directionOfPos(mon, px, pz)`，四元数读取提升为模块级 `readQuatAt`（多返回值），诊断日志改为异常路径专用 `logDirDebug`（不再每次调用创建 `readQuat/debugQuat/str` 闭包与四元数临时表）；`hitDirsOf` 直接调用 `directionOfPos`，去掉 `check` 闭包与 `{x,z}` 临时表；`partyLoss` 缓存 `self.config` 的 `micro_hit_react_hold/micro_heal_hold`，去掉内循环 `tonumber(vx)/tonumber(vz)` 与重复的 `healUntil[ptr]` 查表。
+- `scripts/ai/main.lua`：`observeCombos` 的 DoT 通知复用 `s._burn_state` 临时表（避免持续伤害期间每次观察分配新表）；`traceFlying` 改为 `frame.monsters` 判空后再遍历（去掉 `or {}` 空表分配）。
+- `scripts/ai/micro_pool.lua`：`pickWeighted` 将循环内不变的配置/阶段常量（善良/恶意评分权重、阈值与默认值）提取到循环外，循环内缓存 `entry` 局部变量；评分公式与随机序列保持不变。
+- 检测：全量 Lua 语法检查全部通过；离线自检 21/21 通过；临时行为测试 15/15 通过（`settleTransition` 三种分支不抛错；`directionOf` 重构前后 36 组四元数×位置结果完全一致、0x1A0 回退、无效四元数返回 nil 且诊断只记一次；`hitDirsOf` 队伍/本地命中方向；`partyLoss` 在复用表下 20%/10% 掉血累计正确）；`pickWeighted` 新旧版本 400 组随机数据对照 0 组不一致；`build.bat` 重新生成内嵌脚本并编译通过（DLL 哈希 `09febbd19e1777a5`，编译日志仅既有第三方/引擎警告）。
+- 本地三处同步：已同步（桌面 `MHW-AILearn cd`、桌面 `MHW-AILearn.zip`、游戏 `nativePC/plugins/MHW-AILearn.dll` 的 DLL 哈希均为 `09febbd19e17`）。

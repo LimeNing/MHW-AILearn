@@ -386,17 +386,40 @@ local function pickWeighted(cfg, list, profile, context, opts)
     local recent = opts.recent
     local cooldown = cfg.micro_diversity_cooldown or 0
     local diversityPenalty = cfg.micro_diversity_penalty or 0
+    -- 循环内不变的配置/阶段常量提取到循环外，避免每个候选重复查表与算术（选招热路径）
+    local kindRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
+    local kindMaxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
+    local kindZeroW = (profile and tonumber(profile.zero_hp_bonus)) or cfg.micro_kind_zero_hp_weight or 0
+    local kindMissW = (profile and tonumber(profile.miss_bonus)) or cfg.micro_kind_miss_weight or 0
+    local kindLowW = (profile and tonumber(profile.low_damage_bonus)) or cfg.micro_kind_low_damage_weight or 0
+    local kindLowBurstW = (profile and tonumber(profile.low_burst_bonus)) or cfg.micro_kind_low_burst_weight or 0
+    local kindLowMaxW = (profile and tonumber(profile.low_maxhit_bonus)) or cfg.micro_kind_low_maxhit_weight or 0
+    local kindLowHpThresh = cfg.micro_kind_low_hp_threshold or 0.5
+    local kindLowHpProtect = cfg.micro_kind_low_hp_protect or 1.5
+    local kindHealProtect = cfg.micro_kind_heal_protect or 1.3
+    local kindReactProtect = cfg.micro_kind_react_protect or 1.2
+    local dmgAvgW = cfg.micro_damage_avg_weight or 0.6
+    local dmgBurstW = cfg.micro_damage_burst_weight or 0.6
+    local dmgHeavyW = cfg.micro_damage_heavy_weight or 0.6
+    local dmgMaxW = cfg.micro_damage_maxhit_weight or 0.5
+    local dmgHitW = cfg.micro_damage_hitrate_weight or 0.4
+    local dmgZeroPen = cfg.micro_damage_zero_penalty or 0.8
+    local dmgLowHpThresh = cfg.micro_damage_low_hp_threshold or 0.5
+    local dmgLowHpMult = cfg.micro_damage_low_hp_mult or 1.4
+    local dmgHealMult = cfg.micro_damage_heal_mult or 1.3
+    local dmgReactMult = cfg.micro_damage_react_mult or 1.2
 
     local values, weights = scratchValues, scratchWeights
     local sum = 0
     for i, item in ipairs(list) do
-        local df = decayFactor(item.entry, now, halfLife)
-        local samples = (tonumber(item.entry.samples) or 0) * df
+        local entry = item.entry
+        local df = decayFactor(entry, now, halfLife)
+        local samples = (tonumber(entry.samples) or 0) * df
         local confidence = samples / (samples + prior)
         local strength = baseStrength
             * (minScale + (1 - minScale) * confidence)
             * profileStrength
-        local benefit, cost = scoreOf(cfg, item.entry, profile, item.priority, context, now, df)
+        local benefit, cost = scoreOf(cfg, entry, profile, item.priority, context, now, df)
         -- 最近被选过的 B 临时降权：避免同一招连续刷屏，与复读逻辑互补
         local penalty = 0
         if recent and cooldown > 0 and diversityPenalty > 0 then
@@ -409,6 +432,7 @@ local function pickWeighted(cfg, list, profile, context, opts)
             end
         end
         -- 善良评分（仅善意阶段）：将“无伤”拆成多组条件综合判断
+        --   前提：曾造成过伤害；在此基础上“命中无伤/易被躲”（零掉血率、未命中率、低伤/低爆发/低最大伤）加善意
         --   zeroRate：零掉血窗口率（总体）
         --   missRate：完全未命中/无接触率（无伤窗口中扣掉命中无伤）
         --   lowDamageRate：平均伤害越低越善良
@@ -416,47 +440,40 @@ local function pickWeighted(cfg, list, profile, context, opts)
         --   lowMaxHitRate：单次最大伤害越低越善良
         --   再按玩家状态组合放大：低血 × 回血中 × 受击硬直
         -- 善良/恶意对称权重只做标签区分（a_kind_tag），不加入出招评分/概率权重
+        -- 善意招前提：该招曾造成过伤害（player_loss/max_hit/hits > 0）；
+        -- 从未有伤害历史的过渡/待机动作不加善意分（与过渡池自然区分）
+        local hasDamage = (tonumber(entry.player_loss) or 0) > 0
+            or (tonumber(entry.max_hit) or 0) > 0
+            or (tonumber(entry.hits) or 0) > 0
         local kindBonus = 0
-        if orientation < 0 then
+        if orientation < 0 and hasDamage then
             local denom = samples + prior
-            local hits = (tonumber(item.entry.hits) or 0) * df
-            local bursts = (tonumber(item.entry.bursts) or 0) * df
-            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
-            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local hits = (tonumber(entry.hits) or 0) * df
+            local bursts = (tonumber(entry.bursts) or 0) * df
+            local maxHit = (tonumber(entry.max_hit) or 0) * df
+            local damage = (tonumber(entry.player_loss) or 0) * df / denom
             local zeroRate = math.max(0, samples - hits) / denom
             -- 命中无伤的连续权重已改为善良/恶意竞速标签，missRate 与零伤率同口径
             local missRate = zeroRate
-            local ref = tonumber(cfg.micro_kind_damage_ref) or 0.15
-            local lowDamageRate = ref > 0 and (1 - math.min(1, damage / ref)) or 0
+            local lowDamageRate = kindRef > 0 and (1 - math.min(1, damage / kindRef)) or 0
             local burstRate = samples > 0 and (bursts / samples) or 0
             local lowBurstRate = 1 - math.min(1, burstRate)
-            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
-            local lowMaxHitRate = maxRef > 0 and (1 - math.min(1, maxHit / maxRef)) or 0
-            local zeroW = (profile and tonumber(profile.zero_hp_bonus))
-                or cfg.micro_kind_zero_hp_weight or 0
-            local missW = (profile and tonumber(profile.miss_bonus))
-                or cfg.micro_kind_miss_weight or 0
-            local lowW = (profile and tonumber(profile.low_damage_bonus))
-                or cfg.micro_kind_low_damage_weight or 0
-            local lowBurstW = (profile and tonumber(profile.low_burst_bonus))
-                or cfg.micro_kind_low_burst_weight or 0
-            local lowMaxW = (profile and tonumber(profile.low_maxhit_bonus))
-                or cfg.micro_kind_low_maxhit_weight or 0
-            kindBonus = zeroW * zeroRate
-                + missW * missRate
-                + lowW * lowDamageRate
-                + lowBurstW * lowBurstRate
-                + lowMaxW * lowMaxHitRate
+            local lowMaxHitRate = kindMaxRef > 0 and (1 - math.min(1, maxHit / kindMaxRef)) or 0
+            kindBonus = kindZeroW * zeroRate
+                + kindMissW * missRate
+                + kindLowW * lowDamageRate
+                + kindLowBurstW * lowBurstRate
+                + kindLowMaxW * lowMaxHitRate
             local protect = 1
             local hpRatio = context and tonumber(context.player_hp_ratio)
-            if hpRatio and hpRatio <= (cfg.micro_kind_low_hp_threshold or 0.5) then
-                protect = protect * (cfg.micro_kind_low_hp_protect or 1.5)
+            if hpRatio and hpRatio <= kindLowHpThresh then
+                protect = protect * kindLowHpProtect
             end
             if context and context.heal_focus then
-                protect = protect * (cfg.micro_kind_heal_protect or 1.3)
+                protect = protect * kindHealProtect
             end
             if context and context.player_react then
-                protect = protect * (cfg.micro_kind_react_protect or 1.2)
+                protect = protect * kindReactProtect
             end
             kindBonus = kindBonus * protect
         end
@@ -464,35 +481,33 @@ local function pickWeighted(cfg, list, profile, context, opts)
         local damageBonus = 0
         if orientation > 0 then
             local denom = samples + prior
-            local hits = (tonumber(item.entry.hits) or 0) * df
-            local bursts = (tonumber(item.entry.bursts) or 0) * df
-            local heavy = (tonumber(item.entry.heavy_hits) or 0) * df
-            local maxHit = (tonumber(item.entry.max_hit) or 0) * df
-            local damage = (tonumber(item.entry.player_loss) or 0) * df / denom
+            local hits = (tonumber(entry.hits) or 0) * df
+            local bursts = (tonumber(entry.bursts) or 0) * df
+            local heavy = (tonumber(entry.heavy_hits) or 0) * df
+            local maxHit = (tonumber(entry.max_hit) or 0) * df
+            local damage = (tonumber(entry.player_loss) or 0) * df / denom
             local zeroRate = math.max(0, samples - hits) / denom
             local hitRate = hits / denom
             local burstRate = samples > 0 and (bursts / samples) or 0
             local heavyRate = heavy / denom
-            local damageRef = tonumber(cfg.micro_kind_damage_ref) or 0.15
-            local damageRatio = damageRef > 0 and math.min(1, damage / damageRef) or 0
-            local maxRef = tonumber(cfg.micro_kind_maxhit_ref) or 0.30
-            local maxRatio = maxRef > 0 and math.min(1, maxHit / maxRef) or 0
-            damageBonus = (cfg.micro_damage_avg_weight or 0.6) * damageRatio
-                + (cfg.micro_damage_burst_weight or 0.6) * burstRate
-                + (cfg.micro_damage_heavy_weight or 0.6) * heavyRate
-                + (cfg.micro_damage_maxhit_weight or 0.5) * maxRatio
-                + (cfg.micro_damage_hitrate_weight or 0.4) * hitRate
-                - (cfg.micro_damage_zero_penalty or 0.8) * zeroRate
+            local damageRatio = kindRef > 0 and math.min(1, damage / kindRef) or 0
+            local maxRatio = kindMaxRef > 0 and math.min(1, maxHit / kindMaxRef) or 0
+            damageBonus = dmgAvgW * damageRatio
+                + dmgBurstW * burstRate
+                + dmgHeavyW * heavyRate
+                + dmgMaxW * maxRatio
+                + dmgHitW * hitRate
+                - dmgZeroPen * zeroRate
             local mult = 1
             local hpRatio = context and tonumber(context.player_hp_ratio)
-            if hpRatio and hpRatio <= (cfg.micro_damage_low_hp_threshold or 0.5) then
-                mult = mult * (cfg.micro_damage_low_hp_mult or 1.4)
+            if hpRatio and hpRatio <= dmgLowHpThresh then
+                mult = mult * dmgLowHpMult
             end
             if context and context.heal_focus then
-                mult = mult * (cfg.micro_damage_heal_mult or 1.3)
+                mult = mult * dmgHealMult
             end
             if context and context.player_react then
-                mult = mult * (cfg.micro_damage_react_mult or 1.2)
+                mult = mult * dmgReactMult
             end
             -- 异常类技能只记为特殊技能权重（burn_weight），不参与出招评分；
             -- 善良命中招式模糊边界（恶意池中温和保留“命中但无伤”招式）
