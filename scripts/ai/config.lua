@@ -172,7 +172,7 @@ Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 18
 Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
-Config.micro_hit_detect_cooldown = 8.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
+Config.micro_hit_detect_cooldown = 21.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
 Config.micro_aoe_weight = 1.8        -- 范围/大伤害权重
 Config.micro_burst_weight = 2.0      -- 高爆发权重

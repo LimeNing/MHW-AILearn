@@ -669,3 +669,10 @@
 - `scripts/ai/micro_pool.lua`：`pickWeighted` 将循环内不变的配置/阶段常量（善良/恶意评分权重、阈值与默认值）提取到循环外，循环内缓存 `entry` 局部变量；评分公式与随机序列保持不变。
 - 检测：全量 Lua 语法检查全部通过；离线自检 21/21 通过；临时行为测试 15/15 通过（`settleTransition` 三种分支不抛错；`directionOf` 重构前后 36 组四元数×位置结果完全一致、0x1A0 回退、无效四元数返回 nil 且诊断只记一次；`hitDirsOf` 队伍/本地命中方向；`partyLoss` 在复用表下 20%/10% 掉血累计正确）；`pickWeighted` 新旧版本 400 组随机数据对照 0 组不一致；`build.bat` 重新生成内嵌脚本并编译通过（DLL 哈希 `09febbd19e1777a5`，编译日志仅既有第三方/引擎警告）。
 - 本地三处同步：已同步（桌面 `MHW-AILearn cd`、桌面 `MHW-AILearn.zip`、游戏 `nativePC/plugins/MHW-AILearn.dll` 的 DLL 哈希均为 `09febbd19e17`）。
+
+### v6.6.7 调整：单招 A→B 命中检测冷却 8 秒 → 21 秒（不改版本号）
+- `scripts/ai/config.lua`：`micro_hit_detect_cooldown` 8.0 → 21.0。
+- `scripts/ai/micro_executor.lua`：`buildTune` 回退默认值、`trackContact` 回退默认值 8.0 → 21.0；相关注释 5s/8 秒 → 21 秒。
+- `README.md` / `README.en.md`：单招命中门说明 8 秒/8.0 → 21 秒/21.0。
+- 检测：全量 Lua 语法检查通过、离线自检 21/21 通过、临时测试通过（命中后 `hit_ok_until = now + 21`、窗口内放行/过期阻断、无伤动作变化命中、队伍直接伤害命中）；重新生成内嵌脚本并编译 DLL。
+- 版本保持 6.6.7，不新建版本号。

@@ -1753,7 +1753,7 @@ Config.micro_direction_yaw_offset = math.pi -- 实测四向整体反向，补 18
 Config.micro_direction_cache = 0.2   -- 方向计算结果缓存秒数（0=每帧刷新；降低四元数重复读取）
 Config.micro_hit_threshold = 0.02    -- 单窗口玩家掉血达到该值算命中
 Config.micro_hit_react_hold = 1.0    -- 玩家受击动作切入后，继续视为直接命中的保持时间（秒；期间通常排除 DoT）
-Config.micro_hit_detect_cooldown = 8.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
+Config.micro_hit_detect_cooldown = 21.0 -- 单招 A→B 命中检测冷却（秒）：A 命中（含无伤命中）后该时长内无需再检测 A 是否命中即可接 B；未命中且窗口过期则不接 B
 Config.micro_damage_weight = 1.0     -- 普通伤害权重
 Config.micro_aoe_weight = 1.8        -- 范围/大伤害权重
 Config.micro_burst_weight = 2.0      -- 高爆发权重
@@ -6370,7 +6370,7 @@ function Micro:buildTune()
         triggerRemainingFrames = cfg.micro_trigger_remaining_frames or 2,
         triggerRemainingRatio = cfg.micro_trigger_remaining_ratio or 0,
         triggerTime = cfg.micro_trigger_time or 1.5,
-        hitDetectCooldown = tonumber(cfg.micro_hit_detect_cooldown) or 8.0,
+        hitDetectCooldown = tonumber(cfg.micro_hit_detect_cooldown) or 21.0,
     }
     self._tune = t
     return t
@@ -6800,7 +6800,7 @@ end
 -- 单招 A 命中检测（A→B 代理前置条件）：
 --   命中 = 本次 A 直接伤害累计达到命中阈值，或 A 出招窗口内玩家/队伍出现受击动作变化
 --   （被无敌帧/见切躲避时伤害为 0 也算命中）。
---   命中后记录 hit_ok_until = now + 命中检测冷却（默认 5s），窗口内无需再检测 A 是否命中即可接 B。
+--   命中后记录 hit_ok_until = now + 命中检测冷却（默认 21s），窗口内无需再检测 A 是否命中即可接 B。
 function Micro:trackContact(mon, player, state, now)
     local fsm = mon.fsm
     -- A 切换（含释放后重新跟踪）时重置本次 A 的命中接触标记
@@ -6837,11 +6837,11 @@ function Micro:trackContact(mon, player, state, now)
     end
     if hit then
         state.a_contact = true
-        state.hit_ok_until = now + (tune.hitDetectCooldown or 8.0)
+        state.hit_ok_until = now + (tune.hitDetectCooldown or 21.0)
     end
 end
 
--- A 命中门：本次 A 已命中，或处于命中后 8 秒免检测窗口内，才允许 A→B 代理
+-- A 命中门：本次 A 已命中，或处于命中后 21 秒免检测窗口内，才允许 A→B 代理
 function Micro:canProxyByHit(state, now)
     return state.a_contact == true or now <= (state.hit_ok_until or 0)
 end
@@ -7106,7 +7106,7 @@ function Micro:repeatOrRelease(state, mon, now)
     state.last_fsm = nil
     state.a_p_acc = 0
     state.a_hit = false
-    -- 重新开始跟踪 A 时重置命中接触标记（保留 hit_ok_until 8 秒免检测窗口）
+    -- 重新开始跟踪 A 时重置命中接触标记（保留 hit_ok_until 21 秒免检测窗口）
     state.a_contact = false
     state.contact_fsm = nil
     state.contact_acc = 0
@@ -7331,7 +7331,7 @@ function Micro:update(mon, player, now, allowNew)
         state = {}
         states[mon.ptr] = state
     end
-    -- A 命中检测（含无敌帧无伤命中）：与学习范围门无关，命中后 5s 内免检测
+    -- A 命中检测（含无敌帧无伤命中）：与学习范围门无关，命中后 21 秒内免检测
     self:trackContact(mon, player, state, now)
     -- 学习范围滞回门：门关闭时只同步当前动作，不记录过渡/攻击待机权重（代理逻辑不受影响）
     local learningRange = (not self.isLearningRangeFn) or self.isLearningRangeFn(mon)
@@ -7444,7 +7444,7 @@ function Micro:update(mon, player, now, allowNew)
         return
     end
 
-    -- A 命中门：A 命中（含无伤命中）后 8 秒内免检测；未命中且免检测窗口过期则不接 B（避免打空气）
+    -- A 命中门：A 命中（含无伤命中）后 21 秒内免检测；未命中且免检测窗口过期则不接 B（避免打空气）
     if not self:canProxyByHit(state, now) then
         self:diagnose(mon, "a_no_hit", now,
             "[单招] 暂未代理 当前招=%d：A 未命中（等待命中检测）", mon.fsm)
